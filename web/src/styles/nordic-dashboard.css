@@ -2854,3 +2854,30 @@ html[data-mini='1'] #root {
   border: 1px solid rgba(239, 68, 68, 0.32);
   color: var(--accent-coral-text);
 }
+
+.update-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.18), rgba(99, 102, 241, 0.22));
+  color: var(--accent-emerald-text);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 0.2s cubic-bezier(0.22, 1.28, 0.36, 1), filter 0.15s ease;
+}
+.update-pill-btn:hover {
+  transform: translateY(-0.5px);
+  filter: brightness(1.08);
+}
+.update-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+}

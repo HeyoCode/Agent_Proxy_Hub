@@ -2171,83 +2171,55 @@ public static class HubHostFactory
             return Results.Ok(new { cleared = true });
         });
 
-        DateTimeOffset updateCacheAt = DateTimeOffset.MinValue;
-        object? cachedUpdatePayload = null;
-        var updateCacheLock = new object();
+        var updateService = new AppUpdateService();
+
+        string? ResolveFallbackLocalProxyUrl()
+        {
+            lock (stateLock)
+            {
+                var nodeById = doc.Nodes.ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
+                var seat = doc.Seats.FirstOrDefault(s =>
+                    s.Enabled
+                    && !string.IsNullOrWhiteSpace(s.BoundNodeId)
+                    && nodeById.TryGetValue(s.BoundNodeId, out var bn)
+                    && bn.Protocol != ProxyProtocol.DIRECT_PHYSICAL
+                    && bn.Status == "online");
+                return seat != null ? $"http://127.0.0.1:{seat.LocalPort}" : null;
+            }
+        }
 
         app.MapGet("/api/system/update-check", async (string? proxyUrl, bool? force, CancellationToken ct) =>
         {
-            lock (updateCacheLock)
-            {
-                if (force != true && cachedUpdatePayload != null && (DateTimeOffset.UtcNow - updateCacheAt).TotalMinutes < 15)
-                {
-                    return Results.Ok(cachedUpdatePayload);
-                }
-            }
+            var report = await updateService.CheckForUpdateAsync(proxyUrl, ResolveFallbackLocalProxyUrl(), force == true, ct);
+            return Results.Ok(report);
+        });
 
-            string current = ProjectMetadata.Version;
-            try
-            {
-                using var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(5) };
-                if (!string.IsNullOrWhiteSpace(proxyUrl))
-                {
-                    handler.Proxy = new System.Net.WebProxy(proxyUrl.Trim());
-                    handler.UseProxy = true;
-                }
-                else
-                {
-                    handler.UseProxy = false;
-                }
+        app.MapGet("/api/system/upgrade-status", () => Results.Ok(updateService.GetProgress()));
 
-                using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(7) };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd($"AgentProxyHub/{current}");
-                http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-
-                using var resp = await http.GetAsync($"https://api.github.com/repos/{ProjectMetadata.RepoSlug}/releases/latest", ct);
-                resp.EnsureSuccessStatusCode();
-                string json = await resp.Content.ReadAsStringAsync(ct);
-                using var jdoc = JsonDocument.Parse(json);
-                var root = jdoc.RootElement;
-                string tag = root.TryGetProperty("tag_name", out var tEl) ? (tEl.GetString() ?? current) : current;
-                string cleanLatest = tag.TrimStart('v', 'V');
-                string? htmlUrl = root.TryGetProperty("html_url", out var uEl) ? uEl.GetString() : ProjectMetadata.RepoUrl + "/releases";
-                string? publishedAt = root.TryGetProperty("published_at", out var pEl) ? pEl.GetString() : null;
-                string? body = root.TryGetProperty("body", out var bEl) ? bEl.GetString() : string.Empty;
-
-                bool hasUpdate = Version.TryParse(cleanLatest, out var latestVer) &&
-                                 Version.TryParse(current, out var curVer) &&
-                                 latestVer > curVer;
-
-                var payload = new
-                {
-                    ok = true,
-                    currentVersion = current,
-                    latestVersion = cleanLatest,
-                    hasUpdate,
-                    publishedAt,
-                    htmlUrl,
-                    releaseNotes = body
-                };
-                lock (updateCacheLock)
-                {
-                    cachedUpdatePayload = payload;
-                    updateCacheAt = DateTimeOffset.UtcNow;
-                }
-                return Results.Ok(payload);
-            }
-            catch (Exception ex)
+        app.MapPost("/api/system/upgrade", async (string? proxyUrl, CancellationToken ct) =>
+        {
+            string? fallbackProxy = ResolveFallbackLocalProxyUrl();
+            var report = await updateService.CheckForUpdateAsync(proxyUrl, fallbackProxy, false, ct);
+            if (!report.Ok || !report.HasUpdate)
             {
                 return Results.Ok(new
                 {
-                    ok = false,
-                    currentVersion = current,
-                    latestVersion = current,
-                    hasUpdate = false,
-                    htmlUrl = ProjectMetadata.RepoUrl + "/releases",
-                    releaseNotes = string.Empty,
-                    error = ex.Message
+                    started = false,
+                    progress = new UpgradeProgressSnapshot
+                    {
+                        State = "error",
+                        TargetVersion = report.LatestVersion,
+                        Message = report.Ok ? $"当前 v{report.CurrentVersion} 已是最新版本，无需升级。" : $"检查更新失败：{report.Error}"
+                    }
                 });
             }
+
+            var (started, snap) = updateService.StartOneClickUpgrade(report, proxyUrl, fallbackProxy, stoppingToken);
+            if (started)
+            {
+                HubEventLogger.Default.Info("UPDATE", $"开始一键升级至 v{report.LatestVersion} ({report.AssetName})");
+            }
+            return Results.Ok(new { started, progress = snap });
         });
 
         app.MapPost("/api/system/open-repo", (string? targetUrl) =>

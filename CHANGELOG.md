@@ -2,6 +2,15 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v0.8.3] - 2026-11-29
+
+### 🚀 GitHub 自动更新提示与安全一键覆盖升级
+- **自动更新检测与本机代理兜底 (`AppUpdateService`)**：启动 3 秒后静默检查 GitHub Releases 最新版本；直连失败时自动回退经由本机已启用的在线代理席位重试，并精准匹配对应平台安装包（Windows 优先轻量覆盖包 `-win-x64.exe`，macOS 匹配 `.dmg`）与 `SHA256SUMS.txt`。
+- **白名单下载、SHA-256 校验与一键静默覆盖升级**：新增 `POST /api/system/upgrade` 与 `GET /api/system/upgrade-status`；严格校验官方 GitHub 域名白名单，下载后自动核验 `SHA256SUMS.txt` 哈希，Windows 端通过 `/SILENT /SUPPRESSMSGBOXES /NORESTART /SP-` 平滑覆盖升级并自动重启新版本（完整保留 `~/.agent-proxy-hub` 配置），macOS 自动挂载打开 `.dmg`。
+- **顶栏更新胶囊与实时进度弹窗 (`App.tsx`)**：发现新版时弹出温和 Toast 并在顶部状态栏常驻发光胶囊 **`新版 vX.Y.Z · 升级`**（支持「暂不提醒」记忆），点击弹窗内置实时下载进度条、SHA-256 校验提示与一键升级按钮；全套 xUnit 单元测试扩充至 **58 项全绿**。
+
+---
+
 ## [v0.8.2] - 2026-11-28
 
 ### 🛡️ 五维线路纯净度多源交叉评分与主动避险防护

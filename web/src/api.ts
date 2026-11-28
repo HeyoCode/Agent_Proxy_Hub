@@ -208,7 +208,25 @@ export interface UpdateCheckResult {
   publishedAt?: string | null;
   htmlUrl: string;
   releaseNotes?: string | null;
+  assetName?: string | null;
+  downloadUrl?: string | null;
+  assetSizeBytes?: number | null;
+  sha256SumsUrl?: string | null;
+  canOneClickUpgrade?: boolean;
   error?: string | null;
+}
+
+export interface UpgradeProgressDto {
+  state: 'idle' | 'downloading' | 'verifying' | 'launching' | 'ready_manual' | 'error';
+  targetVersion?: string | null;
+  assetName?: string | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  sha256Verified: boolean;
+  installerPath?: string | null;
+  message: string;
+  updatedAt: string;
 }
 
 export interface NetworkAdapterInfo {
@@ -858,8 +876,13 @@ export const api = {
     const qs = new URLSearchParams();
     if (force) qs.set('force', 'true');
     if (proxyUrl?.trim()) qs.set('proxyUrl', proxyUrl.trim());
-    return requestJson<UpdateCheckResult>(`/api/system/update-check?${qs.toString()}`);
+    return requestJson<UpdateCheckResult>(`/api/system/update-check?${qs.toString()}`, undefined, 16000);
   },
+  startUpgrade: (proxyUrl?: string) => {
+    const qs = proxyUrl?.trim() ? `?proxyUrl=${encodeURIComponent(proxyUrl.trim())}` : '';
+    return requestJson<{ started: boolean; progress: UpgradeProgressDto }>(`/api/system/upgrade${qs}`, { method: 'POST' }, 20000);
+  },
+  getUpgradeStatus: () => requestJson<UpgradeProgressDto>('/api/system/upgrade-status'),
   openRepo: (targetUrl?: string) =>
     requestJson<{ opened: boolean; url: string; error?: string }>(
       targetUrl ? `/api/system/open-repo?targetUrl=${encodeURIComponent(targetUrl)}` : '/api/system/open-repo',

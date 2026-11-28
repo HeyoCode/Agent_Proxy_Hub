@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { HubLogEntry, OverviewResponse, UpdateCheckResult, api, connectOverviewStream } from './api';
+import { HubLogEntry, OverviewResponse, UpdateCheckResult, UpgradeProgressDto, api, connectOverviewStream } from './api';
 import {
   AppsNavIcon,
   BrandLogoIcon,
@@ -46,7 +46,7 @@ type TabKey = 'overview' | 'usage' | 'nodes' | 'apps' | 'isolation';
 
 const FALLBACK_PROJECT = {
   name: 'Agent Proxy Hub',
-  version: '0.8.2',
+  version: '0.8.3',
   repoOwner: 'HeyoCode',
   repoName: 'Agent_Proxy_Hub',
   repoSlug: 'HeyoCode/Agent_Proxy_Hub',
@@ -90,6 +90,11 @@ export const App: React.FC = () => {
   const [privacyMode, setPrivacyMode] = useState<boolean>(() => loadPrivacyMode());
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [upgradeProgress, setUpgradeProgress] = useState<UpgradeProgressDto | null>(null);
+  const [startingUpgrade, setStartingUpgrade] = useState(false);
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
+    try { return localStorage.getItem('aph_dismissed_update_ver') ?? ''; } catch { return ''; }
+  });
   const [logs, setLogs] = useState<HubLogEntry[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsError, setLogsError] = useState<string | null>(null);
@@ -187,10 +192,58 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const t = window.setTimeout(() => {
-      void api.checkUpdate(false).then(setUpdateInfo).catch(() => {});
+      void api.checkUpdate(false).then(res => {
+        setUpdateInfo(res);
+        if (res.hasUpdate && res.latestVersion !== dismissedUpdateVer) {
+          toast(`发现新版本 v${res.latestVersion}，点击顶栏「升级」即可一键更新`);
+        }
+      }).catch(() => {});
     }, 3000);
     return () => window.clearTimeout(t);
-  }, []);
+  }, [dismissedUpdateVer, toast]);
+
+  useEffect(() => {
+    if (!upgradeProgress || (upgradeProgress.state !== 'downloading' && upgradeProgress.state !== 'verifying'))
+      return;
+    const timer = window.setInterval(() => {
+      void api.getUpgradeStatus().then(st => {
+        setUpgradeProgress(st);
+        if (st.state === 'launching') {
+          toast(st.message || '安装包校验通过，正在自动覆盖升级并重启...');
+        } else if (st.state === 'ready_manual') {
+          toast(st.message || '已下载更新包，请按提示完成安装');
+        } else if (st.state === 'error') {
+          toast(st.message || '一键升级失败');
+        }
+      }).catch(() => {});
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [upgradeProgress, toast]);
+
+  async function handleStartOneClickUpgrade() {
+    if (startingUpgrade) return;
+    setStartingUpgrade(true);
+    try {
+      const res = await api.startUpgrade();
+      setUpgradeProgress(res.progress);
+      if (res.started) {
+        toast(`已启动 v${res.progress.targetVersion ?? updateInfo?.latestVersion ?? ''} 一键升级下载...`);
+      } else {
+        toast(res.progress.message || '当前无法启动一键升级');
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '启动一键升级失败');
+    } finally {
+      setStartingUpgrade(false);
+    }
+  }
+
+  function handleDismissUpdateVersion(ver: string) {
+    setDismissedUpdateVer(ver);
+    try { localStorage.setItem('aph_dismissed_update_ver', ver); } catch { }
+    setShowRepoModal(false);
+    toast(`已暂不主动提示 v${ver}，随时可在左下角 GitHub 图标检查更新`);
+  }
 
   useEffect(() => {
     if (!showLogsModal) return;
@@ -460,6 +513,21 @@ export const App: React.FC = () => {
                 {overview.quotaSummary.headlineStatus}
               </button>
             )}
+            {updateInfo?.hasUpdate && updateInfo.latestVersion !== dismissedUpdateVer && (
+              <button
+                type="button"
+                className="update-pill-btn num"
+                title={`GitHub 发现新版本 v${updateInfo.latestVersion}（当前 v${project.version}），点击查看详情并一键升级`}
+                onClick={() => setShowRepoModal(true)}
+              >
+                <span className="update-pill-dot" />
+                <span>
+                  {upgradeProgress?.state === 'downloading' || upgradeProgress?.state === 'verifying'
+                    ? `升级中 ${upgradeProgress.percent}%`
+                    : `新版 v${updateInfo.latestVersion} · 升级`}
+                </span>
+              </button>
+            )}
           </div>
         </header>
 
@@ -572,14 +640,42 @@ export const App: React.FC = () => {
                 {project.description}。支持物理网卡直绑绕过 Clash/Wintun、Fake-IP TLS SNI 还原、出口国家门禁、全协议静态代理调度与免解密双源 AI 用量统计。
               </div>
 
-              {updateInfo?.hasUpdate && updateInfo.releaseNotes && (
-                <div style={{ background: 'var(--bg-subtle)', borderRadius: 10, padding: '10px 12px', maxHeight: 140, overflowY: 'auto' }}>
-                  <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--accent-emerald-text)', marginBottom: 4 }}>
-                    🎉 v{updateInfo.latestVersion} 更新说明
+              {updateInfo?.hasUpdate && (
+                <div style={{ background: 'var(--bg-subtle)', borderRadius: 10, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--accent-emerald-text)' }}>
+                      🎉 发现新版本 v{updateInfo.latestVersion}
+                      {updateInfo.assetSizeBytes ? ` · ${(updateInfo.assetSizeBytes / 1024 / 1024).toFixed(1)} MB` : ''}
+                    </div>
+                    {updateInfo.publishedAt && (
+                      <span className="num" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                        {new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN')}
+                      </span>
+                    )}
                   </div>
-                  <pre style={{ margin: 0, fontFamily: 'var(--font-sans)', fontSize: 11.5, whiteSpace: 'pre-wrap', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                    {updateInfo.releaseNotes.slice(0, 600)}
-                  </pre>
+                  {updateInfo.releaseNotes && (
+                    <pre style={{ margin: 0, maxHeight: 130, overflowY: 'auto', fontFamily: 'var(--font-sans)', fontSize: 11.5, whiteSpace: 'pre-wrap', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                      {updateInfo.releaseNotes.slice(0, 800)}
+                    </pre>
+                  )}
+                  {upgradeProgress && upgradeProgress.state !== 'idle' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5, paddingTop: 4, borderTop: '1px solid var(--divider)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5 }}>
+                        <span style={{ color: upgradeProgress.state === 'error' ? 'var(--accent-coral-text)' : 'var(--text-primary)', fontWeight: 600 }}>
+                          {upgradeProgress.message}
+                        </span>
+                        <span className="num" style={{ fontWeight: 700, color: 'var(--accent-indigo)' }}>
+                          {upgradeProgress.percent}%
+                        </span>
+                      </div>
+                      <div className="meter-track" style={{ height: 6 }}>
+                        <div
+                          className={`meter-fill ${upgradeProgress.state === 'error' ? 'tone-critical' : 'tone-ok'}`}
+                          style={{ width: `${Math.max(4, upgradeProgress.percent)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -601,16 +697,44 @@ export const App: React.FC = () => {
                   <RefreshSpinIcon size={12} spinning={checkingUpdate} />
                   <span>{checkingUpdate ? '检查中' : '检查更新'}</span>
                 </button>
+                {updateInfo?.hasUpdate && (
+                  <button
+                    type="button"
+                    className="btn-pill btn-soft btn-sm"
+                    onClick={() => handleDismissUpdateVersion(updateInfo.latestVersion)}
+                  >
+                    暂不提醒
+                  </button>
+                )}
               </div>
               {updateInfo?.hasUpdate ? (
-                <button
-                  type="button"
-                  className="btn-pill btn-indigo"
-                  onClick={() => void api.openRepo(updateInfo.htmlUrl).then(() => toast('已在浏览器打开发布页'))}
-                >
-                  <GitHubIcon size={14} />
-                  <span>下载 v{updateInfo.latestVersion}</span>
-                </button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn-pill btn-soft btn-sm"
+                    onClick={() => void api.openRepo(updateInfo.htmlUrl).then(() => toast('已在浏览器打开发布页'))}
+                  >
+                    打开发布页
+                  </button>
+                  {updateInfo.canOneClickUpgrade && (
+                    <button
+                      type="button"
+                      className="btn-pill btn-indigo"
+                      disabled={startingUpgrade || upgradeProgress?.state === 'downloading' || upgradeProgress?.state === 'verifying' || upgradeProgress?.state === 'launching'}
+                      onClick={() => void handleStartOneClickUpgrade()}
+                    >
+                      <span>
+                        {upgradeProgress?.state === 'downloading'
+                          ? `下载中 ${upgradeProgress.percent}%`
+                          : upgradeProgress?.state === 'verifying'
+                            ? '校验 SHA-256...'
+                            : upgradeProgress?.state === 'launching'
+                              ? '正在覆盖安装...'
+                              : `一键升级 v${updateInfo.latestVersion}`}
+                      </span>
+                    </button>
+                  )}
+                </div>
               ) : (
                 <button type="button" className="btn-pill btn-indigo" onClick={handleOpenGitHub}>
                   <GitHubIcon size={14} />

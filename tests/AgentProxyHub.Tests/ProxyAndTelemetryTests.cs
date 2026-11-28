@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using AgentProxyHub.Core.Apps;
+using AgentProxyHub.Core.Diagnostics;
 using AgentProxyHub.Core.Models;
 using AgentProxyHub.Core.Networking;
 using AgentProxyHub.Core.Storage;
@@ -1783,7 +1784,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.2"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.3"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1804,7 +1805,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.2\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.3\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -3018,6 +3019,67 @@ public class ProxyAndTelemetryTests
         Assert.True(lowConf.Score <= 58, $"Low confidence report must be capped <= 58, actual {lowConf.Score}");
         Assert.Equal("B", lowConf.Grade);
         Assert.Equal("情报不足", lowConf.GradeLabel);
+    }
+
+    [Fact]
+    public void AppUpdateService_ShouldParseReleaseAssets_VerifyTrustedUrls_AndParseSha256Sums()
+    {
+        string releaseJson = """
+        {
+          "tag_name": "v0.9.0",
+          "html_url": "https://github.com/HeyoCode/Agent_Proxy_Hub/releases/tag/v0.9.0",
+          "published_at": "2026-11-29T00:00:00Z",
+          "body": "### 新增\n- 一键升级功能",
+          "assets": [
+            {
+              "name": "AgentProxyHub-Setup-v0.9.0-win-x64-standalone.exe",
+              "browser_download_url": "https://github.com/HeyoCode/Agent_Proxy_Hub/releases/download/v0.9.0/AgentProxyHub-Setup-v0.9.0-win-x64-standalone.exe",
+              "size": 78000000
+            },
+            {
+              "name": "AgentProxyHub-Setup-v0.9.0-win-x64.exe",
+              "browser_download_url": "https://github.com/HeyoCode/Agent_Proxy_Hub/releases/download/v0.9.0/AgentProxyHub-Setup-v0.9.0-win-x64.exe",
+              "size": 3040000
+            },
+            {
+              "name": "AgentProxyHub-v0.9.0-macos-arm64.dmg",
+              "browser_download_url": "https://github.com/HeyoCode/Agent_Proxy_Hub/releases/download/v0.9.0/AgentProxyHub-v0.9.0-macos-arm64.dmg",
+              "size": 12000000
+            },
+            {
+              "name": "SHA256SUMS.txt",
+              "browser_download_url": "https://github.com/HeyoCode/Agent_Proxy_Hub/releases/download/v0.9.0/SHA256SUMS.txt",
+              "size": 128
+            }
+          ]
+        }
+        """;
+
+        // Windows 应优先选择轻量安装包而非 standalone
+        var winRep = AppUpdateService.ParseReleaseJson(releaseJson, "0.8.2", isWindows: true, isMac: false);
+        Assert.True(winRep.Ok);
+        Assert.True(winRep.HasUpdate);
+        Assert.Equal("0.9.0", winRep.LatestVersion);
+        Assert.Equal("AgentProxyHub-Setup-v0.9.0-win-x64.exe", winRep.AssetName);
+        Assert.True(winRep.CanOneClickUpgrade);
+        Assert.NotNull(winRep.Sha256SumsUrl);
+
+        // macOS 应选择 .dmg
+        var macRep = AppUpdateService.ParseReleaseJson(releaseJson, "0.8.2", isWindows: false, isMac: true);
+        Assert.Equal("AgentProxyHub-v0.9.0-macos-arm64.dmg", macRep.AssetName);
+        Assert.True(macRep.CanOneClickUpgrade);
+
+        // 下载域名白名单校验（放行官方仓库与 GitHub Assets，拦截恶意域名/非 HTTPS）
+        Assert.True(AppUpdateService.IsTrustedGitHubDownloadUrl(winRep.DownloadUrl));
+        Assert.True(AppUpdateService.IsTrustedGitHubDownloadUrl("https://objects.githubusercontent.com/github-production-release-asset/123"));
+        Assert.False(AppUpdateService.IsTrustedGitHubDownloadUrl("https://evil.example.com/AgentProxyHub-Setup.exe"));
+        Assert.False(AppUpdateService.IsTrustedGitHubDownloadUrl("http://github.com/HeyoCode/Agent_Proxy_Hub/releases/download/v0.9.0/a.exe"));
+
+        // SHA256SUMS.txt 精确匹配
+        string sums = "cfba94effae3122ca96039f4e47a9c7b186374ed35d45f76ba3db962d5472239  AgentProxyHub-Setup-v0.9.0-win-x64.exe\n";
+        Assert.Equal("cfba94effae3122ca96039f4e47a9c7b186374ed35d45f76ba3db962d5472239",
+            AppUpdateService.ParseExpectedSha256(sums, "AgentProxyHub-Setup-v0.9.0-win-x64.exe"));
+        Assert.Null(AppUpdateService.ParseExpectedSha256(sums, "other.exe"));
     }
 
     private sealed class DuplexPipeStream : Stream
