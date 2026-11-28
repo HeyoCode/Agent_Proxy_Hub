@@ -109,6 +109,10 @@ public sealed class HubStateStore
             if (!string.IsNullOrEmpty(doc.Preferences.WebDavSyncPassphrase) && !CredentialVault.IsEncrypted(doc.Preferences.WebDavSyncPassphrase))
                 return true;
         }
+        if (doc.Isolation != null && !string.IsNullOrEmpty(doc.Isolation.IpqsApiKey) && !CredentialVault.IsEncrypted(doc.Isolation.IpqsApiKey))
+            return true;
+        if (doc.Isolation != null && !string.IsNullOrEmpty(doc.Isolation.IpApiIsKey) && !CredentialVault.IsEncrypted(doc.Isolation.IpApiIsKey))
+            return true;
         return false;
     }
 
@@ -154,14 +158,45 @@ public sealed class HubStateStore
             doc.Preferences.WebDavSyncPassphrase = _vault.Unprotect(doc.Preferences.WebDavSyncPassphrase);
             doc.Preferences.HasSyncPassphrase = !string.IsNullOrEmpty(doc.Preferences.WebDavSyncPassphrase);
         }
+        if (doc.Isolation != null && !string.IsNullOrEmpty(doc.Isolation.IpqsApiKey))
+        {
+            doc.Isolation.IpqsApiKey = _vault.Unprotect(doc.Isolation.IpqsApiKey);
+            doc.Isolation.HasIpqsApiKey = !string.IsNullOrEmpty(doc.Isolation.IpqsApiKey);
+        }
+        if (doc.Isolation != null && !string.IsNullOrEmpty(doc.Isolation.IpApiIsKey))
+        {
+            doc.Isolation.IpApiIsKey = _vault.Unprotect(doc.Isolation.IpApiIsKey);
+            doc.Isolation.HasIpApiIsKey = !string.IsNullOrEmpty(doc.Isolation.IpApiIsKey);
+        }
     }
 
     private HubStateDocument CreateEncryptedClone(HubStateDocument doc)
     {
         var pref = doc.Preferences ?? new HubUiPreferences();
+        var iso = doc.Isolation ?? new IsolationSettings();
         return new HubStateDocument
         {
-            Isolation = doc.Isolation,
+            Isolation = new IsolationSettings
+            {
+                DefaultMixedPort = iso.DefaultMixedPort,
+                LockedPhysicalNicId = iso.LockedPhysicalNicId,
+                AutoBypassVirtualNics = iso.AutoBypassVirtualNics,
+                TlsSniRecoveryEnabled = iso.TlsSniRecoveryEnabled,
+                ForceRemoteDns = iso.ForceRemoteDns,
+                DirectPhysicalDohEnabled = iso.DirectPhysicalDohEnabled,
+                DohServerIp = iso.DohServerIp,
+                GlobalKillSwitch = iso.GlobalKillSwitch,
+                EnableIpv6 = iso.EnableIpv6,
+                CustomSingBoxPath = iso.CustomSingBoxPath,
+                AutoHealthCheckEnabled = iso.AutoHealthCheckEnabled,
+                AutoHealthCheckMinutes = iso.AutoHealthCheckMinutes,
+                InjectWebRtcGuard = iso.InjectWebRtcGuard,
+                AlignExitTimezoneOnLaunch = iso.AlignExitTimezoneOnLaunch,
+                IpqsApiKey = string.IsNullOrEmpty(iso.IpqsApiKey) ? iso.IpqsApiKey : _vault.Protect(iso.IpqsApiKey),
+                HasIpqsApiKey = !string.IsNullOrEmpty(iso.IpqsApiKey) || iso.HasIpqsApiKey,
+                IpApiIsKey = string.IsNullOrEmpty(iso.IpApiIsKey) ? iso.IpApiIsKey : _vault.Protect(iso.IpApiIsKey),
+                HasIpApiIsKey = !string.IsNullOrEmpty(iso.IpApiIsKey) || iso.HasIpApiIsKey
+            },
             HostApiPort = doc.HostApiPort,
             CustomPricings = doc.CustomPricings,
             QuotaSettings = doc.QuotaSettings ?? new(),

@@ -87,6 +87,9 @@ export const NodesView: React.FC<Props> = ({
   const verifyAbortRef = useRef<AbortController | null>(null);
   const singleVerifyAbortsRef = useRef<Record<string, AbortController>>({});
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
+  const [checkingPurityAll, setCheckingPurityAll] = useState(false);
+  const [purityCheckingId, setPurityCheckingId] = useState<string | null>(null);
+  const [purityModalNode, setPurityModalNode] = useState<ProxyNode | null>(null);
 
   // 手动添加表单（L1 + L2 全协议）
   const [mProto, setMProto] = useState<ProxyProtocol>('SOCKS5');
@@ -438,6 +441,45 @@ export const NodesView: React.FC<Props> = ({
     onToast('已移除线路');
   }
 
+  async function handleCheckNodePurity(node: ProxyNode, force = false) {
+    if (purityCheckingId) return;
+    setPurityCheckingId(node.id);
+    try {
+      const updated = await api.checkNodePurity(node.id, force);
+      await onReload();
+      if (updated.purity) {
+        setPurityModalNode(updated);
+        onToast(`「${updated.name}」纯净度：${updated.purity.score} 分 (${updated.purity.grade} · ${updated.purity.gradeLabel})`);
+      } else {
+        onToast(`未能获取「${updated.name}」的真实公网出口 IP（节点离线或出口探测超时），请先确保验真在线`);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '纯净度体检失败');
+    } finally {
+      setPurityCheckingId(null);
+    }
+  }
+
+  async function handleCheckAllPurity() {
+    if (checkingPurityAll) return;
+    setCheckingPurityAll(true);
+    try {
+      const res = await api.checkAllNodesPurity(false);
+      await onReload();
+      const extra: string[] = [];
+      if ((res.skippedOffline ?? 0) > 0) extra.push(`${res.skippedOffline} 条离线/超时需先在线`);
+      if ((res.skippedNoExitIp ?? 0) > 0) extra.push(`${res.skippedNoExitIp} 条未探测到公网 IP`);
+      const suffix = extra.length > 0 ? `（跳过：${extra.join('，')}）` : '';
+      onToast(res.analyzed > 0
+        ? `纯净度体检完成：更新 ${res.analyzed}/${res.totalCandidates} 条评分${suffix}`
+        : `可检在线节点均已在 24h 缓存有效期内${suffix}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '批量纯净度体检失败');
+    } finally {
+      setCheckingPurityAll(false);
+    }
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <div className="surface-card">
@@ -496,6 +538,16 @@ export const NodesView: React.FC<Props> = ({
                 <span>{refreshingSavedSub ? '同步中' : '刷新订阅'}</span>
               </button>
             )}
+            <button
+              type="button"
+              className="btn-pill btn-soft btn-sm"
+              disabled={checkingPurityAll}
+              title="按 ASN、欺诈信誉、PTR、CF 盾牌与地理一致性五维评估线路纯净度（24h 缓存）"
+              onClick={handleCheckAllPurity}
+            >
+              <RefreshSpinIcon size={13} spinning={checkingPurityAll} />
+              <span>{checkingPurityAll ? '体检中...' : '纯净度体检'}</span>
+            </button>
             <button type="button" className={`btn-pill btn-sm ${testingAll ? 'btn-coral' : 'btn-soft'}`} onClick={handleVerifyAll}>
               <RefreshSpinIcon size={13} spinning={testingAll} />
               <span>{testingAll ? '取消验真' : '全量直连验真'}</span>
@@ -711,11 +763,35 @@ export const NodesView: React.FC<Props> = ({
                       </div>
                     </td>
                     <td>
-                      <div className="num cell-ellipsis" style={{ fontWeight: 600, maxWidth: 142 }} title={maskedExitIp}>
-                        {maskedExitIp}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <span className="num cell-ellipsis" style={{ fontWeight: 600, maxWidth: 118 }} title={maskedExitIp}>
+                          {maskedExitIp}
+                        </span>
+                        {n.protocol !== 'DIRECT_PHYSICAL' && !n.isInfoEntry && (
+                          n.purity ? (
+                            <button
+                              type="button"
+                              className={`purity-pill-btn tone-${n.purity.tone} num`}
+                              title={`点击查看五维纯净度详情：${n.purity.score} 分 (${n.purity.grade} · ${n.purity.gradeLabel})`}
+                              onClick={() => setPurityModalNode(n)}
+                            >
+                              {n.purity.grade} {n.purity.score}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="purity-pill-btn tone-idle"
+                              disabled={purityCheckingId === n.id}
+                              title={n.status === 'offline' ? '节点当前离线/超时，点击将重测连通性并执行纯净度体检' : '执行五维线路纯净度与风控体检'}
+                              onClick={() => void handleCheckNodePurity(n, false)}
+                            >
+                              {purityCheckingId === n.id ? '体检中' : (n.status === 'offline' ? '需在线' : '体检')}
+                            </button>
+                          )
+                        )}
                       </div>
-                      <div className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-secondary)', maxWidth: 142 }} title={n.ispSummary}>
-                        {n.ispSummary}
+                      <div className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-secondary)', maxWidth: 162 }} title={n.purity?.asnOrg ? `${n.purity.gradeLabel} · ${n.purity.asnOrg}` : n.ispSummary}>
+                        {n.purity ? `${n.purity.gradeLabel}${n.purity.isDualIsp ? ' · 双ISP' : ''}${n.purity.isBroadcastIp ? ' · 广播IP' : ''}` : n.ispSummary}
                       </div>
                     </td>
                     <td>
@@ -766,6 +842,134 @@ export const NodesView: React.FC<Props> = ({
           </table>
         </div>
       </div>
+
+      {/* 线路五维纯净度与风控体检弹窗 */}
+      {purityModalNode && (() => {
+        const curNode = nodes.find(x => x.id === purityModalNode.id) ?? purityModalNode;
+        const rep = curNode.purity;
+        return (
+          <div className="modal-backdrop" onClick={() => setPurityModalNode(null)}>
+            <div className="modal-surface" style={{ maxWidth: 560, width: '92vw' }} onClick={e => e.stopPropagation()}>
+              <div style={{ padding: '16px 20px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span className="card-title-sm cell-ellipsis" style={{ maxWidth: 280 }}>{curNode.name}</span>
+                    {rep && (
+                      <span className={`purity-pill-btn tone-${rep.tone} num`} style={{ cursor: 'default' }}>
+                        {rep.grade} 级 · {rep.score} 分 ({rep.gradeLabel})
+                      </span>
+                    )}
+                  </div>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3 }}>
+                    出口 {maskIp(curNode.exitIp, privacyMode)}
+                    {rep?.asn ? ` · ${rep.asn}` : ''}
+                    {rep?.asnOrg ? ` (${rep.asnOrg})` : ''}
+                  </div>
+                  {rep && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                      <span className={`pill-tag pill-tag--xs ${rep.confidence === 'high' ? 'tag-emerald' : (rep.confidence === 'low' ? 'tag-amber' : 'tag-indigo')}`}>
+                        {rep.confidence === 'high' ? '高置信交叉验证' : (rep.confidence === 'low' ? '低置信（情报受限）' : '中等置信度')}
+                      </span>
+                      {(rep.dataSources?.length ?? 0) > 0 && (
+                        <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                          情报源：{rep.dataSources!.join(' + ')}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn-pill btn-soft btn-sm"
+                    disabled={purityCheckingId === curNode.id}
+                    onClick={() => void handleCheckNodePurity(curNode, true)}
+                  >
+                    {purityCheckingId === curNode.id ? '体检中...' : '重新体检'}
+                  </button>
+                  <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setPurityModalNode(null)}>关闭</button>
+                </div>
+              </div>
+              <div className="soft-divider" />
+
+              {rep ? (
+                <div style={{ padding: '14px 20px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+                    <div style={{ background: 'var(--bg-subtle)', borderRadius: 9, padding: '8px 10px' }}>
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>ASN 资产类型</div>
+                      <div style={{ fontSize: 12, fontWeight: 700, marginTop: 2 }}>
+                        {rep.isDualIsp ? '原生双 ISP 住宅' : (rep.asnType === 'hosting' ? '机房 Hosting' : (rep.asnType === 'isp' ? 'ISP 住宅宽带' : (rep.asnType === 'business' ? '商业宽带' : rep.asnType)))}
+                      </div>
+                    </div>
+                    <div style={{ background: 'var(--bg-subtle)', borderRadius: 9, padding: '8px 10px' }}>
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>归属与时区</div>
+                      <div className="num" style={{ fontSize: 12, fontWeight: 700, marginTop: 2 }}>
+                        {rep.countryCode ?? '—'}{rep.isBroadcastIp ? ` (广播自 ${rep.asnCountryCode})` : ''}
+                        {rep.exitTimezone ? ` · ${rep.exitTimezone.split('/').pop()}` : ''}
+                      </div>
+                    </div>
+                    <div style={{ background: 'var(--bg-subtle)', borderRadius: 9, padding: '8px 10px' }}>
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>信誉与盾牌</div>
+                      <div className="num" style={{ fontSize: 12, fontWeight: 700, marginTop: 2, color: rep.cloudflareChallenged || rep.isTor ? 'var(--accent-coral-text)' : undefined }}>
+                        {rep.cloudflareChallenged
+                          ? '命中 CF 拦截盾'
+                          : (rep.ipqsFraudScore != null
+                            ? `IPQS ${rep.ipqsFraudScore}`
+                            : (rep.proxyCheckRisk != null
+                              ? `风险分 ${rep.proxyCheckRisk}${rep.isProxyOrVpn ? ' · 代理' : ''}`
+                              : (rep.isProxyOrVpn ? '公开代理标记' : '无黑名单记录')))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {rep.dimensions.map(dim => (
+                      <div key={dim.key} className="quota-win-row">
+                        <div className="quota-win-top">
+                          <span className="quota-win-lbl">{dim.label}</span>
+                          <span className="quota-win-val num">
+                            {dim.score} / {dim.maxScore}
+                            <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 6, fontSize: 10.5 }}>
+                              · {dim.detail}
+                            </span>
+                          </span>
+                        </div>
+                        <div className="meter-track" style={{ height: 5 }}>
+                          <div
+                            className={`meter-fill tone-${dim.tone}`}
+                            style={{ width: `${Math.max(4, Math.round((dim.score * 100) / Math.max(1, dim.maxScore)))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {rep.riskFlags.length > 0 && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {rep.riskFlags.map(f => (
+                        <span key={f} className="pill-tag pill-tag--xs tag-amber">{f}</span>
+                      ))}
+                    </div>
+                  )}
+
+                  {rep.recommendations.length > 0 && (
+                    <div style={{ background: 'var(--bg-subtle)', borderRadius: 10, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-primary)' }}>防风控避险建议</div>
+                      {rep.recommendations.map((r, i) => (
+                        <div key={i} style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>• {r}</div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div style={{ padding: 28, textAlign: 'center', fontSize: 12.5, color: 'var(--text-muted)' }}>
+                  暂无纯净度报告，点击右上角「重新体检」即可评估。
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 手动添加弹窗（支持 L1 + L2 全协议动态表单与链接回填） */}
       {showManual && (

@@ -37,6 +37,59 @@ export interface ProxyNode {
   ispSummary: string;
   aiReachability: string[];
   lastCheckedAt?: string | null;
+  purity?: NodePurityReport | null;
+}
+
+export interface NodePurityDimension {
+  key: string;
+  label: string;
+  score: number;
+  maxScore: number;
+  detail: string;
+  tone: 'ok' | 'warn' | 'critical';
+}
+
+export interface NodePurityReport {
+  score: number;
+  grade: 'S' | 'A' | 'B' | 'C' | string;
+  gradeLabel: string;
+  tone: 'ok' | 'indigo' | 'warn' | 'critical';
+  asn?: string | null;
+  asnOrg?: string | null;
+  asnType: string;
+  isDualIsp: boolean;
+  ptrRecord?: string | null;
+  ptrCategory: 'residential' | 'neutral' | 'datacenter' | string;
+  countryCode?: string | null;
+  asnCountryCode?: string | null;
+  isBroadcastIp: boolean;
+  exitTimezone?: string | null;
+  isProxyOrVpn: boolean;
+  isTor: boolean;
+  isAbuser: boolean;
+  ipqsFraudScore?: number | null;
+  proxyCheckRisk?: number | null;
+  peeringDbType?: string | null;
+  confidence?: 'high' | 'medium' | 'low';
+  dataSources?: string[];
+  multiSourceAmplified: boolean;
+  cloudflareChallenged: boolean;
+  riskFlags: string[];
+  recommendations: string[];
+  dimensions: NodePurityDimension[];
+  checkedAt: string;
+}
+
+export interface SeatRiskAlertDto {
+  seatId: string;
+  level: 'ok' | 'warn' | 'critical';
+  summary: string;
+  reasons: string[];
+  sharedExitIpSeats: string[];
+  timezoneMismatchHint?: string | null;
+  recommendedNodeId?: string | null;
+  recommendedNodeName?: string | null;
+  recommendedNodeScore?: number | null;
 }
 
 export interface AppSeat {
@@ -186,6 +239,12 @@ export interface IsolationSettings {
   customSingBoxPath?: string | null;
   autoHealthCheckEnabled?: boolean;
   autoHealthCheckMinutes?: number;
+  injectWebRtcGuard?: boolean;
+  alignExitTimezoneOnLaunch?: boolean;
+  ipqsApiKey?: string | null;
+  hasIpqsApiKey?: boolean;
+  ipApiIsKey?: string | null;
+  hasIpApiIsKey?: boolean;
 }
 
 export interface SidecarEngineStatus {
@@ -270,6 +329,7 @@ export interface OverviewResponse {
   trafficSnapshots: SeatTrafficSnapshot[];
   seatTakeovers?: SeatTakeoverStatus[];
   quotaSummary?: QuotaOverviewDto | null;
+  seatRiskAlerts?: SeatRiskAlertDto[];
   sidecarEngine?: SidecarEngineStatus;
   cliSnippets: Record<string, string>;
 }
@@ -606,6 +666,14 @@ async function requestJson<T>(url: string, init?: RequestInit, timeoutMs = 8000)
 
 export const api = {
   getOverview: () => requestJson<OverviewResponse>('/api/overview'),
+  checkNodePurity: (id: string, force = false) =>
+    requestJson<ProxyNode>(`/api/nodes/${id}/purity${force ? '?force=true' : ''}`, { method: 'POST' }, 20000),
+  checkAllNodesPurity: (force = false) =>
+    requestJson<{ analyzed: number; totalCandidates: number; skippedOffline?: number; skippedNoExitIp?: number; nodes: ProxyNode[] }>(
+      `/api/nodes/purity-all${force ? '?force=true' : ''}`,
+      { method: 'POST' },
+      70000
+    ),
   addManualNode: (body: {
     protocol: ProxyProtocol;
     name: string;

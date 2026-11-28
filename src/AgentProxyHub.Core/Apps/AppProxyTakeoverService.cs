@@ -273,7 +273,9 @@ public sealed class AppProxyTakeoverService
         AppSeat seat,
         string? profileDir = null,
         string? extraArgs = null,
-        string? workingDirectory = null)
+        string? workingDirectory = null,
+        bool injectWebRtcGuard = true,
+        string? exitTimezone = null)
     {
         lock (_opLock)
         {
@@ -317,10 +319,12 @@ public sealed class AppProxyTakeoverService
                     psi.ArgumentList.Add("--args");
                     psi.ArgumentList.Add($"--proxy-server={proxyHttp}");
                     psi.ArgumentList.Add($"--proxy-bypass-list={BuildChromiumBypassList(noProxy)}");
+                    if (injectWebRtcGuard)
+                        psi.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                     if (!string.IsNullOrWhiteSpace(profileDir))
                         psi.ArgumentList.Add($"--user-data-dir={profileDir}");
                     AppendSplitArgs(psi, extraArgs);
-                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy);
+                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy, exitTimezone);
                     Process.Start(psi);
                     return (true, $"已携带 :{seat.LocalPort} 代理参数启动 Antigravity");
                 }
@@ -356,10 +360,12 @@ public sealed class AppProxyTakeoverService
                     };
                     psi.ArgumentList.Add($"--proxy-server={proxyHttp}");
                     psi.ArgumentList.Add($"--proxy-bypass-list={BuildChromiumBypassList(noProxy)}");
+                    if (injectWebRtcGuard)
+                        psi.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                     if (!string.IsNullOrWhiteSpace(profileDir))
                         psi.ArgumentList.Add($"--user-data-dir={profileDir}");
                     AppendSplitArgs(psi, extraArgs);
-                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy);
+                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy, exitTimezone);
                     Process.Start(psi);
                     return (true, $"已携带 :{seat.LocalPort} 代理参数启动 Antigravity" + (!string.IsNullOrWhiteSpace(profileDir) ? " (独立配置目录)" : ""));
                 }
@@ -369,7 +375,7 @@ public sealed class AppProxyTakeoverService
 
             if (VsCodeIdeSpecs.TryGetValue(baseSeatId, out var launchIdeSpec))
             {
-                return LaunchVsCodeCompatibleIde(seat, launchIdeSpec, proxyHttp, proxySocks, noProxy, profileDir, extraArgs, workingDirectory);
+                return LaunchVsCodeCompatibleIde(seat, launchIdeSpec, proxyHttp, proxySocks, noProxy, profileDir, extraArgs, workingDirectory, injectWebRtcGuard, exitTimezone);
             }
 
             if (baseSeatId == "zed")
@@ -411,9 +417,11 @@ public sealed class AppProxyTakeoverService
                     psi.ArgumentList.Add("--args");
                     psi.ArgumentList.Add($"--proxy-server={proxyHttp}");
                     psi.ArgumentList.Add($"--proxy-bypass-list={BuildChromiumBypassList(noProxy)}");
+                    if (injectWebRtcGuard)
+                        psi.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                     if (!string.IsNullOrWhiteSpace(profileDir))
                         psi.ArgumentList.Add($"--user-data-dir={profileDir}");
-                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy);
+                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy, exitTimezone);
                     Process.Start(psi);
                     return (true, $"已携带 :{seat.LocalPort} 代理参数启动 Claude Desktop");
                 }
@@ -424,10 +432,12 @@ public sealed class AppProxyTakeoverService
                     var psi = new ProcessStartInfo(claudeExe) { UseShellExecute = false };
                     psi.ArgumentList.Add($"--proxy-server={proxyHttp}");
                     psi.ArgumentList.Add($"--proxy-bypass-list={BuildChromiumBypassList(noProxy)}");
+                    if (injectWebRtcGuard)
+                        psi.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                     if (!string.IsNullOrWhiteSpace(profileDir))
                         psi.ArgumentList.Add($"--user-data-dir={profileDir}");
                     AppendSplitArgs(psi, extraArgs);
-                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy);
+                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy, exitTimezone);
                     Process.Start(psi);
                     return (true, $"已携带 :{seat.LocalPort} 代理参数启动 Claude Desktop");
                 }
@@ -881,7 +891,9 @@ public sealed class AppProxyTakeoverService
         string noProxy,
         string? profileDir,
         string? extraArgs,
-        string? workingDirectory)
+        string? workingDirectory,
+        bool injectWebRtcGuard = true,
+        string? exitTimezone = null)
     {
         if (_isMacOs)
         {
@@ -893,10 +905,12 @@ public sealed class AppProxyTakeoverService
             psi.ArgumentList.Add("--args");
             psi.ArgumentList.Add($"--proxy-server={proxyHttp}");
             psi.ArgumentList.Add($"--proxy-bypass-list={BuildChromiumBypassList(noProxy)}");
+            if (injectWebRtcGuard)
+                psi.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
             if (!string.IsNullOrWhiteSpace(profileDir))
                 psi.ArgumentList.Add($"--user-data-dir={profileDir}");
             AppendSplitArgs(psi, extraArgs);
-            ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy);
+            ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy, exitTimezone);
             Process.Start(psi);
             return (true, $"已携带 :{seat.LocalPort} 代理参数启动 {spec.DisplayName}");
         }
@@ -909,10 +923,12 @@ public sealed class AppProxyTakeoverService
                 psi.WorkingDirectory = workingDirectory;
             psi.ArgumentList.Add($"--proxy-server={proxyHttp}");
             psi.ArgumentList.Add($"--proxy-bypass-list={BuildChromiumBypassList(noProxy)}");
+            if (injectWebRtcGuard)
+                psi.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
             if (!string.IsNullOrWhiteSpace(profileDir))
                 psi.ArgumentList.Add($"--user-data-dir={profileDir}");
             AppendSplitArgs(psi, extraArgs);
-            ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy);
+            ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy, exitTimezone);
             Process.Start(psi);
             return (true, $"已携带 :{seat.LocalPort} 代理参数启动 {spec.DisplayName}" + (!string.IsNullOrWhiteSpace(profileDir) ? " (独立配置目录)" : ""));
         }
@@ -1400,12 +1416,14 @@ public sealed class AppProxyTakeoverService
         Process.Start(termPsi);
     }
 
-    private static void ApplyProxyEnv(ProcessStartInfo psi, string httpProxy, string socksProxy, string noProxy)
+    private static void ApplyProxyEnv(ProcessStartInfo psi, string httpProxy, string socksProxy, string noProxy, string? exitTimezone = null)
     {
         psi.Environment["HTTP_PROXY"] = httpProxy;
         psi.Environment["HTTPS_PROXY"] = httpProxy;
         psi.Environment["ALL_PROXY"] = socksProxy;
         psi.Environment["NO_PROXY"] = noProxy;
+        if (!string.IsNullOrWhiteSpace(exitTimezone))
+            psi.Environment["TZ"] = exitTimezone;
     }
 
     private string GetClaudeSettingsPath() => Path.Combine(_userHome, ".claude", "settings.json");

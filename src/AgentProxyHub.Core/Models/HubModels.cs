@@ -58,6 +58,10 @@ public sealed class ProxyNode
     public string IspSummary { get; set; } = "待验真";
     public List<string> AiReachability { get; set; } = new() { "待验真" };
     public DateTimeOffset? LastCheckedAt { get; set; }
+    /// <summary>
+    /// 节点五维纯净度与风控量化报告（24h 缓存，按需体检更新）
+    /// </summary>
+    public NodePurityReport? Purity { get; set; }
 
     /// <summary>
     /// 是否需要 L2 sing-box 懒加载扩展引擎承载
@@ -138,7 +142,8 @@ public sealed class ProxyNode
             ExitIp = ExitIp,
             IspSummary = IspSummary,
             AiReachability = AiReachability.ToList(),
-            LastCheckedAt = LastCheckedAt
+            LastCheckedAt = LastCheckedAt,
+            Purity = Purity
         };
     }
 }
@@ -483,6 +488,119 @@ public sealed class IsolationSettings
     /// 后台自动线路巡检周期（分钟，默认 5 分钟）
     /// </summary>
     public int AutoHealthCheckMinutes { get; set; } = 5;
+    /// <summary>
+    /// 受控启动 Chromium/Electron 类 AI 应用时默认注入防 WebRTC 泄露参数
+    /// </summary>
+    public bool InjectWebRtcGuard { get; set; } = true;
+    /// <summary>
+    /// 受控启动时是否同步注入 TZ 环境变量以对齐出口 IP 地理时区（默认关闭，按需开启）
+    /// </summary>
+    public bool AlignExitTimezoneOnLaunch { get; set; } = false;
+    /// <summary>
+    /// 可选用户自带 IPQualityScore (IPQS) API Key（静态 AES-256-GCM 加密落盘，前端脱敏）
+    /// </summary>
+    public string? IpqsApiKey { get; set; }
+    public bool HasIpqsApiKey { get; set; }
+    /// <summary>
+    /// 可选用户自带 ipapi.is 完整版 API Key（免费注册每日 1000 次，含双 ISP 与滥用分；静态加密落盘）
+    /// </summary>
+    public string? IpApiIsKey { get; set; }
+    public bool HasIpApiIsKey { get; set; }
+
+    public IsolationSettings ToRedactedCopy() => new()
+    {
+        DefaultMixedPort = DefaultMixedPort,
+        LockedPhysicalNicId = LockedPhysicalNicId,
+        AutoBypassVirtualNics = AutoBypassVirtualNics,
+        TlsSniRecoveryEnabled = TlsSniRecoveryEnabled,
+        ForceRemoteDns = ForceRemoteDns,
+        DirectPhysicalDohEnabled = DirectPhysicalDohEnabled,
+        DohServerIp = DohServerIp,
+        GlobalKillSwitch = GlobalKillSwitch,
+        EnableIpv6 = EnableIpv6,
+        CustomSingBoxPath = CustomSingBoxPath,
+        AutoHealthCheckEnabled = AutoHealthCheckEnabled,
+        AutoHealthCheckMinutes = AutoHealthCheckMinutes,
+        InjectWebRtcGuard = InjectWebRtcGuard,
+        AlignExitTimezoneOnLaunch = AlignExitTimezoneOnLaunch,
+        IpqsApiKey = null,
+        HasIpqsApiKey = !string.IsNullOrEmpty(IpqsApiKey) || HasIpqsApiKey,
+        IpApiIsKey = null,
+        HasIpApiIsKey = !string.IsNullOrEmpty(IpApiIsKey) || HasIpApiIsKey
+    };
+}
+
+/// <summary>
+/// 线路纯净度五维评分中的单项维度得分
+/// </summary>
+public sealed class NodePurityDimension
+{
+    public string Key { get; set; } = string.Empty;
+    public string Label { get; set; } = string.Empty;
+    public int Score { get; set; }
+    public int MaxScore { get; set; }
+    public string Detail { get; set; } = string.Empty;
+    public string Tone { get; set; } = "ok"; // ok | warn | critical
+}
+
+/// <summary>
+/// 线路纯净度与 AI 风控量化报告（0-100 分，越高越纯净）
+/// </summary>
+public sealed class NodePurityReport
+{
+    public int Score { get; set; }
+    public string Grade { get; set; } = "B"; // S | A | B | C
+    public string GradeLabel { get; set; } = "待评估";
+    public string Tone { get; set; } = "indigo"; // ok | indigo | warn | critical
+    public string? Asn { get; set; }
+    public string? AsnOrg { get; set; }
+    /// <summary>
+    /// dual_isp | isp | education | business | hosting | unknown
+    /// </summary>
+    public string AsnType { get; set; } = "unknown";
+    public bool IsDualIsp { get; set; }
+    public string? PtrRecord { get; set; }
+    /// <summary>
+    /// residential | neutral | datacenter
+    /// </summary>
+    public string PtrCategory { get; set; } = "neutral";
+    public string? CountryCode { get; set; }
+    public string? AsnCountryCode { get; set; }
+    public bool IsBroadcastIp { get; set; }
+    public string? ExitTimezone { get; set; }
+    public bool IsProxyOrVpn { get; set; }
+    public bool IsTor { get; set; }
+    public bool IsAbuser { get; set; }
+    public int? IpqsFraudScore { get; set; }
+    public int? ProxyCheckRisk { get; set; }
+    public string? PeeringDbType { get; set; }
+    /// <summary>
+    /// high | medium | low（情报源交叉验证置信度）
+    /// </summary>
+    public string Confidence { get; set; } = "medium";
+    public List<string> DataSources { get; set; } = new();
+    public bool MultiSourceAmplified { get; set; }
+    public bool CloudflareChallenged { get; set; }
+    public List<string> RiskFlags { get; set; } = new();
+    public List<string> Recommendations { get; set; } = new();
+    public List<NodePurityDimension> Dimensions { get; set; } = new();
+    public DateTimeOffset CheckedAt { get; set; } = DateTimeOffset.Now;
+}
+
+/// <summary>
+/// 单席位综合风控预警摘要（融合节点纯净度、同出口 IP 多开冲突、时区偏差与一键换线推荐）
+/// </summary>
+public sealed class SeatRiskAlertDto
+{
+    public string SeatId { get; set; } = string.Empty;
+    public string Level { get; set; } = "ok"; // ok | warn | critical
+    public string Summary { get; set; } = string.Empty;
+    public List<string> Reasons { get; set; } = new();
+    public List<string> SharedExitIpSeats { get; set; } = new();
+    public string? TimezoneMismatchHint { get; set; }
+    public string? RecommendedNodeId { get; set; }
+    public string? RecommendedNodeName { get; set; }
+    public int? RecommendedNodeScore { get; set; }
 }
 
 /// <summary>
@@ -598,7 +716,7 @@ public sealed class SidecarEngineStatus
 public static class ProjectMetadata
 {
     public const string Name = "Agent Proxy Hub";
-    public const string Version = "0.8.1";
+    public const string Version = "0.8.2";
     public const string RepoOwner = "HeyoCode";
     public const string RepoName = "Agent_Proxy_Hub";
     public const string RepoSlug = "HeyoCode/Agent_Proxy_Hub";

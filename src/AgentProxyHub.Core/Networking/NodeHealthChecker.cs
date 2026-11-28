@@ -543,12 +543,18 @@ public sealed class NodeHealthChecker
         }
     }
 
+    public Task<(bool Ok, string? Ip, string? Loc, int ElapsedMs)> ProbeExitIpOnlyAsync(
+        ProxyNode node,
+        IsolationSettings settings,
+        CancellationToken ct)
+        => ProbeExitIpViaNodeAsync(node, settings, ct);
+
     private async Task<(bool Ok, string? Ip, string? Loc, int ElapsedMs)> ProbeExitIpViaNodeAsync(
         ProxyNode node,
         IsolationSettings settings,
         CancellationToken ct)
     {
-        // 主探测：Cloudflare trace (3.5s 超时)
+        // 主探测：Cloudflare trace (5s 超时，兼容 1000-2000ms 高延迟中转线路)
         var cf = await ProbeCloudflareTraceAsync(node, settings, ct);
         if (!string.IsNullOrEmpty(cf.Ip))
             return (true, cf.Ip, cf.Loc, cf.ElapsedMs);
@@ -568,7 +574,7 @@ public sealed class NodeHealthChecker
     {
         var sw = Stopwatch.StartNew();
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromMilliseconds(3000));
+        cts.CancelAfter(TimeSpan.FromMilliseconds(5000));
         try
         {
             using var stream = await _connector.ConnectViaNodeAsync(node, "1.1.1.1", 443, settings, cts.Token);
@@ -605,7 +611,7 @@ public sealed class NodeHealthChecker
     {
         var sw = Stopwatch.StartNew();
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromMilliseconds(2400));
+        cts.CancelAfter(TimeSpan.FromMilliseconds(4000));
         try
         {
             using var stream = await _connector.ConnectViaNodeAsync(node, "api.ipify.org", 443, settings, cts.Token);

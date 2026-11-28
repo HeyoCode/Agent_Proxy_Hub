@@ -504,6 +504,33 @@ export const RightInspector: React.FC<Props> = ({
             })()}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {(() => {
+                const seatRisk = overview?.seatRiskAlerts?.find(a => a.seatId === seat.id);
+                if (!seatRisk || seatRisk.level === 'ok') return null;
+                return (
+                  <div className={`insp-risk-banner ${seatRisk.level === 'critical' ? 'is-critical' : 'is-warn'}`}>
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 5, minWidth: 0 }}>
+                      <span style={{ flexShrink: 0, display: 'inline-flex', marginTop: 2 }}>
+                        <AlertTriangleIcon size={12} />
+                      </span>
+                      <span style={{ lineHeight: 1.35 }} title={[...seatRisk.reasons, seatRisk.timezoneMismatchHint].filter(Boolean).join('\n')}>
+                        {seatRisk.summary || seatRisk.reasons[0] || seatRisk.timezoneMismatchHint}
+                      </span>
+                    </div>
+                    {seatRisk.recommendedNodeId && (
+                      <button
+                        type="button"
+                        className="btn-pill btn-indigo btn-sm btn-tbl"
+                        style={{ flexShrink: 0, height: 22, padding: '0 8px', fontSize: 10.5 }}
+                        title={`一键切换至池内最高分纯净节点：${seatRisk.recommendedNodeName}`}
+                        onClick={() => void handleBindNode(seatRisk.recommendedNodeId!)}
+                      >
+                        换纯净线 ({seatRisk.recommendedNodeScore}分)
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
               {seat.hasNodeDrift && (
                 <div className="insp-drift-banner">
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>

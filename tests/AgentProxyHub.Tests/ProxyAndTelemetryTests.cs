@@ -1783,7 +1783,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.1"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.2"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1804,7 +1804,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.1\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.2\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -2797,6 +2797,227 @@ public class ProxyAndTelemetryTests
         Assert.Equal("周额度", parsed.Windows[1].Label);
         Assert.Equal(41.0, parsed.Windows[1].UsedPercent);
         Assert.Contains("剩 59%", parsed.Windows[1].UsedDisplay);
+    }
+
+    [Fact]
+    public void NodePurityAnalyzer_ShouldScoreResidentialDualIspHigh_AndPenalizeDatacenterMultiSourceAndCfChallenge()
+    {
+        var now = new DateTimeOffset(2026, 11, 28, 22, 0, 0, TimeSpan.FromHours(8));
+
+        // 1. 原生双 ISP 住宅节点 + 住宅 PTR + 3 个 AI 平台全通 -> S 级高分
+        var cleanReport = NodePurityAnalyzer.ComputePurityReport(new PurityRawSignals
+        {
+            ExitIp = "82.24.73.13",
+            Asn = "AS7922",
+            AsnOrg = "Comcast Cable Communications, LLC",
+            AsnTypeRaw = "isp",
+            CompanyTypeRaw = "isp",
+            CountryCode = "US",
+            AsnCountryCode = "US",
+            ExitTimezone = "America/Los_Angeles",
+            PtrRecord = "c-82-24-73-13.hsd1.ca.comcast.net",
+            AiReachability = ["Claude 320ms", "ChatGPT 290ms", "AGY 310ms"]
+        }, now);
+
+        Assert.True(cleanReport.Score >= 85, $"Expected S-grade >= 85, actual {cleanReport.Score}");
+        Assert.Equal("S", cleanReport.Grade);
+        Assert.True(cleanReport.IsDualIsp);
+        Assert.Equal("residential", cleanReport.PtrCategory);
+        Assert.False(cleanReport.IsBroadcastIp);
+        Assert.False(cleanReport.MultiSourceAmplified);
+        Assert.Equal(5, cleanReport.Dimensions.Count);
+
+        // 2. 机房托管 + 代理标记 + IPQS 78 多源联动放大 + 广播 IP + 允许跳过证书 -> C 级高危
+        var riskyReport = NodePurityAnalyzer.ComputePurityReport(new PurityRawSignals
+        {
+            ExitIp = "103.219.195.228",
+            Asn = "AS14061",
+            AsnOrg = "DigitalOcean, LLC",
+            AsnTypeRaw = "hosting",
+            CompanyTypeRaw = "hosting",
+            CountryCode = "JP",
+            AsnCountryCode = "US",
+            ExitTimezone = "Asia/Tokyo",
+            PtrRecord = "vps-103-219.digitalocean.com",
+            IsDatacenter = true,
+            IsProxy = true,
+            IsAbuser = true,
+            AbuserScoreRatio = 0.08,
+            IpqsFraudScore = 78,
+            AllowInsecure = true,
+            AiReachability = ["Claude ✕", "ChatGPT ✕", "AGY ✕"]
+        }, now);
+
+        Assert.Equal("C", riskyReport.Grade);
+        Assert.True(riskyReport.Score < 40, $"Expected C-grade < 40, actual {riskyReport.Score}");
+        Assert.True(riskyReport.MultiSourceAmplified);
+        Assert.True(riskyReport.IsBroadcastIp);
+        Assert.NotEmpty(riskyReport.RiskFlags);
+        Assert.NotEmpty(riskyReport.Recommendations);
+
+        // 3. 即使 ASN 为住宅，只要触发 Cloudflare 挑战或 Tor 节点，总分必须封顶 <= 38 (C 级)
+        var cfChallenged = NodePurityAnalyzer.ComputePurityReport(new PurityRawSignals
+        {
+            ExitIp = "82.24.73.14",
+            Asn = "AS7922",
+            AsnOrg = "Comcast Cable",
+            AsnTypeRaw = "isp",
+            CompanyTypeRaw = "isp",
+            CountryCode = "US",
+            AsnCountryCode = "US",
+            PtrRecord = "c-82-24-73-14.hsd1.ca.comcast.net",
+            CloudflareChallenged = true,
+            AiReachability = ["Claude 403/1020", "ChatGPT 300ms"]
+        }, now);
+
+        Assert.True(cfChallenged.CloudflareChallenged);
+        Assert.True(cfChallenged.Score <= 38, $"CF challenge must cap score <= 38, actual {cfChallenged.Score}");
+        Assert.Equal("C", cfChallenged.Grade);
+    }
+
+    [Fact]
+    public void NodePurityAnalyzer_EvaluateSeatRisks_ShouldDetectSharedExitIpAndRecommendCleanNode()
+    {
+        var cleanNode = new ProxyNode
+        {
+            Id = "node-clean",
+            Name = "US 静态双ISP住宅",
+            Protocol = ProxyProtocol.SOCKS5,
+            Status = "online",
+            LatencyMs = 240,
+            ExitIp = "82.24.73.13",
+            Purity = new NodePurityReport
+            {
+                Score = 94,
+                Grade = "S",
+                GradeLabel = "原生纯净",
+                AsnType = "isp",
+                ExitTimezone = "America/Los_Angeles"
+            }
+        };
+        var dirtyNode = new ProxyNode
+        {
+            Id = "node-dirty",
+            Name = "HK 共享机房节点",
+            Protocol = ProxyProtocol.SHADOWSOCKS,
+            Status = "online",
+            LatencyMs = 120,
+            ExitIp = "103.219.195.228",
+            Purity = new NodePurityReport
+            {
+                Score = 28,
+                Grade = "C",
+                GradeLabel = "高危污染",
+                AsnType = "hosting",
+                CloudflareChallenged = true,
+                ExitTimezone = "Asia/Hong_Kong"
+            }
+        };
+
+        var seats = new List<AppSeat>
+        {
+            new() { Id = "claude", Name = "Claude", Enabled = true, BoundNodeId = "node-dirty", LocalPort = 17891 },
+            new() { Id = "codex", Name = "Codex CLI", Enabled = true, BoundNodeId = "node-dirty", LocalPort = 17895 }
+        };
+
+        var alerts = NodePurityAnalyzer.EvaluateSeatRisks(seats, [], [cleanNode, dirtyNode], TimeZoneInfo.Utc);
+        var claudeAlert = Assert.Single(alerts, a => a.SeatId == "claude");
+        Assert.Equal("critical", claudeAlert.Level);
+        Assert.Contains("Codex CLI", claudeAlert.SharedExitIpSeats);
+        Assert.Equal("node-clean", claudeAlert.RecommendedNodeId);
+        Assert.Equal(94, claudeAlert.RecommendedNodeScore);
+        Assert.NotEmpty(claudeAlert.Reasons);
+    }
+
+    [Fact]
+    public void IsolationSettings_ToRedactedCopy_AndVaultEncryption_ShouldProtectIpqsApiKey()
+    {
+        var iso = new IsolationSettings
+        {
+            InjectWebRtcGuard = true,
+            AlignExitTimezoneOnLaunch = true,
+            IpqsApiKey = "ipqs_secret_test_key_999"
+        };
+
+        var redacted = iso.ToRedactedCopy();
+        Assert.Null(redacted.IpqsApiKey);
+        Assert.True(redacted.HasIpqsApiKey);
+        Assert.True(redacted.InjectWebRtcGuard);
+        Assert.True(redacted.AlignExitTimezoneOnLaunch);
+
+        // 验证 CredentialVault 加密/解密往返与密文前缀
+        string tempDir = Path.Combine(Path.GetTempPath(), $"aph-vault-test-{Guid.NewGuid():N}");
+        try
+        {
+            var vault = new CredentialVault(tempDir);
+            string? encrypted = vault.Protect(iso.IpqsApiKey);
+            Assert.True(CredentialVault.IsEncrypted(encrypted));
+            Assert.NotEqual(iso.IpqsApiKey, encrypted);
+            Assert.Equal("ipqs_secret_test_key_999", vault.Unprotect(encrypted));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void NodePurityAnalyzer_CrossVoting_ShouldVetoPeeringDbSpoofing_ClassifyNspAsBusiness_AndCapLowConfidence()
+    {
+        var now = new DateTimeOffset(2026, 11, 28, 23, 30, 0, TimeSpan.FromHours(8));
+
+        // 1. 反造假测试：BAGE CLOUD LLC 在 PeeringDB 自申报 Cable/DSL/ISP，但 proxycheck 标为 VPN/proxy=yes 且组织名含 CLOUD -> 必须一票否决为 hosting 且高危
+        var spoofed = NodePurityAnalyzer.ComputePurityReport(new PurityRawSignals
+        {
+            ExitIp = "103.219.195.228",
+            Asn = "AS63150",
+            AsnOrg = "Bage Cloud LLC",
+            CountryCode = "HK",
+            ProxyCheckType = "VPN",
+            ProxyCheckRisk = 66,
+            IsProxy = true,
+            IsVpn = true,
+            PeeringDbType = "Cable/DSL/ISP",
+            DataSources = ["proxycheck.io", "PeeringDB"],
+            AiReachability = ["Claude 200ms", "ChatGPT 200ms", "AGY 200ms"]
+        }, now);
+
+        Assert.Equal("hosting", spoofed.AsnType);
+        Assert.Equal("high", spoofed.Confidence);
+        Assert.True(spoofed.MultiSourceAmplified);
+        Assert.True(spoofed.Score < 50, $"Spoofed VPN cloud must not score high, actual {spoofed.Score}");
+
+        // 2. Tier-1 骨干网 NSP（如 Level 3 / Lumen）归为 business，绝不误判为住宅 ISP
+        var nsp = NodePurityAnalyzer.ComputePurityReport(new PurityRawSignals
+        {
+            ExitIp = "82.24.73.13",
+            Asn = "AS3356",
+            AsnOrg = "Level 3 Communications, Inc.",
+            CountryCode = "JP",
+            AsnCountryCode = "GB",
+            ProxyCheckType = "Business",
+            ProxyCheckRisk = 0,
+            PeeringDbType = "NSP",
+            DataSources = ["proxycheck.io", "PeeringDB", "RIPEstat"],
+            AiReachability = ["Claude 300ms", "ChatGPT 300ms", "AGY 300ms"]
+        }, now);
+
+        Assert.Equal("business", nsp.AsnType);
+        Assert.True(nsp.IsBroadcastIp);
+        Assert.Equal("high", nsp.Confidence);
+
+        // 3. 情报源全部受限时（无 ASN / 无分类），Confidence == "low" 且总分保守封顶 <= 58（绝不虚高评为 A 71）
+        var lowConf = NodePurityAnalyzer.ComputePurityReport(new PurityRawSignals
+        {
+            ExitIp = "198.51.100.10",
+            AiReachability = ["Claude 150ms", "ChatGPT 150ms", "AGY 150ms"]
+        }, now);
+
+        Assert.Equal("unknown", lowConf.AsnType);
+        Assert.Equal("low", lowConf.Confidence);
+        Assert.True(lowConf.Score <= 58, $"Low confidence report must be capped <= 58, actual {lowConf.Score}");
+        Assert.Equal("B", lowConf.Grade);
+        Assert.Equal("情报不足", lowConf.GradeLabel);
     }
 
     private sealed class DuplexPipeStream : Stream

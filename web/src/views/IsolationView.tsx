@@ -39,6 +39,10 @@ export const IsolationView: React.FC<Props> = ({ onReloadOverview, onToast }) =>
   const [wdBusy, setWdBusy] = useState(false);
   const [storageStats, setStorageStats] = useState<StorageStatsDto | null>(null);
   const [cleaningStorage, setCleaningStorage] = useState(false);
+  const [ipqsKeyInput, setIpqsKeyInput] = useState('');
+  const [savingIpqs, setSavingIpqs] = useState(false);
+  const [ipApiIsKeyInput, setIpApiIsKeyInput] = useState('');
+  const [savingIpApiIs, setSavingIpApiIs] = useState(false);
 
   async function load() {
     const [res, prefRes, stRes] = await Promise.all([
@@ -377,6 +381,167 @@ export const IsolationView: React.FC<Props> = ({ onReloadOverview, onToast }) =>
             />
             <span className="nordic-slider" />
           </label>
+        </div>
+        <div className="soft-divider" />
+
+        <div style={{ padding: '14px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>受控启动自动注入防 WebRTC 泄露参数</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+              启动 Antigravity / Claude Desktop / Cursor / VS Code 等应用时自动附加 <span className="mono">disable_non_proxied_udp</span>，阻断 STUN 直连暴露本机 IP
+            </div>
+          </div>
+          <label className="nordic-switch">
+            <input
+              type="checkbox"
+              checked={settings?.injectWebRtcGuard ?? true}
+              onChange={e => updateToggle({ injectWebRtcGuard: e.target.checked }, '防 WebRTC 泄露参数')}
+            />
+            <span className="nordic-slider" />
+          </label>
+        </div>
+        <div className="soft-divider" />
+
+        <div style={{ padding: '14px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>受控启动同步对齐出口地理时区 (TZ)</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+              默认关闭；开启后启动应用时按绑定节点的出口时区注入 <span className="mono">TZ</span> 环境变量，减少地理时区偏差风控
+            </div>
+          </div>
+          <label className="nordic-switch">
+            <input
+              type="checkbox"
+              checked={settings?.alignExitTimezoneOnLaunch ?? false}
+              onChange={e => updateToggle({ alignExitTimezoneOnLaunch: e.target.checked }, '出口时区对齐 (TZ)')}
+            />
+            <span className="nordic-slider" />
+          </label>
+        </div>
+        <div className="soft-divider" />
+
+        <div style={{ padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <div style={{ fontWeight: 600, fontSize: 12.5 }}>可选深度情报源：IPQualityScore (IPQS) API Key</div>
+            <span className={`pill-tag pill-tag--xs ${settings?.hasIpqsApiKey ? 'tag-emerald' : 'tag-neutral'}`}>
+              {settings?.hasIpqsApiKey ? '已 AES-GCM 加密配置' : '默认零 Key 公开源'}
+            </span>
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            留空默认使用 proxycheck.io + 阿里 DoH PTR + PeeringDB + RIPEstat 零 Key 多源交叉验证；填入自有 IPQS Key 可叠加 FraudScore 多源放大评分（密钥加密落盘、绝不明文回传）。
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              className="clean-input mono"
+              type="password"
+              style={{ height: 30, fontSize: 11.5 }}
+              placeholder={settings?.hasIpqsApiKey ? '已加密保存，重新输入可替换' : '输入 IPQS API Key（可选）'}
+              value={ipqsKeyInput}
+              onChange={e => setIpqsKeyInput(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn-pill btn-indigo btn-sm"
+              disabled={savingIpqs || !ipqsKeyInput.trim()}
+              onClick={async () => {
+                setSavingIpqs(true);
+                try {
+                  const res = await api.updateIsolation({ ipqsApiKey: ipqsKeyInput.trim() });
+                  setSettings(res.settings);
+                  setIpqsKeyInput('');
+                  await onReloadOverview();
+                  onToast('已加密保存 IPQS API Key，下次纯净度体检自动生效');
+                } finally {
+                  setSavingIpqs(false);
+                }
+              }}
+            >
+              保存
+            </button>
+            {settings?.hasIpqsApiKey && (
+              <button
+                type="button"
+                className="btn-pill btn-soft btn-sm"
+                disabled={savingIpqs}
+                onClick={async () => {
+                  setSavingIpqs(true);
+                  try {
+                    const res = await api.updateIsolation({ ipqsApiKey: '__CLEAR__' });
+                    setSettings(res.settings);
+                    await onReloadOverview();
+                    onToast('已清除 IPQS API Key，恢复免费公开源模式');
+                  } finally {
+                    setSavingIpqs(false);
+                  }
+                }}
+              >
+                清除
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="soft-divider" />
+
+        <div style={{ padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <div style={{ fontWeight: 600, fontSize: 12.5 }}>可选双 ISP 情报源：ipapi.is 完整版 API Key</div>
+            <span className={`pill-tag pill-tag--xs ${settings?.hasIpApiIsKey ? 'tag-emerald' : 'tag-neutral'}`}>
+              {settings?.hasIpApiIsKey ? '已 AES-GCM 加密配置' : '可选（免费注册 1000 次/日）'}
+            </span>
+          </div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            ipapi.is 免费无 Key 档已隐藏 ASN 类型与双 ISP 字段；填入免费注册的 Key 后可精确识别双 ISP 住宅与 abuser_score。
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              className="clean-input mono"
+              type="password"
+              style={{ height: 30, fontSize: 11.5 }}
+              placeholder={settings?.hasIpApiIsKey ? '已加密保存，重新输入可替换' : '输入 ipapi.is API Key（可选）'}
+              value={ipApiIsKeyInput}
+              onChange={e => setIpApiIsKeyInput(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn-pill btn-indigo btn-sm"
+              disabled={savingIpApiIs || !ipApiIsKeyInput.trim()}
+              onClick={async () => {
+                setSavingIpApiIs(true);
+                try {
+                  const res = await api.updateIsolation({ ipApiIsKey: ipApiIsKeyInput.trim() });
+                  setSettings(res.settings);
+                  setIpApiIsKeyInput('');
+                  await onReloadOverview();
+                  onToast('已加密保存 ipapi.is API Key，下次纯净度体检自动生效');
+                } finally {
+                  setSavingIpApiIs(false);
+                }
+              }}
+            >
+              保存
+            </button>
+            {settings?.hasIpApiIsKey && (
+              <button
+                type="button"
+                className="btn-pill btn-soft btn-sm"
+                disabled={savingIpApiIs}
+                onClick={async () => {
+                  setSavingIpApiIs(true);
+                  try {
+                    const res = await api.updateIsolation({ ipApiIsKey: '__CLEAR__' });
+                    setSettings(res.settings);
+                    await onReloadOverview();
+                    onToast('已清除 ipapi.is API Key');
+                  } finally {
+                    setSavingIpApiIs(false);
+                  }
+                }}
+              >
+                清除
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

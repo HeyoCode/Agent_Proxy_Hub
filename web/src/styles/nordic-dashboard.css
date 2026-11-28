@@ -2791,3 +2791,66 @@ html[data-mini='1'] #root {
 .insp-quota-strip .meter-track {
   background: rgba(128, 138, 178, 0.18);
 }
+
+.purity-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.2s cubic-bezier(0.22, 1.28, 0.36, 1), opacity 0.15s ease;
+}
+.purity-pill-btn:hover {
+  transform: translateY(-0.5px);
+  opacity: 0.92;
+}
+.purity-pill-btn.tone-ok {
+  background: var(--accent-emerald-soft);
+  color: var(--accent-emerald-text);
+  border-color: rgba(16, 185, 129, 0.26);
+}
+.purity-pill-btn.tone-indigo {
+  background: var(--accent-indigo-soft);
+  color: var(--accent-indigo);
+  border-color: rgba(99, 102, 241, 0.26);
+}
+.purity-pill-btn.tone-warn {
+  background: var(--accent-amber-soft);
+  color: var(--accent-amber-text);
+  border-color: rgba(245, 158, 11, 0.28);
+}
+.purity-pill-btn.tone-critical {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--accent-coral-text);
+  border-color: rgba(239, 68, 68, 0.32);
+}
+.purity-pill-btn.tone-idle {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border-color: var(--divider);
+  font-weight: 500;
+}
+
+.insp-risk-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  font-size: 10.5px;
+}
+.insp-risk-banner.is-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: var(--accent-amber-text);
+}
+.insp-risk-banner.is-critical {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  color: var(--accent-coral-text);
+}

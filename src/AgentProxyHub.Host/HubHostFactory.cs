@@ -121,7 +121,11 @@ public static class HubHostFactory
         bool? GlobalKillSwitch,
         bool? EnableIpv6,
         bool? AutoHealthCheckEnabled = null,
-        int? AutoHealthCheckMinutes = null);
+        int? AutoHealthCheckMinutes = null,
+        bool? InjectWebRtcGuard = null,
+        bool? AlignExitTimezoneOnLaunch = null,
+        string? IpqsApiKey = null,
+        string? IpApiIsKey = null);
 
     public sealed record PricingUpsertRequest(
         string Pattern,
@@ -197,8 +201,10 @@ public static class HubHostFactory
         builder.Services.AddSingleton(usageService);
         var externalQuotaProvider = new ExternalQuotaProviderService();
         var claudeOAuthClient = new ClaudeOAuthQuotaClient();
+        var purityAnalyzer = new NodePurityAnalyzer();
         builder.Services.AddSingleton(externalQuotaProvider);
         builder.Services.AddSingleton(claudeOAuthClient);
+        builder.Services.AddSingleton(purityAnalyzer);
         builder.Services.AddSingleton(takeoverService);
         builder.Services.AddSingleton(instanceManager);
         builder.Services.AddSingleton(webDavSync);
@@ -261,7 +267,7 @@ public static class HubHostFactory
 
             lock (stateLock)
             {
-                isoSnap = doc.Isolation;
+                isoSnap = doc.Isolation.ToRedactedCopy();
                 orderedSeats = doc.Seats
                     .OrderBy(s => s.IsPinned ? 0 : 1)
                     .ThenBy(s => s.SortOrder)
@@ -290,6 +296,7 @@ public static class HubHostFactory
                 orderedSeats.FirstOrDefault(s => s.Id == "agy"));
             var seatTakeovers = takeoverService.InspectAll(orderedSeats);
             var quotaSummary = usageService.BuildQuotaOverview(quotaDocSnap, traffic, seatTakeovers, liveQuotas: BuildMergedLiveQuotas());
+            var seatRiskAlerts = NodePurityAnalyzer.EvaluateSeatRisks(orderedSeats, instSnap, quotaDocSnap.Nodes);
 
             return new
             {
@@ -309,6 +316,7 @@ public static class HubHostFactory
                 trafficSnapshots = traffic,
                 seatTakeovers,
                 quotaSummary,
+                seatRiskAlerts,
                 sidecarEngine = sidecar.GetStatus(),
                 cliSnippets
             };
@@ -1016,10 +1024,169 @@ public static class HubHostFactory
             lock (stateLock) store.Save(doc);
             Interlocked.Increment(ref stateRevision);
             if (target.Status == "online")
+            {
                 HubEventLogger.Default.Info("VERIFY", $"节点「{target.Name}」验真通过：{target.ExitIp} ({target.LatencyMs ?? 1} ms)");
+                // 验真通过后，若无纯净度缓存或已超过 24 小时，后台静默补充五维纯净度体检（不阻塞验真响应）
+                bool needPurity = target.Purity == null || (DateTimeOffset.Now - target.Purity.CheckedAt).TotalHours >= 24;
+                if (needPurity && !isVerifyOnly)
+                {
+                    var nodeRef = target;
+                    var isoRef = iso;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var report = await purityAnalyzer.AnalyzeNodeAsync(nodeRef, isoRef, stoppingToken);
+                            if (report != null)
+                            {
+                                lock (stateLock)
+                                {
+                                    nodeRef.Purity = report;
+                                    store.Save(doc);
+                                }
+                                Interlocked.Increment(ref stateRevision);
+                            }
+                        }
+                        catch { }
+                    }, stoppingToken);
+                }
+            }
             else
+            {
                 HubEventLogger.Default.Warn("VERIFY", $"节点「{target.Name}」验真离线：{target.IspSummary}");
+            }
             return Results.Ok(target.ToRedactedCopy());
+        });
+
+        app.MapPost("/api/nodes/{id}/purity", async (string id, bool? force, CancellationToken ct) =>
+        {
+            ProxyNode? target;
+            IsolationSettings iso;
+            lock (stateLock)
+            {
+                target = doc.Nodes.FirstOrDefault(n => n.Id == id);
+                iso = doc.Isolation;
+            }
+            if (target == null) return Results.NotFound();
+            if (target.Protocol == ProxyProtocol.DIRECT_PHYSICAL || target.IsInfoEntry)
+                return Results.Ok(target.ToRedactedCopy());
+
+            if (target.Purity != null && force != true && (DateTimeOffset.Now - target.Purity.CheckedAt).TotalHours < 24)
+                return Results.Ok(target.ToRedactedCopy());
+
+            // 若当前 ExitIp 不是合法公网 IP（如尚未验真或此前回落成了域名），先轻量探测真实出口 IP
+            if (!NodePurityAnalyzer.IsValidPublicExitIp(target.ExitIp))
+            {
+                using var pCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                pCts.CancelAfter(TimeSpan.FromSeconds(8));
+                var probed = await healthChecker.ProbeExitIpOnlyAsync(target, iso, pCts.Token);
+                if (probed.Ok && NodePurityAnalyzer.IsValidPublicExitIp(probed.Ip))
+                {
+                    lock (stateLock)
+                    {
+                        target.ExitIp = probed.Ip!;
+                        target.Status = "online";
+                        if (probed.ElapsedMs > 0 && target.LatencyMs == null) target.LatencyMs = probed.ElapsedMs;
+                    }
+                }
+                else
+                {
+                    await healthChecker.VerifyNodeAsync(target, iso, pCts.Token);
+                }
+            }
+
+            var report = await purityAnalyzer.AnalyzeNodeAsync(target, iso, ct);
+            if (report != null)
+            {
+                lock (stateLock)
+                {
+                    target.Purity = report;
+                    store.Save(doc);
+                }
+                Interlocked.Increment(ref stateRevision);
+                HubEventLogger.Default.Info("PURITY", $"节点「{target.Name}」纯净度体检：{report.Score} 分 ({report.Grade} · {report.GradeLabel})");
+            }
+            return Results.Ok(target.ToRedactedCopy());
+        });
+
+        app.MapPost("/api/nodes/purity-all", async (bool? force, CancellationToken ct) =>
+        {
+            List<ProxyNode> targets;
+            int skippedOffline = 0;
+            IsolationSettings iso;
+            lock (stateLock)
+            {
+                var eligible = doc.Nodes
+                    .Where(n => n.Protocol != ProxyProtocol.DIRECT_PHYSICAL && !n.IsInfoEntry)
+                    .ToList();
+                // 凡是已有合法公网 ExitIp，或当前处于 online 状态（可能 ExitIp 暂为域名需补探真实出口 IP）的节点均纳入体检
+                targets = eligible
+                    .Where(n => (NodePurityAnalyzer.IsValidPublicExitIp(n.ExitIp) || string.Equals(n.Status, "online", StringComparison.OrdinalIgnoreCase))
+                                && (force == true || n.Purity == null || (DateTimeOffset.Now - n.Purity.CheckedAt).TotalHours >= 24))
+                    .ToList();
+                skippedOffline = eligible.Count(n => !NodePurityAnalyzer.IsValidPublicExitIp(n.ExitIp) && !string.Equals(n.Status, "online", StringComparison.OrdinalIgnoreCase));
+                iso = doc.Isolation;
+            }
+
+            int analyzed = 0;
+            int skippedNoExitIp = 0;
+            using var gate = new SemaphoreSlim(4, 4);
+            using var batchCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            batchCts.CancelAfter(TimeSpan.FromSeconds(65));
+
+            try
+            {
+                await Task.WhenAll(targets.Select(async n =>
+                {
+                    await gate.WaitAsync(batchCts.Token);
+                    try
+                    {
+                        if (!NodePurityAnalyzer.IsValidPublicExitIp(n.ExitIp))
+                        {
+                            using var pCts = CancellationTokenSource.CreateLinkedTokenSource(batchCts.Token);
+                            pCts.CancelAfter(TimeSpan.FromSeconds(7));
+                            var probed = await healthChecker.ProbeExitIpOnlyAsync(n, iso, pCts.Token);
+                            if (probed.Ok && NodePurityAnalyzer.IsValidPublicExitIp(probed.Ip))
+                            {
+                                lock (stateLock) { n.ExitIp = probed.Ip!; }
+                            }
+                            else
+                            {
+                                Interlocked.Increment(ref skippedNoExitIp);
+                                return;
+                            }
+                        }
+
+                        var report = await purityAnalyzer.AnalyzeNodeAsync(n, iso, batchCts.Token);
+                        if (report != null)
+                        {
+                            lock (stateLock) { n.Purity = report; }
+                            Interlocked.Increment(ref analyzed);
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }));
+            }
+            catch (OperationCanceledException) { }
+
+            lock (stateLock)
+            {
+                if (analyzed > 0) store.Save(doc);
+                Interlocked.Increment(ref stateRevision);
+                HubEventLogger.Default.Info("PURITY", $"批量线路纯净度体检完成：{analyzed}/{targets.Count} 条更新，离线跳过 {skippedOffline} 条，未取到公网IP {skippedNoExitIp} 条");
+                return Results.Ok(new
+                {
+                    analyzed,
+                    totalCandidates = targets.Count,
+                    skippedOffline,
+                    skippedNoExitIp,
+                    nodes = doc.Nodes.Select(x => x.ToRedactedCopy()).ToList()
+                });
+            }
         });
 
         app.MapPost("/api/nodes/verify-all", async (CancellationToken ct) =>
@@ -1268,7 +1435,8 @@ public static class HubHostFactory
                 }
             }
 
-            var (ok, message) = takeoverService.LaunchWithProxy(seat);
+            string? exitTz = iso.AlignExitTimezoneOnLaunch ? boundNode?.Purity?.ExitTimezone : null;
+            var (ok, message) = takeoverService.LaunchWithProxy(seat, injectWebRtcGuard: iso.InjectWebRtcGuard, exitTimezone: exitTz);
             HubEventLogger.Default.Info("PROXY", $"受控启动 {seat.Name} (:{seat.LocalPort}) -> {message}");
             return Results.Ok(new
             {
@@ -1542,7 +1710,7 @@ public static class HubHostFactory
             {
                 return Results.Ok(new
                 {
-                    settings = doc.Isolation,
+                    settings = doc.Isolation.ToRedactedCopy(),
                     adapters = nicManager.GetAdapters(),
                     lockedAdapter = nicManager.GetLockedAdapter(),
                     sidecarEngine = sidecar.GetStatus()
@@ -1577,16 +1745,46 @@ public static class HubHostFactory
                 if (req.EnableIpv6.HasValue) doc.Isolation.EnableIpv6 = req.EnableIpv6.Value;
                 if (req.AutoHealthCheckEnabled.HasValue) doc.Isolation.AutoHealthCheckEnabled = req.AutoHealthCheckEnabled.Value;
                 if (req.AutoHealthCheckMinutes.HasValue) doc.Isolation.AutoHealthCheckMinutes = Math.Clamp(req.AutoHealthCheckMinutes.Value, 1, 60);
+                if (req.InjectWebRtcGuard.HasValue) doc.Isolation.InjectWebRtcGuard = req.InjectWebRtcGuard.Value;
+                if (req.AlignExitTimezoneOnLaunch.HasValue) doc.Isolation.AlignExitTimezoneOnLaunch = req.AlignExitTimezoneOnLaunch.Value;
+                if (req.IpqsApiKey != null)
+                {
+                    string cleanKey = req.IpqsApiKey.Trim();
+                    if (cleanKey == "__CLEAR__")
+                    {
+                        doc.Isolation.IpqsApiKey = null;
+                        doc.Isolation.HasIpqsApiKey = false;
+                    }
+                    else if (!string.IsNullOrEmpty(cleanKey))
+                    {
+                        doc.Isolation.IpqsApiKey = cleanKey;
+                        doc.Isolation.HasIpqsApiKey = true;
+                    }
+                }
+                if (req.IpApiIsKey != null)
+                {
+                    string cleanKey = req.IpApiIsKey.Trim();
+                    if (cleanKey == "__CLEAR__")
+                    {
+                        doc.Isolation.IpApiIsKey = null;
+                        doc.Isolation.HasIpApiIsKey = false;
+                    }
+                    else if (!string.IsNullOrEmpty(cleanKey))
+                    {
+                        doc.Isolation.IpApiIsKey = cleanKey;
+                        doc.Isolation.HasIpApiIsKey = true;
+                    }
+                }
 
                 nicManager.Refresh(doc.Isolation.LockedPhysicalNicId);
                 store.Save(doc);
                 Interlocked.Increment(ref stateRevision);
                 if (!isVerifyOnly)
                     proxyServer.UpdateTopology(BuildEffectiveSeats(doc), doc.Nodes, doc.Isolation);
-                HubEventLogger.Default.Info("NIC", $"更新隔离策略（网卡={nicManager.GetLockedAdapter()?.Name ?? "未锁定"} · 自动巡检={(doc.Isolation.AutoHealthCheckEnabled ? $"{doc.Isolation.AutoHealthCheckMinutes}m" : "关闭")}）");
+                HubEventLogger.Default.Info("NIC", $"更新隔离策略（网卡={nicManager.GetLockedAdapter()?.Name ?? "未锁定"} · WebRTC防护={doc.Isolation.InjectWebRtcGuard}）");
                 return Results.Ok(new
                 {
-                    settings = doc.Isolation,
+                    settings = doc.Isolation.ToRedactedCopy(),
                     adapters = nicManager.GetAdapters(),
                     lockedAdapter = nicManager.GetLockedAdapter(),
                     sidecarEngine = sidecar.GetStatus()

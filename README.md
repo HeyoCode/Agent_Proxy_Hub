@@ -4,9 +4,9 @@
 
 # Agent Proxy Hub
 
-**专为海外 AI 应用打造的跨平台独立出口代理网关、无损接管器与免解密用量统计中心**
+**专为 Claude / ChatGPT / Antigravity / Cursor 打造的跨平台独立出口代理网关、防封号风控护盾与免解密用量统计中心**
 
-*让 Claude (Code / Desktop)、ChatGPT / Codex、Antigravity、Cursor、Windsurf、Kiro、VS Code Copilot、Zed、Trae、CodeBuddy、OpenClaw 等 **21 款 AI 应用**各自独占纯净静态出口 IP（支持账号多开隔离），与 Clash / Mihomo / Surge 平行共处、互不串线*
+*让 Claude (Code / Desktop)、ChatGPT / Codex、Antigravity、Cursor、Windsurf、Kiro、VS Code Copilot、Zed、Trae、CodeBuddy、OpenClaw 等 **21 款 AI 应用**各自独占纯净静态住宅出口 IP（支持账号多开隔离），结合 **「出口国家硬门禁 × 五维线路纯净度评分」** 与底层物理网卡直绑技术，彻底告别账号封禁、降智、Cloudflare 1020 与 Clash / Mihomo 串线*
 
 <p>
   <a href="https://github.com/HeyoCode/Agent_Proxy_Hub/releases">
@@ -34,6 +34,7 @@
 
 <p>
   <a href="#-核心特性">核心特性</a> •
+  <a href="#-国家门禁--线路评分双保险防封号组合">国家门禁 × 线路评分</a> •
   <a href="#-界面预览">界面预览</a> •
   <a href="#-物理硬件直出架构">架构原理</a> •
   <a href="#-支持应用与无损接管矩阵">21 款支持应用</a> •
@@ -92,11 +93,28 @@
       <p>内置独立命令行工具 <strong><code>aph</code></strong>（<code>UseProxy=false</code> 直连本机网关），支持脚本查询、切换线路、接管与维护；内置 <strong>Remote-SSH 反向代理隧道生成器</strong>及配置目录失效备份一键清理。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🔒 国家门禁 · 隐私护盾 · 日志回填与 WebDAV 同步</h3>
-      <p>支持各席位<strong>出口国家硬门禁</strong>与 <strong>Fail-Close 熔断锁</strong>；本地凭据与 <strong>WebDAV 跨机同步</strong>均采用 <strong>AES-256-GCM 加密</strong>，诊断中心支持磁盘日志启动自动回填与全局隐私打码。</p>
+      <h3>🔒 国家门禁 × 五维纯净度评分 · 主动避险护盾</h3>
+      <p>零 Key 聚合 <code>proxycheck.io</code> + 阿里 DoH PTR + <code>PeeringDB</code> + <code>RIPEstat</code> 实现 <strong>S/A/B/C 五维线路纯净度交叉评分</strong>（反 PeeringDB 自申报造假、识别跨国广播 IP 与同 IP 多席位冲突），配合 <strong>出口国家硬门禁</strong>、<strong>防 WebRTC 泄露参数注入</strong>与 <strong>TZ 时区对齐</strong>，一键换纯净线。</p>
     </td>
   </tr>
 </table>
+
+---
+
+## 🛡️ 国家门禁 × 线路评分：双保险防封号组合
+
+<p align="center">
+  <img src="docs/screenshots/purity-country-guard-promo.png" alt="Agent Proxy Hub 出口国家硬门禁与五维线路纯净度评分组合防护架构图 — Claude ChatGPT Antigravity 防封号与 FraudScore 避险" width="100%" />
+</p>
+<p align="center"><sub><strong>选线先体检 → 启动硬拦截 → 运行防泄露</strong> · 将静态 IP 纯净度评估与启动前国家门禁合二为一，彻底堵死 AI 账号风控与 1020 拦截盲区</sub></p>
+
+单一防护往往存在致命盲区：**只看国家**容易踩进「美国机房/共享 VPN 黑名单 IP」（高 FraudScore 直接触发 Claude 封号或 ChatGPT 降智）；**只看纯净度**则挡不住机场订阅刷新后出口悄然漂移到香港/不支持地区。将 **「五维线路纯净度评分」** 与 **「出口国家硬门禁」** 组合使用，可构建三道无死角防线：
+
+| 防护阶段 | 核心机制 | 解决的真实风控痛点 |
+| :--- | :--- | :--- |
+| **1. 选线防雷（事前）** | **五维纯净度多源交叉评分（0–100 / S·A·B·C）**<br/>零 Key 整合 `proxycheck.io` + 阿里 DoH PTR + `PeeringDB` + `RIPEstat`（支持可选 `IPQS` / `ipapi.is` Key） | 一票否决机房/VPN 落地与 PeeringDB 自申报造假，精准区分**原生住宅 ISP**、**Tier-1 商宽/骨干网**与**高危污染 IP**，并识别跨国广播 IP；高危或同 IP 多开冲突时支持右侧栏**一键「换纯净线」**。 |
+| **2. 启动硬拦（事中）** | **出口国家硬门禁 (`ExpectedCountryCode`)**<br/>受控启动前实时实流核验真实出口国家（如锁定 `US / JP / SG`） | 哪怕订阅更新、节点故障切换导致出口漂移至 `HK / CN` 或未授权地区，**在软件发出第一个 API 请求前直接阻断启动**，杜绝「开软件瞬间被风控标记」。 |
+| **3. 运行隔离（事后）** | **物理网卡直绑 + WebRTC 防泄露 + TZ 时区对齐 + Fail-Close 熔断** | Chromium/Electron 系 AI 应用自动注入 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`，按需对齐出口地理时区 `TZ`，线路断开即原地熔断绝不回落本机真实 IP。 |
 
 ---
 
@@ -107,7 +125,7 @@
 <p align="center">
   <img src="docs/screenshots/dashboard-dark.png" alt="Agent Proxy Hub 深色主题主控制台" width="100%" />
 </p>
-<p align="center"><sub><strong>深色主控制台（v0.8.1）</strong> · 物理网卡硬件直绑、自动绕过虚拟隧道、21 款 AI 应用独立出口席位、右侧实时吞吐检视栏与出口坐标雷达</sub></p>
+<p align="center"><sub><strong>深色主控制台（v0.8.2）</strong> · 物理网卡硬件直绑、自动绕过虚拟隧道、21 款 AI 应用独立出口席位、右侧实时吞吐检视栏与出口坐标雷达</sub></p>
 
 ### 2. 用量统计 · 订阅优先纯用量、512K 上下文微瓶与三层实时配额
 
@@ -116,12 +134,12 @@
 </p>
 <p align="center"><sub><strong>订阅纯用量与实时配额舱</strong> · 订阅模式零美元噪音、512K 上下文发光微瓶、Codex 原生限额 / Claude OAuth 独立出口实时配额 / 外部 JSON CLI 适配器无缝融合</sub></p>
 
-### 3. 独立线路池 · 订阅流量进度卡、伪节点自动收纳与全协议 AI 验真
+### 3. 独立线路池 · 五维纯净度体检、风险提示条与订阅流量进度卡
 
 <p align="center">
-  <img src="docs/screenshots/nodes-pool.png" alt="Agent Proxy Hub 独立线路池与订阅流量进度卡" width="100%" />
+  <img src="docs/screenshots/nodes-pool.png" alt="Agent Proxy Hub 独立线路池 — 五维纯净度评分 S/A/B/C 胶囊与右侧风险提示换纯净线" width="100%" />
 </p>
-<p align="center"><sub><strong>独立线路池</strong> · 顶部聚合展示订阅剩余流量与到期倒计时、自动收纳提示类伪节点免无效测速，L1/L2 全协议并列展示 Claude / ChatGPT / Antigravity 物理直连延迟</sub></p>
+<p align="center"><sub><strong>独立线路池（v0.8.2）</strong> · 工具栏一键「纯净度体检」、表格内嵌 S/A/B/C 评分胶囊（点击展开五维诊断与情报源置信度），右侧检视栏联动「出口国家门禁」与高危/同 IP 冲突一键「换纯净线」</sub></p>
 
 <details>
 <summary>☀️ <strong>点击展开：浅色主题（Light Mode）主控制台预览</strong></summary>
@@ -213,8 +231,8 @@ flowchart LR
 ### 方式一：直接下载安装程序（推荐）
 
 前往 [**GitHub Releases**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases) 下载对应平台最新安装包：
-- **Windows x64**：`AgentProxyHub-Setup-v0.8.1-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式与 `--minimized` 开机静默托盘自启，覆盖升级自动接管旧实例）
-- **macOS**：`AgentProxyHub-v0.8.1-macos-arm64.dmg`
+- **Windows x64**：`AgentProxyHub-Setup-v0.8.2-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式与 `--minimized` 开机静默托盘自启，覆盖升级自动接管旧实例）
+- **macOS**：`AgentProxyHub-v0.8.2-macos-arm64.dmg`
 
 ### 方式二：3 步完成首次配置
 
@@ -292,8 +310,8 @@ Agent_Proxy_Hub/
 ├── macos/                              # macOS 原生菜单栏 NSPopover + WKWebView 宿主与脚本
 ├── web/                                # React 19 + TypeScript + Vite 前端（双主题自适应 + 隐私护盾 + 365天热力图）
 ├── installer/                          # Inno Setup 6 (Windows) 与 DMG (macOS) 打包脚本
-├── tests/AgentProxyHub.Tests/          # 53 项 xUnit 测试（多协议 / 21 应用 / 三层配额 / 订阅清洗 / 容灾 / CLI）
-└── docs/screenshots/                   # README 展示截图资源
+├── tests/AgentProxyHub.Tests/          # 57 项 xUnit 测试（多协议 / 21 应用 / 五维纯净度与反造假 / 三层配额 / 容灾 / CLI）
+└── docs/screenshots/                   # README 展示截图与宣传图资源
 ```
 
 ### 从源码编译与运行
@@ -303,7 +321,7 @@ Agent_Proxy_Hub/
 pnpm --dir web install --frozen-lockfile --config.node-linker=hoisted --config.package-import-method=copy
 pnpm --dir web build
 
-# 2. 运行全套 xUnit 单元测试（53 项全绿）
+# 2. 运行全套 xUnit 单元测试（57 项全绿）
 dotnet test AgentProxyHub.sln -c Release
 
 # 3. 命令行脚本控制示例 (aph CLI)
@@ -321,16 +339,16 @@ dotnet run --project src/AgentProxyHub.Host/AgentProxyHub.Host.csproj -c Release
 
 ```powershell
 # Windows 轻量安装程序（需安装 Inno Setup 6）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.1
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.2
 
 # Windows 离线独立版（内置完整 .NET 10 运行时）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.1 -SelfContained
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.2 -SelfContained
 ```
 
 ```bash
 # macOS Apple Silicon / Intel DMG 镜像
 chmod +x installer/macos/build-dmg.sh
-./installer/macos/build-dmg.sh osx-arm64 0.8.1
+./installer/macos/build-dmg.sh osx-arm64 0.8.2
 ```
 
 </details>
@@ -354,8 +372,10 @@ chmod +x installer/macos/build-dmg.sh
 | `POST` | `/api/nodes/manual` | 手动添加单条 L1/L2 全协议独立代理线路（含扩展参数 `extra`） |
 | `POST` | `/api/nodes/batch-import` | 批量解析并去重导入多协议代理节点（支持 Clash YAML / Base64 / URI） |
 | `POST` | `/api/nodes/fetch-subscription` | 拉取机场订阅链接（自动兼容 `clash.meta` / `v2rayN` 与可选代理）并实时预览 |
-| `POST` | `/api/nodes/{id}/verify` | 物理网卡直连并发验真单个节点（6s 硬超时自动熔断停止 + 单次最快 RTT） |
+| `POST` | `/api/nodes/{id}/verify` | 物理网卡直连并发验真单个节点（6s 硬超时自动熔断停止 + 后台静默补跑五维纯净度体检） |
 | `POST` | `/api/nodes/verify-all` | 全量节点物理直连验真（L2 并集预热 + 8 路并发 + 22s 总超时上限 + 支持前端 Abort 取消） |
+| `POST` | `/api/nodes/{id}/purity` | 对单个节点执行多源交叉五维纯净度体检（`?force=true` 跳过 24h 缓存，自动补探公网出口 IP） |
+| `POST` | `/api/nodes/purity-all` | 批量执行线路池五维纯净度体检（4 路并发 + 10m 同 IP 情报去重 + 离线/无 IP 透明统计） |
 | `GET` | `/api/subscriptions` | 获取已托管订阅源脱敏列表（不含明文 Token/URL 路径） |
 | `POST` | `/api/subscriptions` | 创建或更新托管订阅源并执行首次增量导入（支持 `profile-title` 自动命名） |
 | `POST` | `/api/subscriptions/{id}/refresh` | 手动刷新指定订阅源，含席位出口**快照防漂移锁定**检查 |
@@ -412,6 +432,23 @@ chmod +x installer/macos/build-dmg.sh
 - **无感静默巡检**：后台每 5 分钟仅以并发 3 挑取活跃席位绑定及最久未测的优先节点（最多 16 条）做轻量探测，自动避让手动全量验真，绝不占满本地连接池或卡顿对话。
 
 </details>
+
+<details>
+<summary><strong>5. 如何搭配「线路纯净度评分」与「出口国家硬门禁」最大化避免 Claude / ChatGPT 封号与 1020 拦截？</strong></summary>
+
+1. 先在 **「独立线路池」** 点击 **「纯净度体检」**，筛选出 **S 级（原生住宅 ISP）** 或无代理标记的 **A 级** 节点绑定给主力 Claude / ChatGPT / Antigravity 席位，避免多个高敏账号共用同一个出口 IP；
+2. 在右侧检视栏为每个高敏席位锁定 **「国家门禁」**（如 `US` 或 `JP`），后续通过受控启动或订阅刷新时，若出口漂移至香港/不支持地区将直接硬拦截；
+3. 保持 **「底层防泄露与隔离」** 中的 **防 WebRTC 泄露参数** 开启，必要时开启 **出口时区对齐 (`TZ`)**，若拥有 `IPQS` 或 `ipapi.is` Key 可选填入进一步提升双 ISP 与 FraudScore 精度。
+
+</details>
+
+---
+
+## 🔍 适用场景与核心关键词
+
+- **AI 开发者独立代理分流**：Claude Code / Claude Desktop / ChatGPT / Codex CLI / Antigravity / Cursor / Windsurf / Kiro / VS Code Copilot / Zed / Trae / CodeBuddy 独立端口代理隔离与多账号防关联。
+- **AI 账号防封号与 IP 纯净度体检**：住宅 ISP / 双 ISP 识别、FraudScore / proxycheck 风险评分、Cloudflare 1020 防护、跨国广播 IP 检测、出口国家硬门禁、WebRTC 防泄露与时区对齐。
+- **与现有代理工具零冲突共存**：Clash / Clash Verge / Mihomo / Surge 平行共存、物理网卡 `IP_UNICAST_IF` / `IP_BOUND_IF` 硬件直绑、TLS SNI 还原与 Fake-IP 剥离、免解密 Token 用量与三层真实配额监控。
 
 ---
 

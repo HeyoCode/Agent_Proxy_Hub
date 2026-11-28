@@ -2,6 +2,16 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v0.8.2] - 2026-11-28
+
+### 🛡️ 五维线路纯净度多源交叉评分与主动避险防护
+- **多源交叉验证纯净度引擎 (`NodePurityAnalyzer`)**：零 API Key 默认聚合 `proxycheck.io`（主类型/代理/风险分）、**阿里 DoH PTR**（国内毫秒级反查，Cloudflare DoH 兜底）、`PeeringDB`（24h ASN 缓存）与 `RIPEstat`（RIR 注册国家识别广播 IP），围绕 **ASN 资产层级（35 分）、多源信誉与联动放大（25 分）、rDNS/PTR 反向解析（15 分）、AI 实测与 CF 挑战（15 分）、地理一致性与 TLS 安全（10 分）** 输出 0–100 分、`S / A / B / C` 等级与置信度；支持反 PeeringDB 自申报造假一票否决、Tier-1 NSP 商宽准确归类、低置信度保守封顶（≤58 分）以及 Tor/Cloudflare 挑战硬封顶（≤38 分）。
+- **独立线路池体检与五维诊断弹窗 (`NodesView`)**：工具栏新增「纯净度体检」（4 路并发 + 10m 同 IP 情报去重 + 24h 缓存，自动为高延迟在线节点补探真实公网出口 IP，离线节点清晰标示「需在线」）；表格内嵌可点击评分胶囊，弹窗透明展示置信度、参与判定情报源清单、五维明细与整改建议。
+- **「出口国家硬门禁 × 线路评分」组合避险与一键换纯净线 (`RightInspector`)**：自动识别高危/机房节点绑定、多席位共用同一公网出口 IP 关联风险及 ≥3 小时时区偏差，高危或冲突时支持一键切换至池内最高分在线纯净节点（≥65 分），与启动前出口国家硬门禁形成事前选线 + 事中硬拦双保险。
+- **受控启动防 WebRTC 泄露与出口时区对齐 (`AppProxyTakeoverService` / `IsolationView`)**：受控启动 Antigravity、Claude Desktop、Cursor、Windsurf、Kiro、VS Code、Trae、CodeBuddy 时默认注入 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`，并支持按需自动对齐出口地理时区 `TZ`；支持可选 `IPQS` 与 `ipapi.is` 完整版 API Key（均经 `CredentialVault` AES-256-GCM 加密落盘并脱敏输出）。全套 xUnit 单元测试扩充至 **57 项全绿**。
+
+---
+
 ## [v0.8.1] - 2026-11-28
 
 ### 📊 订阅优先纯用量重构与三层真实配额升级

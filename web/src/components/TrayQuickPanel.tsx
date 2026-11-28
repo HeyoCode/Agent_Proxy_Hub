@@ -289,7 +289,7 @@ export const TrayQuickPanel: React.FC = () => {
             }}
           >
             <GitHubIcon size={11} />
-            <span>v{project?.version ?? '0.8.1'}</span>
+            <span>v{project?.version ?? '0.8.2'}</span>
           </button>
           <span className="tray-footer-sep">·</span>
           <button
