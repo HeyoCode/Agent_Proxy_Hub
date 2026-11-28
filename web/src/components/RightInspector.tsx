@@ -8,6 +8,7 @@ import {
   RecentConnectionEntry,
   api,
   formatBytes,
+  formatCompactTokens,
   formatRate
 } from '../api';
 import { maskEndpoint, maskIp } from '../privacy';
@@ -442,7 +443,15 @@ export const RightInspector: React.FC<Props> = ({
               </div>
             </div>
 
-            {(seatQuotaCard || boundTrafficPool) && (
+            {(seatQuotaCard || boundTrafficPool) && (() => {
+              const hasLeftPct = primarySeatWin?.usedPercent != null;
+              const hasRightPct = boundTrafficPool?.remainingPercent != null;
+              const leftLabel = primarySeatWin
+                ? `${primarySeatWin.label} ${primarySeatWin.usedDisplay}`
+                : (seatQuotaCard && seatQuotaCard.todayTokens > 0
+                    ? `今日 ${formatCompactTokens(seatQuotaCard.todayTokens)} Tokens`
+                    : '今日暂无调用');
+              return (
               <div
                 className="insp-quota-strip"
                 title={
@@ -454,9 +463,7 @@ export const RightInspector: React.FC<Props> = ({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 10.5, gap: 6 }}>
                   <span className="cell-ellipsis" style={{ color: 'var(--insp-val)', fontWeight: 600 }}>
-                    {primarySeatWin
-                      ? `${primarySeatWin.label} ${primarySeatWin.usedDisplay}`
-                      : (quotaSummary?.dailySpentUsd ? `今日 $${quotaSummary.dailySpentUsd.toFixed(2)}` : '配额就绪')}
+                    {leftLabel}
                   </span>
                   <span
                     className="num nowrap"
@@ -472,30 +479,29 @@ export const RightInspector: React.FC<Props> = ({
                       : (seatQuotaCard?.creditsBadge ?? (bound?.protocol === 'DIRECT_PHYSICAL' ? '直出无限制' : '专线在线'))}
                   </span>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                  <div className="meter-track" style={{ height: 4 }}>
-                    <div
-                      className={`meter-fill tone-${primarySeatWin?.tone ?? 'ok'}`}
-                      style={{
-                        width: `${primarySeatWin?.usedPercent != null
-                          ? Math.max(primarySeatWin.usedPercent > 0 ? 6 : 0, primarySeatWin.usedPercent)
-                          : (seatQuotaCard && seatQuotaCard.todayTokens > 0 ? 35 : 0)}%`
-                      }}
-                    />
+                {(hasLeftPct || hasRightPct) && (
+                  <div style={{ display: 'grid', gridTemplateColumns: hasLeftPct && hasRightPct ? '1fr 1fr' : '1fr', gap: 6 }}>
+                    {hasLeftPct && (
+                      <div className="meter-track" style={{ height: 4 }}>
+                        <div
+                          className={`meter-fill tone-${primarySeatWin?.tone ?? 'ok'}`}
+                          style={{ width: `${Math.max(primarySeatWin!.usedPercent! > 0 ? 6 : 0, primarySeatWin!.usedPercent!)}%` }}
+                        />
+                      </div>
+                    )}
+                    {hasRightPct && (
+                      <div className="meter-track" style={{ height: 4 }}>
+                        <div
+                          className={`meter-fill tone-${boundTrafficPool?.tone ?? 'ok'}`}
+                          style={{ width: `${Math.max(6, boundTrafficPool!.remainingPercent!)}%` }}
+                        />
+                      </div>
+                    )}
                   </div>
-                  <div className="meter-track" style={{ height: 4 }}>
-                    <div
-                      className={`meter-fill tone-${boundTrafficPool?.tone ?? 'ok'}`}
-                      style={{
-                        width: `${boundTrafficPool?.remainingPercent != null
-                          ? Math.max(6, boundTrafficPool.remainingPercent)
-                          : (boundTrafficPool?.remainingBytes != null ? 100 : 100)}%`
-                      }}
-                    />
-                  </div>
-                </div>
+                )}
               </div>
-            )}
+              );
+            })()}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {seat.hasNodeDrift && (

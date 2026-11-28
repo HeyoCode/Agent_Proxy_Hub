@@ -150,7 +150,9 @@ export const FloatingMiniCard: React.FC = () => {
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <span className="num" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
-                    {privacyMode ? '•••' : (snap ? formatBytes(snap.bytesTx + snap.bytesRx) : (bound?.exitIp ?? '直出'))}
+                    {snap
+                      ? formatBytes(snap.bytesTx + snap.bytesRx)
+                      : (bound?.exitIp ? (privacyMode ? '已隐藏' : bound.exitIp) : '直出')}
                   </span>
                   <label className="mini-tiny-switch">
                     <input

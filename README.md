@@ -102,38 +102,32 @@
 
 ## 🖼️ 界面预览
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/dashboard-light.png" alt="主控制台（浅色主题）" />
-      <br />
-      <sub><strong>主控制台（浅色主题）</strong> · AI 应用矢量品牌标、拓扑翻页、前置中转/备用容灾绑定与出口雷达图</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/usage-stats.png" alt="双源用量统计大盘" />
-      <br />
-      <sub><strong>双源用量统计</strong> · 5s 自动增量同步、首字延迟(估)与流速计算、缓存命中率分时柱图与 365 天热力图</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/apps-takeover.png" alt="AI 应用一键无损接管工作台" />
-      <br />
-      <sub><strong>21 款应用接管、多开隔离与 CLI 工作台</strong> · 搜索置顶、多开账号目录隔离、Remote-SSH 与无损接管</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/tray-quick-panel.png" alt="系统托盘原生快捷面板" />
-      <br />
-      <sub><strong>系统托盘圆角快捷面板</strong> · 物理网卡与绕过状态、快捷开关、一键接管与隐藏态零轮询控制</sub>
-    </td>
-  </tr>
-</table>
+### 1. 主控制台 · 硬件直绑隔离、六角分流总控与 21 款应用席位
+
+<p align="center">
+  <img src="docs/screenshots/dashboard-dark.png" alt="Agent Proxy Hub 深色主题主控制台" width="100%" />
+</p>
+<p align="center"><sub><strong>深色主控制台（v0.8.1）</strong> · 物理网卡硬件直绑、自动绕过虚拟隧道、21 款 AI 应用独立出口席位、右侧实时吞吐检视栏与出口坐标雷达</sub></p>
+
+### 2. 用量统计 · 订阅优先纯用量、512K 上下文微瓶与三层实时配额
+
+<p align="center">
+  <img src="docs/screenshots/usage-stats.png" alt="Agent Proxy Hub 订阅纯用量与三层实时配额大盘" width="100%" />
+</p>
+<p align="center"><sub><strong>订阅纯用量与实时配额舱</strong> · 订阅模式零美元噪音、512K 上下文发光微瓶、Codex 原生限额 / Claude OAuth 独立出口实时配额 / 外部 JSON CLI 适配器无缝融合</sub></p>
+
+### 3. 独立线路池 · 订阅流量进度卡、伪节点自动收纳与全协议 AI 验真
+
+<p align="center">
+  <img src="docs/screenshots/nodes-pool.png" alt="Agent Proxy Hub 独立线路池与订阅流量进度卡" width="100%" />
+</p>
+<p align="center"><sub><strong>独立线路池</strong> · 顶部聚合展示订阅剩余流量与到期倒计时、自动收纳提示类伪节点免无效测速，L1/L2 全协议并列展示 Claude / ChatGPT / Antigravity 物理直连延迟</sub></p>
 
 <details>
-<summary>🌙 <strong>点击展开：深色主题（Dark Mode）主控制台预览</strong></summary>
+<summary>☀️ <strong>点击展开：浅色主题（Light Mode）主控制台预览</strong></summary>
 <br />
 <p align="center">
-  <img src="docs/screenshots/dashboard-dark.png" alt="深色主题主控制台" width="88%" />
+  <img src="docs/screenshots/dashboard-light.png" alt="浅色主题主控制台" width="100%" />
 </p>
 </details>
 
