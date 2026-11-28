@@ -209,6 +209,23 @@ public sealed class QuotaWindowDto
 }
 
 /// <summary>
+/// 外部 JSON CLI 适配器或 Claude OAuth 实时拉取的配额快照（仅存内存缓存，绝不含凭据）
+/// </summary>
+public sealed class LiveQuotaSnapshot
+{
+    public string SeatId { get; set; } = string.Empty;
+    /// <summary>
+    /// external_cli | oauth_api
+    /// </summary>
+    public string SourceKind { get; set; } = "external_cli";
+    public string? PlanBadge { get; set; }
+    public string? CreditsBadge { get; set; }
+    public List<QuotaWindowDto> Windows { get; set; } = new();
+    public DateTimeOffset FetchedAt { get; set; } = DateTimeOffset.Now;
+    public string? Error { get; set; }
+}
+
+/// <summary>
 /// 单个活跃 AI 席位（或多开隔离实例）的动态配额微卡
 /// </summary>
 public sealed class AgentQuotaCardDto
@@ -217,9 +234,21 @@ public sealed class AgentQuotaCardDto
     public string AppName { get; set; } = string.Empty;
     public string? PlanBadge { get; set; }
     public string? CreditsBadge { get; set; }
+    /// <summary>
+    /// native_log | external_cli | oauth_api | local_estimate
+    /// </summary>
+    public string SourceKind { get; set; } = "local_estimate";
+    public string? ProviderError { get; set; }
+    public DateTimeOffset? LiveFetchedAt { get; set; }
     public bool IsRunning { get; set; }
+    public bool ShowCostMode { get; set; }
     public double TodayCostUsd { get; set; }
+    public int TodayRequests { get; set; }
     public long TodayTokens { get; set; }
+    public long TodayEffectiveInputTokens { get; set; }
+    public long TodayOutputTokens { get; set; }
+    public double TodayCacheHitRate { get; set; }
+    public long LatestContextTokens { get; set; }
     public double TodayCacheSavedUsd { get; set; }
     public List<QuotaWindowDto> Windows { get; set; } = new();
     public string HighestTone { get; set; } = "ok"; // ok | warn | critical
@@ -264,6 +293,11 @@ public sealed class QuotaOverviewDto
     public double BurnRateUsdPerHour { get; set; }
     public double TodayCacheSavedUsd { get; set; }
     public double CacheSavingsRatioPercent { get; set; }
+    public long TodayTotalTokens { get; set; }
+    public long WeekTotalTokens { get; set; }
+    public int TodayTotalRequests { get; set; }
+    public int WeekTotalRequests { get; set; }
+    public double TodayCacheHitRate { get; set; }
     public int WarnPercent { get; set; } = 65;
     public int CriticalPercent { get; set; } = 85;
     public string HeadlineStatus { get; set; } = "配额稳态";

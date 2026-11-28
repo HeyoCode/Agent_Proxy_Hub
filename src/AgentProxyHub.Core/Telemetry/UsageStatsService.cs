@@ -472,7 +472,8 @@ public sealed class UsageStatsService
         IReadOnlyList<SeatTakeoverStatus>? takeovers = null,
         DateTimeOffset? nowOverride = null,
         IReadOnlyList<UsageLogEntry>? entriesOverride = null,
-        IReadOnlyDictionary<string, CodexRateLimitSnapshot>? rateLimitsOverride = null)
+        IReadOnlyDictionary<string, CodexRateLimitSnapshot>? rateLimitsOverride = null,
+        IReadOnlyDictionary<string, LiveQuotaSnapshot>? liveQuotas = null)
     {
         bool needsInitialSync;
         lock (_lock)
@@ -512,6 +513,16 @@ public sealed class UsageStatsService
         double dailySpent = Math.Round(todayEntries.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
         double monthlySpent = Math.Round(monthEntries.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
         double todaySaved = Math.Round(todayEntries.Where(e => e.IsPriced).Sum(e => e.CacheSavedUsd), 4);
+
+        long todayTotalTokens = todayEntries.Sum(e => e.TotalTokens);
+        long weekTotalTokens = weekEntries.Sum(e => e.TotalTokens);
+        int todayTotalRequests = todayEntries.Count;
+        int weekTotalRequests = weekEntries.Count;
+        long todayInputAll = todayEntries.Sum(e => e.EffectiveInputTokens + e.CacheReadTokens);
+        long todayCacheReadAll = todayEntries.Sum(e => e.CacheReadTokens);
+        double todayCacheHitRate = todayInputAll > 0
+            ? Math.Round(todayCacheReadAll * 100.0 / todayInputAll, 1)
+            : 0;
 
         double savingsRatio = (dailySpent + todaySaved) > 0
             ? Math.Round(todaySaved * 100.0 / (dailySpent + todaySaved), 1)
@@ -557,19 +568,52 @@ public sealed class UsageStatsService
 
             double sTodayCost = Math.Round(seatToday.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
             long sTodayTokens = seatToday.Sum(e => e.TotalTokens);
+            long sTodayEffIn = seatToday.Sum(e => e.EffectiveInputTokens);
+            long sTodayOut = seatToday.Sum(e => e.OutputTokens);
+            long sTodayCacheRead = seatToday.Sum(e => e.CacheReadTokens);
+            long sTodayInAll = sTodayEffIn + sTodayCacheRead;
+            double sTodayCacheHitRate = sTodayInAll > 0 ? Math.Round(sTodayCacheRead * 100.0 / sTodayInAll, 1) : 0;
             double sTodaySaved = Math.Round(seatToday.Where(e => e.IsPriced).Sum(e => e.CacheSavedUsd), 4);
+            var latestEntry = seatToday.OrderByDescending(e => e.Timestamp).FirstOrDefault()
+                ?? seatWeek.OrderByDescending(e => e.Timestamp).FirstOrDefault();
+            long latestCtxTokens = latestEntry != null
+                ? latestEntry.EffectiveInputTokens + latestEntry.CacheReadTokens
+                : 0;
+            bool showCostMode = rule != null && string.Equals(rule.BillingMode, "budget_usd", StringComparison.OrdinalIgnoreCase);
 
             var windows = new List<QuotaWindowDto>();
             string? planBadge = null;
             string? creditsBadge = null;
+            string sourceKind = "local_estimate";
+            string? providerError = null;
+            DateTimeOffset? liveFetchedAt = null;
 
-            bool hasCustomRule = rule != null && !string.Equals(rule.BillingMode, "auto", StringComparison.OrdinalIgnoreCase);
-            if (hasCustomRule && rule != null)
+            LiveQuotaSnapshot? liveSnap = null;
+            if (liveQuotas != null && liveQuotas.TryGetValue(seat.Id, out var ls))
             {
+                liveSnap = ls;
+                if (!string.IsNullOrWhiteSpace(ls.Error))
+                    providerError = ls.Error;
+                liveFetchedAt = ls.FetchedAt;
+            }
+
+            bool hasLiveWindows = liveSnap != null && liveSnap.Windows.Count > 0;
+            bool hasCustomRule = rule != null && !string.Equals(rule.BillingMode, "auto", StringComparison.OrdinalIgnoreCase);
+
+            if (hasLiveWindows && liveSnap != null)
+            {
+                sourceKind = liveSnap.SourceKind;
+                planBadge = liveSnap.PlanBadge;
+                creditsBadge = liveSnap.CreditsBadge;
+                windows.AddRange(liveSnap.Windows);
+            }
+            else if (hasCustomRule && rule != null)
+            {
+                sourceKind = "local_estimate";
                 BuildWindowsFromCustomRule(seat, rule, snapshot, quotaCfg, warnPct, criticalPct, now, windows);
                 planBadge = rule.BillingMode switch
                 {
-                    "subscription_windows" => "订阅规则",
+                    "subscription_windows" => "订阅周期",
                     "budget_usd" => "预算上限",
                     "token_quota" => "Token 配额",
                     _ => null
@@ -577,6 +621,7 @@ public sealed class UsageStatsService
             }
             else if (codexRl != null)
             {
+                sourceKind = "native_log";
                 if (!string.IsNullOrWhiteSpace(codexRl.PlanType))
                     planBadge = codexRl.PlanType.ToUpperInvariant();
 
@@ -593,58 +638,54 @@ public sealed class UsageStatsService
             }
             else if (seat.Id.Equals("claude", StringComparison.OrdinalIgnoreCase))
             {
-                // Claude Code：自动追踪当前 5 小时滚动会话块
+                // Claude Code：自动追踪当前 5 小时滚动会话块（纯用量，不塞美元噪音）
+                sourceKind = "local_estimate";
                 var blockCutoff = now.AddHours(-5);
                 var blockEntries = FilterEntriesForSeat(snapshot, seat)
                     .Where(e => e.Timestamp.ToLocalTime() >= blockCutoff)
                     .ToList();
 
-                double blockCost = Math.Round(blockEntries.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
                 long blockTokens = blockEntries.Sum(e => e.TotalTokens);
                 DateTimeOffset? resetsAt = blockEntries.Count > 0
                     ? blockEntries.Min(e => e.Timestamp.ToLocalTime()).AddHours(5)
                     : null;
 
-                double? pct = (rule?.DailyBudgetUsd is > 0 && sTodayCost > 0)
-                    ? Math.Round(Math.Clamp(sTodayCost * 100.0 / rule.DailyBudgetUsd.Value, 0, 100), 1)
-                    : null;
-
                 windows.Add(new QuotaWindowDto
                 {
                     Key = "claude-5h",
-                    Label = "5h 会话块",
+                    Label = "5h 用量",
                     WindowMinutes = 300,
-                    UsedPercent = pct,
+                    UsedPercent = null,
                     UsedDisplay = blockEntries.Count > 0
-                        ? $"${blockCost:F2} · {FormatCompactTokenCount(blockTokens)}"
+                        ? $"{FormatCompactTokenCount(blockTokens)} Tokens"
                         : "当前空闲",
-                    SubDisplay = resetsAt.HasValue ? FormatResetCountdown(resetsAt.Value, now) : "新对话即刻开启 5h 计费块",
+                    SubDisplay = resetsAt.HasValue
+                        ? $"{blockEntries.Count} 次 · 估 {FormatResetCountdown(resetsAt.Value, now)}"
+                        : "新对话开启 5h 块",
                     ResetsAt = resetsAt,
                     IsNativeServerPercent = false,
-                    Tone = EvalTone(pct, warnPct, criticalPct)
+                    Tone = "ok"
                 });
 
                 if (seatWeek.Count > 0)
                 {
-                    double wCost = Math.Round(seatWeek.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
                     long wTokens = seatWeek.Sum(e => e.TotalTokens);
                     windows.Add(new QuotaWindowDto
                     {
                         Key = "claude-7d",
-                        Label = "近 7 日累计",
+                        Label = "近 7 日用量",
                         WindowMinutes = 10080,
                         UsedPercent = null,
-                        UsedDisplay = $"${wCost:F2} · {FormatCompactTokenCount(wTokens)}",
-                        SubDisplay = $"本周 {seatWeek.Count} 次调用",
+                        UsedDisplay = $"{FormatCompactTokenCount(wTokens)} Tokens",
+                        SubDisplay = $"{seatWeek.Count} 次调用",
                         Tone = "ok"
                     });
                 }
             }
             else
             {
-                double seatCap = rule?.DailyBudgetUsd is > 0
-                    ? rule.DailyBudgetUsd.Value
-                    : (quotaCfg.DailyBudgetUsd > 0 ? quotaCfg.DailyBudgetUsd : 0);
+                sourceKind = "local_estimate";
+                double seatCap = rule?.DailyBudgetUsd is > 0 ? rule.DailyBudgetUsd.Value : 0;
                 double? pct = seatCap > 0
                     ? Math.Round(Math.Clamp(sTodayCost * 100.0 / seatCap, 0, 100), 1)
                     : null;
@@ -652,14 +693,14 @@ public sealed class UsageStatsService
                 windows.Add(new QuotaWindowDto
                 {
                     Key = "daily",
-                    Label = "今日支出",
+                    Label = pct.HasValue ? "今日支出" : "今日用量",
                     WindowMinutes = 1440,
                     UsedPercent = pct,
                     UsedDisplay = sTodayTokens > 0
-                        ? (pct.HasValue ? $"${sTodayCost:F2} / ${seatCap:F0} ({pct:0.#}%)" : $"${sTodayCost:F2} · {FormatCompactTokenCount(sTodayTokens)}")
+                        ? (pct.HasValue ? $"${sTodayCost:F2} / ${seatCap:F0} ({pct:0.#}%)" : $"{FormatCompactTokenCount(sTodayTokens)} Tokens")
                         : (isRunning ? "端口监听中 · 待调用" : "今日暂无调用"),
                     SubDisplay = seatToday.Count > 0
-                        ? $"今日 {seatToday.Count} 次 · 省 ${sTodaySaved:F2}"
+                        ? $"{seatToday.Count} 次调用"
                         : (seatWeek.Count > 0 ? $"近 7 日 {seatWeek.Count} 次" : null),
                     ResetsAt = todayStart.AddDays(1),
                     Tone = EvalTone(pct, warnPct, criticalPct)
@@ -667,16 +708,15 @@ public sealed class UsageStatsService
 
                 if (seatWeek.Count > seatToday.Count)
                 {
-                    double wCost = Math.Round(seatWeek.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
                     long wTokens = seatWeek.Sum(e => e.TotalTokens);
                     windows.Add(new QuotaWindowDto
                     {
                         Key = "weekly",
-                        Label = "近 7 日累计",
+                        Label = "近 7 日用量",
                         WindowMinutes = 10080,
                         UsedPercent = null,
-                        UsedDisplay = $"${wCost:F2} · {FormatCompactTokenCount(wTokens)}",
-                        SubDisplay = $"共 {seatWeek.Count} 次调用",
+                        UsedDisplay = $"{FormatCompactTokenCount(wTokens)} Tokens",
+                        SubDisplay = $"{seatWeek.Count} 次调用",
                         Tone = "ok"
                     });
                 }
@@ -698,9 +738,18 @@ public sealed class UsageStatsService
                 AppName = seat.Name,
                 PlanBadge = planBadge,
                 CreditsBadge = creditsBadge,
+                SourceKind = sourceKind,
+                ProviderError = providerError,
+                LiveFetchedAt = liveFetchedAt,
                 IsRunning = isRunning,
+                ShowCostMode = showCostMode,
                 TodayCostUsd = sTodayCost,
+                TodayRequests = seatToday.Count,
                 TodayTokens = sTodayTokens,
+                TodayEffectiveInputTokens = sTodayEffIn,
+                TodayOutputTokens = sTodayOut,
+                TodayCacheHitRate = sTodayCacheHitRate,
+                LatestContextTokens = latestCtxTokens,
                 TodayCacheSavedUsd = sTodaySaved,
                 Windows = windows,
                 HighestTone = highestTone,
@@ -756,6 +805,11 @@ public sealed class UsageStatsService
             BurnRateUsdPerHour = burnRate,
             TodayCacheSavedUsd = todaySaved,
             CacheSavingsRatioPercent = savingsRatio,
+            TodayTotalTokens = todayTotalTokens,
+            WeekTotalTokens = weekTotalTokens,
+            TodayTotalRequests = todayTotalRequests,
+            WeekTotalRequests = weekTotalRequests,
+            TodayCacheHitRate = todayCacheHitRate,
             WarnPercent = warnPct,
             CriticalPercent = criticalPct,
             HeadlineStatus = headlineStatus,
@@ -827,24 +881,57 @@ public sealed class UsageStatsService
     {
         void AddBucket(string key, int windowMins, double? limitVal)
         {
-            DateTimeOffset start = windowMins switch
+            DateTimeOffset start;
+            DateTimeOffset? resetAt;
+            string label = FormatWindowLabel(windowMins);
+
+            if (windowMins == 1440)
             {
-                1440 => new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, now.Offset),
-                43200 => new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, now.Offset),
-                _ => now.AddMinutes(-windowMins)
-            };
+                start = new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, now.Offset);
+                resetAt = start.AddDays(1);
+            }
+            else if (windowMins == 43200)
+            {
+                start = new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, now.Offset);
+                resetAt = start.AddMonths(1);
+            }
+            else if (windowMins == 10080)
+            {
+                if (rule.WeeklyResetDayOfWeek is >= 0 and <= 6)
+                {
+                    int targetDow = rule.WeeklyResetDayOfWeek.Value;
+                    int targetHour = Math.Clamp(rule.WeeklyResetHour ?? 0, 0, 23);
+                    int daysBack = ((int)now.DayOfWeek - targetDow + 7) % 7;
+                    var candidate = new DateTimeOffset(now.Year, now.Month, now.Day, targetHour, 0, 0, now.Offset).AddDays(-daysBack);
+                    if (candidate > now) candidate = candidate.AddDays(-7);
+                    start = candidate;
+                    resetAt = candidate.AddDays(7);
+                }
+                else
+                {
+                    // 未配置周重置锚点时，诚实展示「近 7 日累计」，绝不把 7 天前首条日志滚出时间伪造成重置倒计时
+                    start = now.AddDays(-7);
+                    resetAt = null;
+                    label = "近 7 日累计";
+                }
+            }
+            else
+            {
+                start = now.AddMinutes(-windowMins);
+                resetAt = null;
+            }
+
             var list = FilterEntriesForSeat(allEntries, seat)
                 .Where(e => e.Timestamp.ToLocalTime() >= start)
                 .ToList();
 
             double cost = Math.Round(list.Where(x => x.IsPriced && x.CostUsd.HasValue).Sum(x => x.CostUsd!.Value), 4);
             long tokens = list.Sum(x => x.TotalTokens);
-            DateTimeOffset resetAt = windowMins switch
+
+            if (windowMins != 1440 && windowMins != 43200 && windowMins != 10080 && list.Count > 0)
             {
-                1440 => start.AddDays(1),
-                43200 => start.AddMonths(1),
-                _ => list.Count > 0 ? list.Min(x => x.Timestamp.ToLocalTime()).AddMinutes(windowMins) : now.AddMinutes(windowMins)
-            };
+                resetAt = list.Min(x => x.Timestamp.ToLocalTime()).AddMinutes(windowMins);
+            }
 
             double? pct = null;
             string display;
@@ -854,6 +941,11 @@ public sealed class UsageStatsService
                 pct = Math.Round(Math.Clamp(tokens * 100.0 / capTokens, 0, 100), 1);
                 display = $"{FormatCompactTokenCount(tokens)} / {limitVal.Value:0.#}M ({pct:0.#}%)";
             }
+            else if (rule.BillingMode == "budget_usd" && limitVal is > 0)
+            {
+                pct = Math.Round(Math.Clamp(cost * 100.0 / limitVal.Value, 0, 100), 1);
+                display = $"${cost:F2} / ${limitVal.Value:0.##} ({pct:0.#}%)";
+            }
             else if (limitVal is > 0)
             {
                 pct = Math.Round(Math.Clamp(cost * 100.0 / limitVal.Value, 0, 100), 1);
@@ -861,17 +953,35 @@ public sealed class UsageStatsService
             }
             else
             {
-                display = $"${cost:F2} · {FormatCompactTokenCount(tokens)}";
+                // 订阅模式不展示无意义的美元等效金额，只展示纯 Token 用量
+                display = $"{FormatCompactTokenCount(tokens)} Tokens";
+            }
+
+            string subDisplay;
+            if (windowMins == 10080 && !resetAt.HasValue)
+            {
+                subDisplay = list.Count > 0 ? $"{list.Count} 次调用" : "暂无调用";
+            }
+            else if (resetAt.HasValue)
+            {
+                bool isExactAnchor = windowMins is 1440 or 43200 or 10080;
+                subDisplay = list.Count > 0 || isExactAnchor
+                    ? (isExactAnchor ? $"{list.Count} 次 · {FormatResetCountdown(resetAt.Value, now)}" : $"{list.Count} 次 · 估 {FormatResetCountdown(resetAt.Value, now)}")
+                    : "暂无消耗";
+            }
+            else
+            {
+                subDisplay = "暂无消耗";
             }
 
             output.Add(new QuotaWindowDto
             {
                 Key = key,
-                Label = FormatWindowLabel(windowMins),
+                Label = label,
                 WindowMinutes = windowMins,
                 UsedPercent = pct,
                 UsedDisplay = display,
-                SubDisplay = list.Count > 0 ? FormatResetCountdown(resetAt, now) : "当前周期尚无消耗",
+                SubDisplay = subDisplay,
                 ResetsAt = resetAt,
                 Tone = EvalTone(pct, warnPct, criticalPct)
             });

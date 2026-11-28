@@ -281,6 +281,10 @@ export interface SeatQuotaRule {
   secondaryWindowMinutes?: number | null;
   secondaryLimit?: number | null;
   dailyBudgetUsd?: number | null;
+  weeklyResetDayOfWeek?: number | null;
+  weeklyResetHour?: number | null;
+  externalCommand?: string | null;
+  externalPollMinutes?: number;
 }
 
 export interface QuotaBudgetSettings {
@@ -288,6 +292,8 @@ export interface QuotaBudgetSettings {
   monthlyBudgetUsd: number;
   warnPercent: number;
   criticalPercent: number;
+  enableClaudeOAuthQuota?: boolean;
+  claudeOAuthPollMinutes?: number;
   seatRules: Record<string, SeatQuotaRule>;
 }
 
@@ -308,9 +314,18 @@ export interface AgentQuotaCardDto {
   appName: string;
   planBadge?: string | null;
   creditsBadge?: string | null;
+  sourceKind?: 'native_log' | 'external_cli' | 'oauth_api' | 'local_estimate' | string;
+  providerError?: string | null;
+  liveFetchedAt?: string | null;
   isRunning: boolean;
+  showCostMode?: boolean;
   todayCostUsd: number;
+  todayRequests?: number;
   todayTokens: number;
+  todayEffectiveInputTokens?: number;
+  todayOutputTokens?: number;
+  todayCacheHitRate?: number;
+  latestContextTokens?: number;
   todayCacheSavedUsd: number;
   windows: QuotaWindowDto[];
   highestTone: 'ok' | 'warn' | 'critical';
@@ -347,6 +362,11 @@ export interface QuotaOverviewDto {
   burnRateUsdPerHour: number;
   todayCacheSavedUsd: number;
   cacheSavingsRatioPercent: number;
+  todayTotalTokens?: number;
+  weekTotalTokens?: number;
+  todayTotalRequests?: number;
+  weekTotalRequests?: number;
+  todayCacheHitRate?: number;
   warnPercent: number;
   criticalPercent: number;
   headlineStatus: string;
@@ -756,6 +776,8 @@ export const api = {
   getQuotaSettings: () => requestJson<QuotaBudgetSettings>('/api/stats/quota-settings'),
   updateQuotaSettings: (body: QuotaBudgetSettings) =>
     requestJson<QuotaBudgetSettings>('/api/stats/quota-settings', { method: 'PUT', body: JSON.stringify(body) }),
+  refreshLiveQuotas: () =>
+    requestJson<QuotaOverviewDto>('/api/stats/quota-refresh', { method: 'POST' }, 15000),
   getDiagnosticLogs: (params?: { level?: string; keyword?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.level) qs.set('level', params.level);

@@ -66,9 +66,12 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
     monthlyBudgetUsd: 0,
     warnPercent: 65,
     criticalPercent: 85,
+    enableClaudeOAuthQuota: false,
+    claudeOAuthPollMinutes: 5,
     seatRules: {}
   });
   const [savingQuota, setSavingQuota] = useState(false);
+  const [refreshingLiveQuota, setRefreshingLiveQuota] = useState(false);
 
   async function openQuotaModal() {
     try {
@@ -78,6 +81,8 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
         monthlyBudgetUsd: cfg.monthlyBudgetUsd ?? 0,
         warnPercent: cfg.warnPercent ?? 65,
         criticalPercent: cfg.criticalPercent ?? 85,
+        enableClaudeOAuthQuota: Boolean(cfg.enableClaudeOAuthQuota),
+        claudeOAuthPollMinutes: cfg.claudeOAuthPollMinutes ?? 5,
         seatRules: cfg.seatRules ?? {}
       });
     } catch {
@@ -94,11 +99,25 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
       await api.updateQuotaSettings(quotaDraft);
       setQuotaModalOpen(false);
       await loadAll(page);
-      onToast('已更新全局预算护栏与分席位配额规则');
+      onToast('已更新预算护栏、周期锚点与实时配额来源');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存配额规则失败');
     } finally {
       setSavingQuota(false);
+    }
+  }
+
+  async function handleRefreshLiveQuotas() {
+    if (refreshingLiveQuota) return;
+    setRefreshingLiveQuota(true);
+    try {
+      const updatedQuota = await api.refreshLiveQuotas();
+      setData(prev => (prev ? { ...prev, quota: updatedQuota } : prev));
+      onToast('已刷新实时配额快照');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '刷新实时配额失败');
+    } finally {
+      setRefreshingLiveQuota(false);
     }
   }
 
@@ -390,6 +409,15 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
                     {showAllAgents ? '收起次要席位' : `展开全部活跃席位 (${data.quota.activeAgents.length})`}
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="btn-pill btn-soft btn-sm btn-tbl"
+                  disabled={refreshingLiveQuota}
+                  onClick={() => void handleRefreshLiveQuotas()}
+                  title="立即触发一次外部 CLI 与 Claude OAuth 实时配额刷新（仍受 429 冷却保护）"
+                >
+                  {refreshingLiveQuota ? '刷新中...' : '刷新实时配额'}
+                </button>
                 <button type="button" className="btn-pill btn-soft btn-sm btn-tbl" onClick={openQuotaModal}>
                   配额规则与预算
                 </button>
@@ -397,106 +425,168 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
             </div>
 
             <div className="quota-deck-grid">
-              {/* 卡 1：全局预算护栏 & Prompt Cache 净省 */}
-              <div className="quota-card">
-                <div className="quota-card-head">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                    <span className="quota-card-title">全局预算护栏</span>
-                    <span
-                      className={`pill-tag pill-tag--xs ${
-                        (data.quota.dailyUsedPercent ?? 0) >= data.quota.criticalPercent
-                          ? 'tag-coral'
-                          : ((data.quota.dailyUsedPercent ?? 0) >= data.quota.warnPercent ? 'tag-amber' : 'tag-emerald')
-                      }`}
-                    >
-                      {data.quota.dailyBudgetUsd > 0 ? '已启用' : '自由计数'}
+              {/* 卡 1：未设美元预算时显示「全席位总用量」（订阅优先零美元噪音）；设了预算才切为「全局预算护栏」 */}
+              {data.quota.dailyBudgetUsd > 0 || data.quota.monthlyBudgetUsd > 0 ? (
+                <div className="quota-card">
+                  <div className="quota-card-head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span className="quota-card-title">全局预算护栏</span>
+                      <span
+                        className={`pill-tag pill-tag--xs ${
+                          (data.quota.dailyUsedPercent ?? 0) >= data.quota.criticalPercent
+                            ? 'tag-coral'
+                            : ((data.quota.dailyUsedPercent ?? 0) >= data.quota.warnPercent ? 'tag-amber' : 'tag-emerald')
+                        }`}
+                      >
+                        已启用
+                      </span>
+                    </div>
+                    <span className="num" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      速率 ${data.quota.burnRateUsdPerHour.toFixed(2)}/h
                     </span>
                   </div>
-                  <span className="num" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    速率 ${data.quota.burnRateUsdPerHour.toFixed(2)}/h
-                  </span>
-                </div>
 
-                <div className="quota-win-row">
-                  <div className="quota-win-top">
-                    <span className="quota-win-lbl">今日支出</span>
-                    <span className="quota-win-val num">
-                      ${data.quota.dailySpentUsd.toFixed(2)}
-                      {data.quota.dailyBudgetUsd > 0 ? ` / $${data.quota.dailyBudgetUsd.toFixed(0)} (${data.quota.dailyUsedPercent ?? 0}%)` : ''}
+                  <div className="quota-win-row">
+                    <div className="quota-win-top">
+                      <span className="quota-win-lbl">今日支出</span>
+                      <span className="quota-win-val num">
+                        ${data.quota.dailySpentUsd.toFixed(2)}
+                        {data.quota.dailyBudgetUsd > 0 ? ` / $${data.quota.dailyBudgetUsd.toFixed(0)} (${data.quota.dailyUsedPercent ?? 0}%)` : ''}
+                      </span>
+                    </div>
+                    {data.quota.dailyBudgetUsd > 0 && (
+                      <div className="meter-track">
+                        <div
+                          className={`meter-fill tone-${
+                            (data.quota.dailyUsedPercent ?? 0) >= data.quota.criticalPercent
+                              ? 'critical'
+                              : ((data.quota.dailyUsedPercent ?? 0) >= data.quota.warnPercent ? 'warn' : 'ok')
+                          }`}
+                          style={{ width: `${Math.max(4, data.quota.dailyUsedPercent ?? 0)}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="quota-win-row">
+                    <div className="quota-win-top">
+                      <span className="quota-win-lbl">本月累计</span>
+                      <span className="quota-win-val num">
+                        ${data.quota.monthlySpentUsd.toFixed(2)}
+                        {data.quota.monthlyBudgetUsd > 0 ? ` / $${data.quota.monthlyBudgetUsd.toFixed(0)} (${data.quota.monthlyUsedPercent ?? 0}%)` : ''}
+                      </span>
+                    </div>
+                    {data.quota.monthlyBudgetUsd > 0 && (
+                      <div className="meter-track">
+                        <div
+                          className={`meter-fill tone-${
+                            (data.quota.monthlyUsedPercent ?? 0) >= data.quota.criticalPercent
+                              ? 'critical'
+                              : ((data.quota.monthlyUsedPercent ?? 0) >= data.quota.warnPercent ? 'warn' : 'indigo')
+                          }`}
+                          style={{ width: `${Math.max(4, data.quota.monthlyUsedPercent ?? 0)}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="quota-card-foot num">
+                    <span>Cache 净省 ${data.quota.todayCacheSavedUsd.toFixed(2)}</span>
+                    <span style={{ color: 'var(--accent-emerald-text)', fontWeight: 600 }}>
+                      省 {data.quota.cacheSavingsRatioPercent}%
                     </span>
                   </div>
-                  <div className="meter-track">
-                    <div
-                      className={`meter-fill tone-${
-                        (data.quota.dailyUsedPercent ?? 0) >= data.quota.criticalPercent
-                          ? 'critical'
-                          : ((data.quota.dailyUsedPercent ?? 0) >= data.quota.warnPercent ? 'warn' : 'ok')
-                      }`}
-                      style={{ width: `${data.quota.dailyBudgetUsd > 0 ? Math.max(4, data.quota.dailyUsedPercent ?? 0) : Math.min(100, Math.max(8, data.quota.dailySpentUsd * 10))}%` }}
-                    />
-                  </div>
                 </div>
-
-                <div className="quota-win-row">
-                  <div className="quota-win-top">
-                    <span className="quota-win-lbl">本月累计</span>
-                    <span className="quota-win-val num">
-                      ${data.quota.monthlySpentUsd.toFixed(2)}
-                      {data.quota.monthlyBudgetUsd > 0 ? ` / $${data.quota.monthlyBudgetUsd.toFixed(0)} (${data.quota.monthlyUsedPercent ?? 0}%)` : ''}
+              ) : (
+                <div className="quota-card">
+                  <div className="quota-card-head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <span className="quota-card-title">全席位总用量</span>
+                      <span className="pill-tag pill-tag--xs tag-indigo">订阅模式</span>
+                    </div>
+                    <span className="num" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      今日 {(data.quota.todayTotalRequests ?? data.totalRequests).toLocaleString('en-US')} 次
                     </span>
                   </div>
-                  <div className="meter-track">
-                    <div
-                      className={`meter-fill tone-${
-                        (data.quota.monthlyUsedPercent ?? 0) >= data.quota.criticalPercent
-                          ? 'critical'
-                          : ((data.quota.monthlyUsedPercent ?? 0) >= data.quota.warnPercent ? 'warn' : 'indigo')
-                      }`}
-                      style={{ width: `${data.quota.monthlyBudgetUsd > 0 ? Math.max(4, data.quota.monthlyUsedPercent ?? 0) : Math.min(100, Math.max(8, data.quota.monthlySpentUsd * 2))}%` }}
-                    />
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                    <div className="quota-win-row quota-win-row--stat">
+                      <div className="quota-win-top">
+                        <span className="quota-win-lbl">今日总量</span>
+                        <span className="quota-win-val num">
+                          {formatCompactTokens(data.quota.todayTotalTokens ?? data.totalTokens)} Tokens
+                        </span>
+                      </div>
+                    </div>
+                    <div className="quota-win-row quota-win-row--stat">
+                      <div className="quota-win-top">
+                        <span className="quota-win-lbl">近 7 日总量</span>
+                        <span className="quota-win-val num">
+                          {formatCompactTokens(data.quota.weekTotalTokens ?? data.totalTokens)} Tokens
+                          <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 5, fontSize: 10.5 }}>
+                            · {(data.quota.weekTotalRequests ?? data.totalRequests).toLocaleString('en-US')} 次
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="quota-card-foot num">
+                    <span>活跃 {data.quota.activeAgents?.length ?? 0} 席</span>
+                    <span style={{ color: 'var(--accent-emerald-text)', fontWeight: 600 }}>
+                      缓存命中 {(data.quota.todayCacheHitRate ?? data.cacheHitRate).toFixed(1)}%
+                    </span>
                   </div>
                 </div>
+              )}
 
-                <div className="quota-card-foot num">
-                  <span>Cache 净省 ${data.quota.todayCacheSavedUsd.toFixed(2)}</span>
-                  <span style={{ color: 'var(--accent-emerald-text)', fontWeight: 600 }}>
-                    省 {data.quota.cacheSavingsRatioPercent}%
-                  </span>
-                </div>
-              </div>
-
-              {/* 卡 2..N：按实际活跃席位动态渲染（自动适配单周额度 / 5h+7d / Credits / 多开分号） */}
-              {(showAllAgents ? data.quota.activeAgents : data.quota.activeAgents.slice(0, 5)).map((agent: AgentQuotaCardDto) => (
+              {/* 卡 2..N：按实际活跃席位动态渲染（订阅纯用量优先 + 512K 上下文微瓶 + 官方/CLI/OAuth 实时进度） */}
+              {(showAllAgents ? data.quota.activeAgents : data.quota.activeAgents.slice(0, 5)).map((agent: AgentQuotaCardDto) => {
+                const sourceTag = agent.sourceKind === 'external_cli'
+                  ? { text: agent.planBadge || 'CLI 实时', cls: 'tag-emerald' }
+                  : agent.sourceKind === 'oauth_api'
+                    ? { text: agent.planBadge || 'OAuth 实时', cls: 'tag-emerald' }
+                    : agent.sourceKind === 'native_log'
+                      ? { text: agent.planBadge || '官方原生', cls: 'tag-indigo' }
+                      : { text: agent.planBadge || '本地用量', cls: 'tag-slate' };
+                const ctxTokens = agent.latestContextTokens ?? 0;
+                const ctxScale = ctxTokens > 512_000 ? 1_000_000 : 512_000;
+                const ctxPct = ctxTokens > 0 ? Math.min(100, Math.round((ctxTokens * 100) / ctxScale)) : 0;
+                const ctxTone = ctxPct >= 85 ? 'critical' : (ctxPct >= 65 ? 'warn' : 'ok');
+                return (
                 <div key={agent.seatId} className="quota-card">
                   <div className="quota-card-head">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                       <span className={`live-sync-dot ${agent.isRunning ? 'on' : ''}`} title={agent.isRunning ? '当前在线/运行中' : '近期活跃记录'} />
-                      <span className="quota-card-title cell-ellipsis" style={{ maxWidth: 120 }} title={agent.appName}>
+                      <span className="quota-card-title cell-ellipsis" style={{ maxWidth: 112 }} title={agent.appName}>
                         {agent.appName}
                       </span>
-                      {agent.planBadge && (
-                        <span className="pill-tag pill-tag--xs tag-indigo mono">{agent.planBadge}</span>
-                      )}
+                      <span className={`pill-tag pill-tag--xs ${sourceTag.cls} mono`}>{sourceTag.text}</span>
                     </div>
                     {agent.creditsBadge ? (
                       <span className="pill-tag pill-tag--xs tag-emerald num">{agent.creditsBadge}</span>
-                    ) : (
+                    ) : agent.showCostMode ? (
                       <span className="num" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                         今日 ${agent.todayCostUsd.toFixed(2)}
+                      </span>
+                    ) : (
+                      <span className="num" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        今日 {(agent.todayRequests ?? 0).toLocaleString('en-US')} 次
                       </span>
                     )}
                   </div>
 
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                     {agent.windows.map(win => {
                       const hasPct = win.usedPercent !== null && win.usedPercent !== undefined;
-                      const barWidth = hasPct ? Math.max(win.usedPercent! > 0 ? 4 : 0, win.usedPercent!) : 100;
+                      const barWidth = hasPct ? Math.max(win.usedPercent! > 0 ? 4 : 0, win.usedPercent!) : 0;
                       return (
-                        <div key={win.key} className="quota-win-row">
+                        <div key={win.key} className={`quota-win-row ${hasPct ? '' : 'quota-win-row--stat'}`}>
                           <div className="quota-win-top">
                             <span className="quota-win-lbl">{win.label}</span>
                             <span
                               className="quota-win-val num"
+                              title={win.subDisplay ? `${win.usedDisplay} · ${win.subDisplay}` : win.usedDisplay}
                               style={{
                                 color: win.tone === 'critical'
                                   ? 'var(--accent-coral-text)'
@@ -511,28 +601,52 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
                               ) : null}
                             </span>
                           </div>
-                          {hasPct ? (
+                          {hasPct && (
                             <div className="meter-track">
                               <div className={`meter-fill tone-${win.tone}`} style={{ width: `${barWidth}%` }} />
-                            </div>
-                          ) : (
-                            <div className="meter-track">
-                              <div className="meter-fill tone-subtle" style={{ width: agent.todayTokens > 0 ? '45%' : '0%' }} />
                             </div>
                           )}
                         </div>
                       );
                     })}
+                    {ctxTokens > 0 && (
+                      <div className="ctx-vial-row num" title={`最近一轮上下文窗口占用 ${formatCompactTokens(ctxTokens)} / ${ctxScale === 1_000_000 ? '1M' : '512K'} (${ctxPct}%)`}>
+                        <span style={{ whiteSpace: 'nowrap' }}>上下文</span>
+                        <div className="ctx-vial-track">
+                          <div className={`ctx-vial-fill tone-${ctxTone}`} style={{ width: `${Math.max(4, ctxPct)}%` }} />
+                        </div>
+                        <span style={{ whiteSpace: 'nowrap', fontWeight: 600, color: ctxTone === 'critical' ? 'var(--accent-coral-text)' : (ctxTone === 'warn' ? 'var(--accent-amber-text)' : 'var(--text-secondary)') }}>
+                          {formatCompactTokens(ctxTokens)} / {ctxScale === 1_000_000 ? '1M' : '512K'}
+                        </span>
+                      </div>
+                    )}
+                    {agent.providerError && (
+                      <div className="quota-provider-err" title={agent.providerError}>
+                        {agent.providerError}
+                      </div>
+                    )}
                   </div>
 
                   <div className="quota-card-foot num">
-                    <span>今日 {formatCompactTokens(agent.todayTokens)} Tokens</span>
-                    <span style={{ color: 'var(--accent-emerald-text)' }}>
-                      缓省 ${agent.todayCacheSavedUsd.toFixed(2)}
-                    </span>
+                    {agent.showCostMode ? (
+                      <>
+                        <span>今日 {formatCompactTokens(agent.todayTokens)} Tokens</span>
+                        <span style={{ color: 'var(--accent-emerald-text)' }}>
+                          缓省 ${agent.todayCacheSavedUsd.toFixed(2)}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>净入 {formatCompactTokens(agent.todayEffectiveInputTokens ?? 0)} · 出 {formatCompactTokens(agent.todayOutputTokens ?? 0)}</span>
+                        <span style={{ color: 'var(--accent-emerald-text)' }}>
+                          缓存 {(agent.todayCacheHitRate ?? 0).toFixed(1)}%
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
             </div>
             <div className="soft-divider" />
@@ -1012,12 +1126,60 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
 
               <div className="soft-divider" />
 
+              {/* 第三层：Claude Code 官方 OAuth 实时配额开关 */}
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 12,
+                  background: 'var(--bg-subtle)',
+                  padding: '10px 12px',
+                  borderRadius: 10
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
+                    Claude Code 官方 OAuth 实时配额（可选）
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                    只读本地 <code>~/.claude/.credentials.json</code>，强制经由 Claude 席位独立出口请求，最低 5m 缓存防 429
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                  <input
+                    className="clean-input num"
+                    type="number"
+                    min="5"
+                    max="120"
+                    style={{ width: 64, height: 28, fontSize: 11.5 }}
+                    title="轮询冷却间隔（分钟，最低 5 分钟）"
+                    value={quotaDraft.claudeOAuthPollMinutes ?? 5}
+                    onChange={e => setQuotaDraft(d => ({ ...d, claudeOAuthPollMinutes: Math.max(5, Number(e.target.value) || 5) }))}
+                  />
+                  <label className="mini-tiny-switch" title="启用 Claude Code OAuth 实时配额">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(quotaDraft.enableClaudeOAuthQuota)}
+                      onChange={e => setQuotaDraft(d => ({ ...d, enableClaudeOAuthQuota: e.target.checked }))}
+                    />
+                    <span className="mini-tiny-slider" />
+                  </label>
+                </div>
+              </div>
+
               <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                按席位定制计费与周期模式（未设定则按日志原生字段自动识别）
+                按席位定制计费、周重置锚点与外部配额 CLI 命令（JSON Provider）
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {(['agy', 'claude', 'codex', 'cursor'] as const).map(seatKey => {
                   const labelMap: Record<string, string> = { agy: 'Antigravity', claude: 'Claude Code', codex: 'Codex CLI', cursor: 'Cursor' };
+                  const cmdPlaceholderMap: Record<string, string> = {
+                    agy: '外部配额命令（可选，如 agusage --json）',
+                    claude: '外部配额命令（可选，如 codexbar --json）',
+                    codex: '外部配额命令（Codex 已原生解析日志，通常留空）',
+                    cursor: '外部配额命令（可选，如 codexbar --json）'
+                  };
                   const cur: SeatQuotaRule = quotaDraft.seatRules[seatKey] ?? { billingMode: 'auto' };
                   const templateVal = (() => {
                     if (cur.billingMode === 'auto') return 'auto';
@@ -1038,49 +1200,92 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
                     <div
                       key={seatKey}
                       style={{
-                        display: 'grid',
-                        gridTemplateColumns: '110px 1fr 120px',
-                        gap: 10,
-                        alignItems: 'center',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 7,
                         background: 'var(--bg-subtle)',
-                        padding: '8px 12px',
+                        padding: '9px 12px',
                         borderRadius: 10
                       }}
                     >
-                      <span style={{ fontWeight: 600, fontSize: 12 }}>{labelMap[seatKey]}</span>
-                      <select
-                        className="clean-input"
-                        style={{ height: 30, fontSize: 11.5 }}
-                        value={templateVal}
-                        onChange={e => {
-                          const v = e.target.value;
-                          if (v === 'auto') setSeatRule({ billingMode: 'auto', primaryWindowMinutes: null, secondaryWindowMinutes: null });
-                          else if (v === '5h_and_weekly') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 300, secondaryWindowMinutes: 10080 });
-                          else if (v === 'weekly_only') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 10080, secondaryWindowMinutes: null });
-                          else if (v === 'daily_only') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 1440, secondaryWindowMinutes: null });
-                          else if (v === 'daily_usd') setSeatRule({ billingMode: 'budget_usd', primaryWindowMinutes: 1440, secondaryWindowMinutes: null });
-                        }}
-                      >
-                        <option value="auto">自动识别（优先读取原生窗口）</option>
-                        <option value="5h_and_weekly">5 小时 + 周额度（双窗口）</option>
-                        <option value="weekly_only">仅周额度（7 天滚动）</option>
-                        <option value="daily_only">仅日额度（自然日重置）</option>
-                        <option value="daily_usd">按日美元预算 ($)</option>
-                      </select>
-                      <input
-                        className="clean-input num"
-                        style={{ height: 30, fontSize: 11.5 }}
-                        type="number"
-                        min="0"
-                        step="1"
-                        placeholder="主上限 ($)"
-                        disabled={templateVal === 'auto'}
-                        value={cur.primaryLimit ?? cur.dailyBudgetUsd ?? ''}
-                        onChange={e => {
-                          const val = e.target.value ? Number(e.target.value) : null;
-                          setSeatRule({ primaryLimit: val, dailyBudgetUsd: val });
-                        }}
-                      />
+                      <div style={{ display: 'grid', gridTemplateColumns: '96px 1fr 110px', gap: 8, alignItems: 'center' }}>
+                        <span style={{ fontWeight: 600, fontSize: 12 }}>{labelMap[seatKey]}</span>
+                        <select
+                          className="clean-input"
+                          style={{ height: 30, fontSize: 11.5 }}
+                          value={templateVal}
+                          onChange={e => {
+                            const v = e.target.value;
+                            if (v === 'auto') setSeatRule({ billingMode: 'auto', primaryWindowMinutes: null, secondaryWindowMinutes: null });
+                            else if (v === '5h_and_weekly') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 300, secondaryWindowMinutes: 10080 });
+                            else if (v === 'weekly_only') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 10080, secondaryWindowMinutes: null });
+                            else if (v === 'daily_only') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 1440, secondaryWindowMinutes: null });
+                            else if (v === 'daily_usd') setSeatRule({ billingMode: 'budget_usd', primaryWindowMinutes: 1440, secondaryWindowMinutes: null });
+                          }}
+                        >
+                          <option value="auto">自动识别（优先原生/实时源）</option>
+                          <option value="5h_and_weekly">5 小时 + 周额度（双窗口）</option>
+                          <option value="weekly_only">仅周额度（按周重置或近 7 日）</option>
+                          <option value="daily_only">仅日额度（自然日重置）</option>
+                          <option value="daily_usd">按日美元预算 ($)</option>
+                        </select>
+                        <input
+                          className="clean-input num"
+                          style={{ height: 30, fontSize: 11.5 }}
+                          type="number"
+                          min="0"
+                          step="1"
+                          placeholder="上限 ($)"
+                          disabled={templateVal === 'auto'}
+                          value={cur.primaryLimit ?? cur.dailyBudgetUsd ?? ''}
+                          onChange={e => {
+                            const val = e.target.value ? Number(e.target.value) : null;
+                            setSeatRule({ primaryLimit: val, dailyBudgetUsd: val });
+                          }}
+                        />
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 122px 68px', gap: 8, alignItems: 'center' }}>
+                        <input
+                          className="clean-input mono"
+                          style={{ height: 28, fontSize: 11 }}
+                          type="text"
+                          placeholder={cmdPlaceholderMap[seatKey]}
+                          value={cur.externalCommand ?? ''}
+                          onChange={e => setSeatRule({ externalCommand: e.target.value || null })}
+                        />
+                        <select
+                          className="clean-input"
+                          style={{ height: 28, fontSize: 11 }}
+                          title="可选：周额度固定重置星期"
+                          value={cur.weeklyResetDayOfWeek ?? ''}
+                          onChange={e => {
+                            const val = e.target.value === '' ? null : Number(e.target.value);
+                            setSeatRule({ weeklyResetDayOfWeek: val, weeklyResetHour: val === null ? null : (cur.weeklyResetHour ?? 0) });
+                          }}
+                        >
+                          <option value="">周锚点: 不设定</option>
+                          <option value="1">每周一重置</option>
+                          <option value="2">每周二重置</option>
+                          <option value="3">每周三重置</option>
+                          <option value="4">每周四重置</option>
+                          <option value="5">每周五重置</option>
+                          <option value="6">每周六重置</option>
+                          <option value="0">每周日重置</option>
+                        </select>
+                        <input
+                          className="clean-input num"
+                          style={{ height: 28, fontSize: 11 }}
+                          type="number"
+                          min="0"
+                          max="23"
+                          placeholder="时"
+                          title="周重置小时 (0-23)"
+                          disabled={cur.weeklyResetDayOfWeek === null || cur.weeklyResetDayOfWeek === undefined}
+                          value={cur.weeklyResetHour ?? ''}
+                          onChange={e => setSeatRule({ weeklyResetHour: e.target.value === '' ? 0 : Math.min(23, Math.max(0, Number(e.target.value))) })}
+                        />
+                      </div>
                     </div>
                   );
                 })}

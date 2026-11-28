@@ -78,8 +78,8 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>📊 免解密双源统计 · 自适应额度水位舱</h3>
-      <p>零 MITM 拆包，后台每 <strong>5 秒</strong>增量巡检 <code>.claude / .codex / .gemini</code> 日志并去重合并，提供<strong>自适应多规则 AI 额度水位舱</strong>（<code>5h + 周</code> / <code>单周</code> / <code>日额度</code> / <code>Credits</code> 与全局预算护栏）、<strong>工作区成本排行</strong>、<strong>365 天热力图</strong>与<strong>单会话上下文审计</strong>。</p>
+      <h3>📊 免解密双源统计 · 订阅纯用量与三层实时配额</h3>
+      <p>零 MITM 拆包，后台每 <strong>5 秒</strong>增量巡检 <code>.claude / .codex / .gemini</code> 日志，提供<strong>订阅优先纯用量舱 &amp; 512K 上下文微瓶</strong>、Codex 原生限额、可选 <strong>外部 JSON CLI 适配器</strong>（如 <code>agusage --json</code>）与 <strong>Claude Code OAuth 独立出口配额查询</strong>、工作区排行及 365 天热力图。</p>
     </td>
     <td width="50%" valign="top">
       <h3>🌐 L1/L2 全协议 · 订阅流量进度卡与快照防漂移</h3>
@@ -219,8 +219,8 @@ flowchart LR
 ### 方式一：直接下载安装程序（推荐）
 
 前往 [**GitHub Releases**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases) 下载对应平台最新安装包：
-- **Windows x64**：`AgentProxyHub-Setup-v0.8.0-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式与 `--minimized` 开机静默托盘自启，覆盖升级自动接管旧实例）
-- **macOS**：`AgentProxyHub-v0.8.0-macos-arm64.dmg`
+- **Windows x64**：`AgentProxyHub-Setup-v0.8.1-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式与 `--minimized` 开机静默托盘自启，覆盖升级自动接管旧实例）
+- **macOS**：`AgentProxyHub-v0.8.1-macos-arm64.dmg`
 
 ### 方式二：3 步完成首次配置
 
@@ -298,7 +298,7 @@ Agent_Proxy_Hub/
 ├── macos/                              # macOS 原生菜单栏 NSPopover + WKWebView 宿主与脚本
 ├── web/                                # React 19 + TypeScript + Vite 前端（双主题自适应 + 隐私护盾 + 365天热力图）
 ├── installer/                          # Inno Setup 6 (Windows) 与 DMG (macOS) 打包脚本
-├── tests/AgentProxyHub.Tests/          # 50 项 xUnit 测试（多协议 / 21 应用 / 自适应配额 / 订阅清洗 / 容灾 / CLI）
+├── tests/AgentProxyHub.Tests/          # 53 项 xUnit 测试（多协议 / 21 应用 / 三层配额 / 订阅清洗 / 容灾 / CLI）
 └── docs/screenshots/                   # README 展示截图资源
 ```
 
@@ -309,7 +309,7 @@ Agent_Proxy_Hub/
 pnpm --dir web install --frozen-lockfile --config.node-linker=hoisted --config.package-import-method=copy
 pnpm --dir web build
 
-# 2. 运行全套 xUnit 单元测试（50 项全绿）
+# 2. 运行全套 xUnit 单元测试（53 项全绿）
 dotnet test AgentProxyHub.sln -c Release
 
 # 3. 命令行脚本控制示例 (aph CLI)
@@ -327,16 +327,16 @@ dotnet run --project src/AgentProxyHub.Host/AgentProxyHub.Host.csproj -c Release
 
 ```powershell
 # Windows 轻量安装程序（需安装 Inno Setup 6）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.0
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.1
 
 # Windows 离线独立版（内置完整 .NET 10 运行时）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.0 -SelfContained
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.1 -SelfContained
 ```
 
 ```bash
 # macOS Apple Silicon / Intel DMG 镜像
 chmod +x installer/macos/build-dmg.sh
-./installer/macos/build-dmg.sh osx-arm64 0.8.0
+./installer/macos/build-dmg.sh osx-arm64 0.8.1
 ```
 
 </details>
@@ -377,7 +377,8 @@ chmod +x installer/macos/build-dmg.sh
 | `POST` | `/api/engine/singbox/stop` | 手动停止 `sing-box` Sidecar 进程并释放临时桥接端口 |
 | `PUT` | `/api/isolation` | 切换锁定物理网卡、SNI 还原、全局熔断锁、IPv6 双栈及每 5 分钟自动巡检开关 (`autoHealthCheckEnabled`) |
 | `GET` | `/api/stats/dashboard` | 查询双源 AI 用量统计、自适应多规则配额水位（`5h/周/日/Credits`）与 365 天活跃热力图 |
-| `GET / PUT` | `/api/stats/quota-settings` | 读写全局日/月预算护栏、预警阈值与分席位自定义配额规则 |
+| `GET / PUT` | `/api/stats/quota-settings` | 读写全局预算护栏、周重置锚点、外部配额 CLI 命令与 Claude OAuth 实时配额开关 |
+| `POST` | `/api/stats/quota-refresh` | 立即触发一次外部 CLI 与 Claude OAuth 实时配额刷新（仍受 429 冷却保护） |
 | `POST` | `/api/stats/sync` | 立即触发一次增量会话日志同步（后台默认每 5 秒自动执行） |
 | `GET` | `/api/diagnostics/logs` | 查询自动脱敏的运行时事件日志（启动自动从 `~/.agent-proxy-hub/logs/` 回填最近 200 条记录） |
 | `GET` | `/api/system/update-check` | 检查 GitHub Releases 最新版本与发布说明 |

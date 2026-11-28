@@ -1783,7 +1783,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.0"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.1"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1804,7 +1804,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.0\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.1\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -2667,6 +2667,136 @@ public class ProxyAndTelemetryTests
         {
             if (File.Exists(tmp)) File.Delete(tmp);
         }
+    }
+
+    [Fact]
+    public void QuotaHonestLocalStats_ShouldNotFakeWeeklyResetWithoutAnchor_AndRespectConfiguredAnchor()
+    {
+        var pricing = new ModelPricingCatalog();
+        var usageSvc = new UsageStatsService(new SessionLogScanner(), pricing);
+        var now = new DateTimeOffset(2026, 11, 28, 15, 45, 0, TimeSpan.FromHours(8)); // Saturday 15:45
+
+        var entries = new List<UsageLogEntry>
+        {
+            // 7 天前 16:00 的历史会话（旧逻辑曾误算为 15m 后重置）
+            new() { Id = "e1", Timestamp = now.AddDays(-7).AddMinutes(15), AppName = "Antigravity", Model = "gemini-4-hydrogen-high", EffectiveInputTokens = 10_000_000, CostUsd = 12.0, IsPriced = true },
+            new() { Id = "e2", Timestamp = now.AddHours(-2), AppName = "Antigravity", Model = "gemini-4-hydrogen-high", EffectiveInputTokens = 5_000_000, CostUsd = 4.5, IsPriced = true }
+        };
+
+        // 1) 未设置周重置锚点且未设上限：周窗口应标为「近 7 日累计」且 ResetsAt == null，UsedPercent == null
+        var docNoAnchor = new HubStateDocument
+        {
+            Seats = [new AppSeat { Id = "agy", Name = "Antigravity", LocalPort = 17893, Enabled = true }],
+            QuotaSettings = new QuotaBudgetSettings
+            {
+                SeatRules = new Dictionary<string, SeatQuotaRule>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["agy"] = new SeatQuotaRule
+                    {
+                        BillingMode = "subscription_windows",
+                        PrimaryWindowMinutes = 300,
+                        SecondaryWindowMinutes = 10080
+                    }
+                }
+            }
+        };
+
+        var ov1 = usageSvc.BuildQuotaOverview(docNoAnchor, [], nowOverride: now, entriesOverride: entries, rateLimitsOverride: new Dictionary<string, CodexRateLimitSnapshot>());
+        var card1 = Assert.Single(ov1.ActiveAgents, a => a.SeatId == "agy");
+        Assert.Equal("local_estimate", card1.SourceKind);
+        Assert.False(card1.ShowCostMode);
+        Assert.Equal(2, card1.Windows.Count);
+        Assert.Null(card1.Windows[0].UsedPercent);
+        Assert.Contains("Tokens", card1.Windows[0].UsedDisplay);
+        Assert.DoesNotContain("$", card1.Windows[0].UsedDisplay);
+        Assert.Contains("估 ", card1.Windows[0].SubDisplay);
+        Assert.Equal("近 7 日累计", card1.Windows[1].Label);
+        Assert.Null(card1.Windows[1].ResetsAt);
+        Assert.Contains("2 次调用", card1.Windows[1].SubDisplay);
+
+        // 2) 配置周重置锚点（每周四 12:00）：精确计算下一次周四 12:00 重置
+        docNoAnchor.QuotaSettings.SeatRules["agy"].WeeklyResetDayOfWeek = (int)DayOfWeek.Thursday;
+        docNoAnchor.QuotaSettings.SeatRules["agy"].WeeklyResetHour = 12;
+
+        var ov2 = usageSvc.BuildQuotaOverview(docNoAnchor, [], nowOverride: now, entriesOverride: entries, rateLimitsOverride: new Dictionary<string, CodexRateLimitSnapshot>());
+        var card2 = Assert.Single(ov2.ActiveAgents, a => a.SeatId == "agy");
+        Assert.Equal("周额度", card2.Windows[1].Label);
+        Assert.NotNull(card2.Windows[1].ResetsAt);
+        Assert.Equal(DayOfWeek.Thursday, card2.Windows[1].ResetsAt!.Value.DayOfWeek);
+        Assert.Equal(12, card2.Windows[1].ResetsAt!.Value.Hour);
+        Assert.Contains("4d 20h 后重置", card2.Windows[1].SubDisplay);
+    }
+
+    [Fact]
+    public void ExternalQuotaProvider_ShouldParseAgusageAndStandardJson_AndOverrideLocalEstimate()
+    {
+        var now = new DateTimeOffset(2026, 11, 28, 15, 45, 0, TimeSpan.FromHours(8));
+        string agusageJson = """
+        {
+          "plan": "PRO",
+          "models": [
+            { "label": "5h 窗口", "remainingFraction": 0.34, "windowMinutes": 300, "resetTime": "2026-11-28T18:06:00+08:00" },
+            { "label": "周额度", "remainingFraction": 0.34, "windowMinutes": 10080, "resetTime": "2026-12-04T11:45:00+08:00" }
+          ]
+        }
+        """;
+
+        var parsed = ExternalQuotaProviderService.ParseExternalQuotaJson(agusageJson, "agy", now);
+        Assert.NotNull(parsed);
+        Assert.Equal("external_cli", parsed!.SourceKind);
+        Assert.Equal("PRO", parsed.PlanBadge);
+        Assert.Equal(2, parsed.Windows.Count);
+        Assert.All(parsed.Windows, w =>
+        {
+            Assert.Equal(66.0, w.UsedPercent);
+            Assert.True(w.IsNativeServerPercent);
+            Assert.Contains("剩 34%", w.UsedDisplay);
+        });
+
+        // 注入 BuildQuotaOverview 后应优先覆盖本地估算
+        var usageSvc = new UsageStatsService(new SessionLogScanner(), new ModelPricingCatalog());
+        var doc = new HubStateDocument
+        {
+            Seats = [new AppSeat { Id = "agy", Name = "Antigravity", LocalPort = 17893, Enabled = true }]
+        };
+        var liveMap = new Dictionary<string, LiveQuotaSnapshot>(StringComparer.OrdinalIgnoreCase) { ["agy"] = parsed };
+        var ov = usageSvc.BuildQuotaOverview(doc, [], nowOverride: now, entriesOverride: [], rateLimitsOverride: new Dictionary<string, CodexRateLimitSnapshot>(), liveQuotas: liveMap);
+        var card = Assert.Single(ov.ActiveAgents, a => a.SeatId == "agy");
+        Assert.Equal("external_cli", card.SourceKind);
+        Assert.Equal("PRO", card.PlanBadge);
+        Assert.Equal(66.0, card.MaxUsedPercent);
+
+        // 命令行引号拆解验证
+        var (exe, args) = ExternalQuotaProviderService.SplitCommandLine("\"C:\\Program Files\\agusage\\agusage.exe\" --json --pool gemini");
+        Assert.Equal("C:\\Program Files\\agusage\\agusage.exe", exe);
+        Assert.Equal(["--json", "--pool", "gemini"], args);
+    }
+
+    [Fact]
+    public void ClaudeOAuthQuotaClient_ShouldParseFiveHourAndWeeklyUtilization_AndZeroExpiredWindow()
+    {
+        var now = new DateTimeOffset(2026, 11, 28, 15, 45, 0, TimeSpan.FromHours(8));
+        string oauthJson = """
+        {
+          "five_hour": { "utilization": 72.5, "resets_at": "2026-11-28T14:00:00+08:00" },
+          "seven_day": { "utilization": 41.0, "resets_at": "2026-12-03T08:00:00+08:00" }
+        }
+        """;
+
+        var parsed = ClaudeOAuthQuotaClient.ParseClaudeOAuthUsageJson(oauthJson, now);
+        Assert.NotNull(parsed);
+        Assert.Equal("oauth_api", parsed!.SourceKind);
+        Assert.Equal(2, parsed.Windows.Count);
+
+        // five_hour 已过期应自动归零
+        Assert.Equal("5h 会话块", parsed.Windows[0].Label);
+        Assert.Equal(0, parsed.Windows[0].UsedPercent);
+        Assert.Equal("新周期已重置", parsed.Windows[0].SubDisplay);
+
+        // seven_day 保留精确利用率与剩余比例
+        Assert.Equal("周额度", parsed.Windows[1].Label);
+        Assert.Equal(41.0, parsed.Windows[1].UsedPercent);
+        Assert.Contains("剩 59%", parsed.Windows[1].UsedDisplay);
     }
 
     private sealed class DuplexPipeStream : Stream

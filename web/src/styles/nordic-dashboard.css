@@ -2588,7 +2588,7 @@ html[data-mini='1'] #root {
 .meter-fill {
   height: 100%;
   border-radius: 999px;
-  transition: width 0.3s var(--ease-out-expo);
+  transition: width 0.55s cubic-bezier(0.22, 1.28, 0.36, 1);
 }
 .meter-fill.tone-ok {
   background: linear-gradient(90deg, #10B981 0%, #34D399 100%);
@@ -2627,6 +2627,12 @@ html[data-mini='1'] #root {
   justify-content: space-between;
   gap: 9px;
   min-width: 0;
+  transition: transform 0.32s cubic-bezier(0.22, 1.28, 0.36, 1), border-color 0.22s ease, box-shadow 0.28s ease;
+}
+.quota-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(108, 120, 255, 0.34);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
 }
 
 .quota-card-head {
@@ -2646,6 +2652,61 @@ html[data-mini='1'] #root {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.quota-win-row--stat {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(128, 138, 178, 0.08);
+  border: 1px solid rgba(128, 138, 178, 0.09);
+}
+
+.ctx-vial-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(108, 120, 255, 0.06);
+  border: 1px solid rgba(108, 120, 255, 0.14);
+}
+
+.ctx-vial-track {
+  flex: 1;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(128, 138, 178, 0.2);
+  overflow: hidden;
+  position: relative;
+}
+
+.ctx-vial-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.55s cubic-bezier(0.22, 1.28, 0.36, 1);
+  background: linear-gradient(90deg, #38BDF8 0%, #6366F1 100%);
+  box-shadow: 0 0 8px rgba(99, 102, 241, 0.45);
+}
+.ctx-vial-fill.tone-warn {
+  background: linear-gradient(90deg, #D97706 0%, #FBBF24 100%);
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.4);
+}
+.ctx-vial-fill.tone-critical {
+  background: linear-gradient(90deg, #DC2626 0%, #F27973 100%);
+  box-shadow: 0 0 8px rgba(242, 121, 115, 0.45);
+}
+
+.quota-provider-err {
+  font-size: 10.5px;
+  color: var(--accent-amber-text);
+  background: var(--accent-amber-soft);
+  padding: 4px 8px;
+  border-radius: 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .quota-win-top {

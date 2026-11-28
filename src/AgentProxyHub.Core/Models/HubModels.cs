@@ -371,6 +371,22 @@ public sealed class SeatQuotaRule
     public int? SecondaryWindowMinutes { get; set; }
     public double? SecondaryLimit { get; set; }
     public double? DailyBudgetUsd { get; set; }
+    /// <summary>
+    /// 可选周额度固定重置日（0=周日 .. 6=周六；留空表示近 7 日滚动累计且不伪造重置倒计时）
+    /// </summary>
+    public int? WeeklyResetDayOfWeek { get; set; }
+    /// <summary>
+    /// 可选周额度固定重置小时（0..23，本地时区）
+    /// </summary>
+    public int? WeeklyResetHour { get; set; }
+    /// <summary>
+    /// 用户显式配置的外部配额 JSON 命令（例如 "agusage --json" 或 "codexbar --json"）
+    /// </summary>
+    public string? ExternalCommand { get; set; }
+    /// <summary>
+    /// 外部配额命令轮询冷却分钟数（最小 3 分钟，默认 5 分钟）
+    /// </summary>
+    public int ExternalPollMinutes { get; set; } = 5;
 }
 
 /// <summary>
@@ -382,6 +398,14 @@ public sealed class QuotaBudgetSettings
     public double MonthlyBudgetUsd { get; set; } = 0;
     public int WarnPercent { get; set; } = 65;
     public int CriticalPercent { get; set; } = 85;
+    /// <summary>
+    /// 是否启用 Claude Code 官方 OAuth 实时配额查询（默认关闭；启用后强制经由 claude 席位独立出口请求）
+    /// </summary>
+    public bool EnableClaudeOAuthQuota { get; set; } = false;
+    /// <summary>
+    /// Claude OAuth 轮询最小间隔（分钟，最低 5 分钟防 429）
+    /// </summary>
+    public int ClaudeOAuthPollMinutes { get; set; } = 5;
     public Dictionary<string, SeatQuotaRule> SeatRules { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -574,7 +598,7 @@ public sealed class SidecarEngineStatus
 public static class ProjectMetadata
 {
     public const string Name = "Agent Proxy Hub";
-    public const string Version = "0.8.0";
+    public const string Version = "0.8.1";
     public const string RepoOwner = "HeyoCode";
     public const string RepoName = "Agent_Proxy_Hub";
     public const string RepoSlug = "HeyoCode/Agent_Proxy_Hub";

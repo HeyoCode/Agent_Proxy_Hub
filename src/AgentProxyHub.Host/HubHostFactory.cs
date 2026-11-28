@@ -195,6 +195,10 @@ public static class HubHostFactory
         builder.Services.AddSingleton(healthChecker);
         builder.Services.AddSingleton(pricingCatalog);
         builder.Services.AddSingleton(usageService);
+        var externalQuotaProvider = new ExternalQuotaProviderService();
+        var claudeOAuthClient = new ClaudeOAuthQuotaClient();
+        builder.Services.AddSingleton(externalQuotaProvider);
+        builder.Services.AddSingleton(claudeOAuthClient);
         builder.Services.AddSingleton(takeoverService);
         builder.Services.AddSingleton(instanceManager);
         builder.Services.AddSingleton(webDavSync);
@@ -214,6 +218,19 @@ public static class HubHostFactory
         HubEventLogger.Default.Info(
             "SYSTEM",
             $"Agent Proxy Hub v{ProjectMetadata.Version} 核心初始化完成（VerifyOnly={isVerifyOnly} · 网卡={nicManager.GetLockedAdapter()?.Name ?? "未锁定"} · 启用席位={doc.Seats.Count(s => s.Enabled)}/{doc.Seats.Count}）");
+
+        IReadOnlyDictionary<string, LiveQuotaSnapshot> BuildMergedLiveQuotas()
+        {
+            var merged = new Dictionary<string, LiveQuotaSnapshot>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in externalQuotaProvider.GetCachedSnapshots())
+                merged[kv.Key] = kv.Value;
+
+            var claudeSnap = claudeOAuthClient.GetCachedSnapshot();
+            if (claudeSnap != null && !merged.ContainsKey("claude"))
+                merged["claude"] = claudeSnap;
+
+            return merged;
+        }
 
         // 本地环回安全守卫：拦截 DNS Rebinding 非法 Host 头与外部网页跨站写请求 (CSRF)
         app.Use(async (ctx, next) =>
@@ -272,7 +289,7 @@ public static class HubHostFactory
                 orderedSeats.FirstOrDefault(s => s.Id == "claude"),
                 orderedSeats.FirstOrDefault(s => s.Id == "agy"));
             var seatTakeovers = takeoverService.InspectAll(orderedSeats);
-            var quotaSummary = usageService.BuildQuotaOverview(quotaDocSnap, traffic, seatTakeovers);
+            var quotaSummary = usageService.BuildQuotaOverview(quotaDocSnap, traffic, seatTakeovers, liveQuotas: BuildMergedLiveQuotas());
 
             return new
             {
@@ -306,6 +323,40 @@ public static class HubHostFactory
             try { dnsResolver.Dispose(); } catch { }
             try { nicManager.Dispose(); } catch { }
         });
+        if (!isVerifyOnly)
+        {
+            // 后台每 60 秒按各席位冷却周期异步刷新外部配额 CLI 与 Claude OAuth 实时配额（默认均关闭，零阻塞）
+            _ = Task.Run(async () =>
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(4), stoppingToken); }
+                catch (OperationCanceledException) { return; }
+
+                while (!stoppingToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        HubStateDocument liveSnapDoc;
+                        lock (stateLock)
+                        {
+                            liveSnapDoc = new HubStateDocument
+                            {
+                                Seats = doc.Seats.ToList(),
+                                QuotaSettings = doc.QuotaSettings ?? new QuotaBudgetSettings()
+                            };
+                        }
+                        bool extChanged = await externalQuotaProvider.RefreshAsync(liveSnapDoc, force: false, stoppingToken);
+                        bool oauthChanged = await claudeOAuthClient.RefreshAsync(liveSnapDoc, force: false, stoppingToken);
+                        if (extChanged || oauthChanged)
+                            Interlocked.Increment(ref stateRevision);
+                    }
+                    catch (OperationCanceledException) { break; }
+                    catch { }
+
+                    try { await Task.Delay(TimeSpan.FromSeconds(60), stoppingToken); }
+                    catch (OperationCanceledException) { break; }
+                }
+            }, stoppingToken);
+        }
         _ = Task.Run(async () =>
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
@@ -1745,7 +1796,7 @@ public static class HubHostFactory
                 };
             }
             var takeovers = takeoverService.InspectAll(quotaDocSnap.Seats);
-            data.Quota = usageService.BuildQuotaOverview(quotaDocSnap, traffic, takeovers);
+            data.Quota = usageService.BuildQuotaOverview(quotaDocSnap, traffic, takeovers, liveQuotas: BuildMergedLiveQuotas());
             return Results.Ok(data);
         });
 
@@ -1757,6 +1808,8 @@ public static class HubHostFactory
 
         app.MapPut("/api/stats/quota-settings", (QuotaBudgetSettings req) =>
         {
+            QuotaBudgetSettings saved;
+            HubStateDocument refreshDoc;
             lock (stateLock)
             {
                 int warn = Math.Clamp(req.WarnPercent <= 0 ? 65 : req.WarnPercent, 10, 98);
@@ -1770,7 +1823,21 @@ public static class HubHostFactory
                         string mode = kv.Value.BillingMode is "subscription_windows" or "budget_usd" or "token_quota"
                             ? kv.Value.BillingMode
                             : "auto";
-                        if (mode == "auto" && kv.Value.DailyBudgetUsd is not > 0 && kv.Value.PrimaryLimit is not > 0)
+                        string? extCmd = string.IsNullOrWhiteSpace(kv.Value.ExternalCommand)
+                            ? null
+                            : kv.Value.ExternalCommand.Trim();
+                        int? resetDow = kv.Value.WeeklyResetDayOfWeek is >= 0 and <= 6
+                            ? kv.Value.WeeklyResetDayOfWeek
+                            : null;
+                        int? resetHour = resetDow.HasValue
+                            ? Math.Clamp(kv.Value.WeeklyResetHour ?? 0, 0, 23)
+                            : null;
+
+                        if (mode == "auto"
+                            && kv.Value.DailyBudgetUsd is not > 0
+                            && kv.Value.PrimaryLimit is not > 0
+                            && extCmd == null
+                            && !resetDow.HasValue)
                             continue;
 
                         cleanedRules[kv.Key.Trim()] = new SeatQuotaRule
@@ -1780,7 +1847,11 @@ public static class HubHostFactory
                             PrimaryLimit = kv.Value.PrimaryLimit is > 0 ? Math.Round(kv.Value.PrimaryLimit.Value, 4) : null,
                             SecondaryWindowMinutes = kv.Value.SecondaryWindowMinutes is > 0 ? Math.Clamp(kv.Value.SecondaryWindowMinutes.Value, 15, 44640) : null,
                             SecondaryLimit = kv.Value.SecondaryLimit is > 0 ? Math.Round(kv.Value.SecondaryLimit.Value, 4) : null,
-                            DailyBudgetUsd = kv.Value.DailyBudgetUsd is > 0 ? Math.Round(kv.Value.DailyBudgetUsd.Value, 4) : null
+                            DailyBudgetUsd = kv.Value.DailyBudgetUsd is > 0 ? Math.Round(kv.Value.DailyBudgetUsd.Value, 4) : null,
+                            WeeklyResetDayOfWeek = resetDow,
+                            WeeklyResetHour = resetHour,
+                            ExternalCommand = extCmd,
+                            ExternalPollMinutes = Math.Clamp(kv.Value.ExternalPollMinutes <= 0 ? 5 : kv.Value.ExternalPollMinutes, 3, 120)
                         };
                     }
                 }
@@ -1791,13 +1862,60 @@ public static class HubHostFactory
                     MonthlyBudgetUsd = req.MonthlyBudgetUsd > 0 ? Math.Round(req.MonthlyBudgetUsd, 2) : 0,
                     WarnPercent = warn,
                     CriticalPercent = crit,
+                    EnableClaudeOAuthQuota = req.EnableClaudeOAuthQuota,
+                    ClaudeOAuthPollMinutes = Math.Clamp(req.ClaudeOAuthPollMinutes <= 0 ? 5 : req.ClaudeOAuthPollMinutes, 5, 120),
                     SeatRules = cleanedRules
                 };
                 store.Save(doc);
                 Interlocked.Increment(ref stateRevision);
-                HubEventLogger.Default.Info("QUOTA", $"已更新预算护栏与配额规则（日预算=${doc.QuotaSettings.DailyBudgetUsd}，月预算=${doc.QuotaSettings.MonthlyBudgetUsd}）");
-                return Results.Ok(doc.QuotaSettings);
+                saved = doc.QuotaSettings;
+                refreshDoc = new HubStateDocument
+                {
+                    Seats = doc.Seats.ToList(),
+                    QuotaSettings = saved
+                };
+                HubEventLogger.Default.Info("QUOTA", $"已更新预算护栏与配额规则（日预算=${saved.DailyBudgetUsd}，月预算=${saved.MonthlyBudgetUsd}，Claude OAuth={saved.EnableClaudeOAuthQuota}）");
             }
+
+            // 异步触发一次外部配额 / OAuth 刷新，绝不阻塞保存响应
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    bool extChanged = await externalQuotaProvider.RefreshAsync(refreshDoc, force: true, stoppingToken);
+                    bool oauthChanged = await claudeOAuthClient.RefreshAsync(refreshDoc, force: true, stoppingToken);
+                    if (extChanged || oauthChanged)
+                        Interlocked.Increment(ref stateRevision);
+                }
+                catch { }
+            }, stoppingToken);
+
+            return Results.Ok(saved);
+        });
+
+        app.MapPost("/api/stats/quota-refresh", async (CancellationToken ct) =>
+        {
+            HubStateDocument quotaDocSnap;
+            lock (stateLock)
+            {
+                quotaDocSnap = new HubStateDocument
+                {
+                    Seats = doc.Seats.ToList(),
+                    Instances = doc.Instances.ToList(),
+                    Nodes = doc.Nodes.ToList(),
+                    Subscriptions = (doc.Subscriptions ?? []).ToList(),
+                    QuotaSettings = doc.QuotaSettings ?? new QuotaBudgetSettings()
+                };
+            }
+
+            await externalQuotaProvider.RefreshAsync(quotaDocSnap, force: true, ct);
+            await claudeOAuthClient.RefreshAsync(quotaDocSnap, force: true, ct);
+            Interlocked.Increment(ref stateRevision);
+
+            var traffic = proxyServer.GetTrafficSnapshots();
+            var takeovers = takeoverService.InspectAll(quotaDocSnap.Seats);
+            var overviewQuota = usageService.BuildQuotaOverview(quotaDocSnap, traffic, takeovers, liveQuotas: BuildMergedLiveQuotas());
+            return Results.Ok(overviewQuota);
         });
 
         app.MapGet("/api/stats/conversations/{conversationId}/audit", (string conversationId) =>
