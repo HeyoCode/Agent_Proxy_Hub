@@ -579,9 +579,11 @@ public sealed class UsageStatsService
                 ? rawSeatWeek.Where(e => e.Timestamp >= resetSince.Value).ToList()
                 : rawSeatWeek;
 
-            bool isRunning = (tk?.IsProcessRunning ?? false) || (snap?.ActiveConnections > 0) || seat.Enabled;
-            bool hasActivity = isRunning || rawSeatWeek.Count > 0 || codexRl != null || rule != null;
-            if (!hasActivity || seat.IsHidden && rawSeatWeek.Count == 0 && !(tk?.IsProcessRunning ?? false))
+            // 仅当席位独立端口已启用或存在在途代理连接时，才算网关内活跃亮绿灯；
+            // 已暂停且未接管的席位（即便系统里存在同名未托管进程）不再亮绿灯，也不虚报「端口监听中」或拉高顶栏活跃数
+            bool isRunning = seat.Enabled || (snap?.ActiveConnections > 0);
+            bool hasActivity = isRunning || (tk?.IsTakenOver ?? false) || rawSeatWeek.Count > 0 || codexRl != null || rule != null;
+            if (!hasActivity || (seat.IsHidden && rawSeatWeek.Count == 0 && !isRunning))
                 continue;
 
             double sTodayCost = Math.Round(seatToday.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
@@ -711,7 +713,7 @@ public sealed class UsageStatsService
                     UsedPercent = pct,
                     UsedDisplay = sTodayTokens > 0
                         ? (pct.HasValue ? $"${sTodayCost:F2} / ${seatCap:F0} ({pct:0.#}%)" : $"{FormatCompactTokenCount(sTodayTokens)} Tokens")
-                        : (isRunning ? "端口监听中 · 待调用" : "今日暂无调用"),
+                        : (seat.Enabled ? "端口监听中 · 待调用" : "席位已暂停"),
                     SubDisplay = seatToday.Count > 0
                         ? $"{seatToday.Count} 次调用"
                         : (seatWeek.Count > 0 ? $"近 7 日 {seatWeek.Count} 次" : null),
@@ -781,9 +783,10 @@ public sealed class UsageStatsService
         var trafficPools = SubscriptionTrafficParser.BuildTrafficPoolCards(doc.Subscriptions, doc.Nodes, now);
 
         string headlineTone = "ok";
-        string headlineStatus = agentCards.Count > 0
-            ? $"配额稳态 · {agentCards.Count} 席活跃"
-            : "配额待命";
+        int activeLiveCount = agentCards.Count(a => a.IsRunning);
+        string headlineStatus = activeLiveCount > 0
+            ? $"配额稳态 · {activeLiveCount} 席活跃"
+            : (agentCards.Count > 0 ? $"配额稳态 · {agentCards.Count} 席记录" : "配额待命");
 
         string dailyTone = EvalTone(dailyPct, warnPct, criticalPct);
         if (ToneRank(dailyTone) > ToneRank(headlineTone)) headlineTone = dailyTone;

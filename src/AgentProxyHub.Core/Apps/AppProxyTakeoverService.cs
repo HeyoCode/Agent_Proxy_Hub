@@ -1647,6 +1647,18 @@ public sealed class AppProxyTakeoverService
         return candidates.FirstOrDefault(File.Exists);
     }
 
+    /// <summary>
+    /// 判断 codex.exe 是否为 OpenAI ChatGPT Desktop (MSIX) 内置的伴生子进程；
+    /// 该子进程归属于 chatgpt-desktop 席位，不应被误判为独立的 Codex CLI (chatgpt 席位) 正在运行
+    /// </summary>
+    public static bool IsBundledDesktopCodexPath(string? processFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(processFilePath)) return false;
+        string normalized = processFilePath.Replace('/', '\\');
+        return normalized.Contains(@"\WindowsApps\OpenAI.Codex", StringComparison.OrdinalIgnoreCase)
+            || normalized.EndsWith(@"\app\resources\codex.exe", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool DefaultCheckProcessRunning(string[] processNames)
     {
         if (processNames.Length == 0) return false;
@@ -1666,7 +1678,14 @@ public sealed class AppProxyTakeoverService
                             try
                             {
                                 string pn = p.ProcessName;
-                                if (!string.IsNullOrEmpty(pn)) fresh.Add(pn);
+                                if (string.IsNullOrEmpty(pn)) continue;
+                                if (pn.Equals("codex", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    string? path = null;
+                                    try { path = p.MainModule?.FileName; } catch { }
+                                    if (IsBundledDesktopCodexPath(path)) continue;
+                                }
+                                fresh.Add(pn);
                             }
                             catch { }
                         }

@@ -1784,7 +1784,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.7"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.8"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1805,7 +1805,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.7\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.8\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -3374,6 +3374,66 @@ public class ProxyAndTelemetryTests
         {
             if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true);
         }
+    }
+
+    [Fact]
+    public void QuotaOverview_DisabledUntakenOverSeatShouldNotShowGreenDotOrInflateActiveCount()
+    {
+        var usageSvc = new UsageStatsService(new SessionLogScanner(), new ModelPricingCatalog());
+        var now = new DateTimeOffset(2026, 11, 30, 1, 20, 0, TimeSpan.FromHours(8));
+
+        var doc = new HubStateDocument
+        {
+            Seats =
+            [
+                new AppSeat { Id = "agy", Name = "Antigravity", LocalPort = 17893, Enabled = true },
+                new AppSeat { Id = "chatgpt-desktop", Name = "ChatGPT Desktop", LocalPort = 17912, Enabled = true },
+                new AppSeat { Id = "chatgpt", Name = "ChatGPT", LocalPort = 17892, Enabled = false }
+            ]
+        };
+
+        // 即使外部存在同名未接管进程，已暂停且取消接管的 chatgpt 席位不应亮绿灯或计入活跃席位数
+        var takeovers = new List<SeatTakeoverStatus>
+        {
+            new() { SeatId = "agy", IsTakenOver = true, IsProcessRunning = true },
+            new() { SeatId = "chatgpt-desktop", IsTakenOver = true, IsProcessRunning = true },
+            new() { SeatId = "chatgpt", IsTakenOver = false, IsProcessRunning = true }
+        };
+
+        var ov = usageSvc.BuildQuotaOverview(
+            doc,
+            [],
+            takeovers,
+            nowOverride: now,
+            entriesOverride: [],
+            rateLimitsOverride: new Dictionary<string, CodexRateLimitSnapshot>());
+
+        Assert.DoesNotContain(ov.ActiveAgents, a => a.SeatId == "chatgpt");
+        Assert.Equal("配额稳态 · 2 席活跃", ov.HeadlineStatus);
+
+        // 若已暂停席位存在近 7 日历史记录，应展示为非运行态（不亮绿灯）且不虚报「端口监听中」
+        var histEntries = new List<UsageLogEntry>
+        {
+            new() { Id = "old-1", Timestamp = now.AddDays(-2), AppName = "Codex", Model = "gpt-5", EffectiveInputTokens = 1000 }
+        };
+        var ovWithHistory = usageSvc.BuildQuotaOverview(
+            doc,
+            [],
+            takeovers,
+            nowOverride: now,
+            entriesOverride: histEntries,
+            rateLimitsOverride: new Dictionary<string, CodexRateLimitSnapshot>());
+
+        var chatgptCard = Assert.Single(ovWithHistory.ActiveAgents, a => a.SeatId == "chatgpt");
+        Assert.False(chatgptCard.IsRunning);
+        Assert.Equal("席位已暂停", chatgptCard.Windows[0].UsedDisplay);
+        Assert.Equal("配额稳态 · 2 席活跃", ovWithHistory.HeadlineStatus);
+
+        // 验证 ChatGPT Desktop MSIX 内置 codex.exe 不会被误判为独立 Codex CLI
+        Assert.True(AppProxyTakeoverService.IsBundledDesktopCodexPath(
+            @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\resources\codex.exe"));
+        Assert.False(AppProxyTakeoverService.IsBundledDesktopCodexPath(
+            @"C:\Users\demo\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.exe"));
     }
 
     private sealed class DuplexPipeStream : Stream

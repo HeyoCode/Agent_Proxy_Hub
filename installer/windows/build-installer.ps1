@@ -1,5 +1,5 @@
 ﻿param(
-  [string]$Version = "0.8.7",
+  [string]$Version = "0.8.8",
   [switch]$SelfContained
 )
 

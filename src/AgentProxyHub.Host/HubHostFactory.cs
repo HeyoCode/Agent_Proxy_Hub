@@ -2306,10 +2306,9 @@ public static class HubHostFactory
                     store.Save(doc);
                     string[] highlights =
                     [
-                        "新增独立「ChatGPT Desktop」席位（:17912），自动识别 Windows 商店版 MSIX 别名 (chatgpt-desktop.exe) 与 macOS ChatGPT.app 并注入防泄露独立代理",
-                        "席位卡片默认按使用频率自动排序（综合近期调用频次 + 本地独立端口实流连接/吞吐 + 运行态），高频工具自动前置",
-                        "控制台席位图标与应用接管列表全面支持原生拖拽手动排序，并可随时在「按频率自动 / 手动排序」间一键切换",
-                        "内置支持 AI 应用扩充至 22 款，升级自动增量合入且完整保留已有配置与线路绑定"
+                        "修复已暂停且取消接管席位在配额舱仍亮绿灯、误报「端口监听中」及顶栏活跃席位数偏多的问题",
+                        "精准过滤 ChatGPT Desktop (MSIX) 内置伴生 codex.exe 子进程，避免误判独立 Codex CLI 运行状态",
+                        "已包含 ChatGPT Desktop 独立席位（:17912）与席位默认频率排序 + 原生拖拽手动排序能力"
                     ];
                     return Results.Ok(new { jumped = true, previousVersion = prev, currentVersion = current, highlights });
                 }

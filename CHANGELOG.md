@@ -2,6 +2,14 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v0.8.8] - 2026-11-30
+
+### 🩺 修复已暂停/取消接管席位误亮绿灯与 ChatGPT Desktop 伴生进程误判
+- **精准过滤 ChatGPT Desktop 内置伴生 `codex.exe`**（`AppProxyTakeoverService`）：新增 `IsBundledDesktopCodexPath`，扫描独立 Codex CLI 进程时自动排除 Microsoft Store `OpenAI.Codex*\app\resources\codex.exe` 伴生子进程，避免开启 ChatGPT Desktop 后误报 `ChatGPT (Codex CLI)` 席位处于运行态。
+- **收紧配额舱绿灯、监听文案与顶栏活跃数口径**（`UsageStatsService`）：仅当席位独立端口已启用或存在在途代理连接时才亮绿灯并计入顶栏 `N 席活跃`（与顶栏「活跃席位」完全一致）；已暂停且取消接管的席位不再虚报「端口监听中 · 待调用」或无故占用活跃配额卡片；全套 xUnit 单元测试扩充至 **66 项全绿**。
+
+---
+
 ## [v0.8.7] - 2026-11-30
 
 ### 🖥️ ChatGPT Desktop 独立席位与席位智能频率排序 / 拖拽手动排序
