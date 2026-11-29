@@ -93,7 +93,8 @@ public static class HubHostFactory
         string? WebDavUrl = null,
         string? WebDavUsername = null,
         string? WebDavPassword = null,
-        string? WebDavSyncPassphrase = null);
+        string? WebDavSyncPassphrase = null,
+        string? SeatSortMode = null);
 
     public sealed record SingBoxImportRequest(string LocalPath, string? ExpectedSha256 = null);
 
@@ -300,10 +301,12 @@ public static class HubHostFactory
             var traffic = proxyServer.GetTrafficSnapshots();
             var adapters = nicManager.GetAdapters();
             var excludedVirtuals = adapters.Where(a => a.IsVirtualOrTunnel && a.Status == "Up").ToList();
+            var seatTakeovers = takeoverService.InspectAll(orderedSeats);
+            orderedSeats = usageService.OrderSeats(orderedSeats, prefSnap.SeatSortMode, traffic, seatTakeovers);
+            quotaDocSnap.Seats = orderedSeats;
             var cliSnippets = AppSeatManager.BuildCliSnippets(
                 orderedSeats.FirstOrDefault(s => s.Id == "claude"),
                 orderedSeats.FirstOrDefault(s => s.Id == "agy"));
-            var seatTakeovers = takeoverService.InspectAll(orderedSeats);
             var quotaSummary = usageService.BuildQuotaOverview(quotaDocSnap, traffic, seatTakeovers, liveQuotas: BuildMergedLiveQuotas());
             var seatRiskAlerts = NodePurityAnalyzer.EvaluateSeatRisks(orderedSeats, instSnap, quotaDocSnap.Nodes);
 
@@ -1594,7 +1597,10 @@ public static class HubHostFactory
                     rem.SortOrder = idx++;
                 }
 
+                doc.Preferences ??= new HubUiPreferences();
+                doc.Preferences.SeatSortMode = "manual";
                 store.Save(doc);
+                Interlocked.Increment(ref stateRevision);
                 return Results.Ok(doc.Seats.OrderBy(s => s.IsPinned ? 0 : 1).ThenBy(s => s.SortOrder).ToList());
             }
         });
@@ -1935,7 +1941,10 @@ public static class HubHostFactory
                     p.WebDavSyncPassphrase = string.IsNullOrEmpty(req.WebDavSyncPassphrase) ? null : req.WebDavSyncPassphrase;
                     p.HasSyncPassphrase = !string.IsNullOrEmpty(p.WebDavSyncPassphrase);
                 }
+                if (req.SeatSortMode is "frequency" or "manual")
+                    p.SeatSortMode = req.SeatSortMode;
                 store.Save(doc);
+                Interlocked.Increment(ref stateRevision);
                 return Results.Ok(p.ToRedactedCopy());
             }
         });
@@ -2297,10 +2306,10 @@ public static class HubHostFactory
                     store.Save(doc);
                     string[] highlights =
                     [
-                        "修复 Windows 一键升级安装包 taskkill /T 误杀自身进程树的缺陷，改为直接拉起更新包并安全关闭旧版自动覆盖重启",
-                        "修复 Windows Terminal「专线启动」分号拆标签报 0x80070002（改用 UTF-16LE Base64 -EncodedCommand）",
-                        "修复右栏「一键接管」并发轮询覆盖与左右席位未联动问题，右侧检视栏切换为实时上下文用量微瓶（512K / 1M）",
-                        "支持按席位「换号归零」、重启前国家门禁预检、零外联开关与零依赖 SQLite/Protobuf 遥测"
+                        "新增独立「ChatGPT Desktop」席位（:17912），自动识别 Windows 商店版 MSIX 别名 (chatgpt-desktop.exe) 与 macOS ChatGPT.app 并注入防泄露独立代理",
+                        "席位卡片默认按使用频率自动排序（综合近期调用频次 + 本地独立端口实流连接/吞吐 + 运行态），高频工具自动前置",
+                        "控制台席位图标与应用接管列表全面支持原生拖拽手动排序，并可随时在「按频率自动 / 手动排序」间一键切换",
+                        "内置支持 AI 应用扩充至 22 款，升级自动增量合入且完整保留已有配置与线路绑定"
                     ];
                     return Results.Ok(new { jumped = true, previousVersion = prev, currentVersion = current, highlights });
                 }

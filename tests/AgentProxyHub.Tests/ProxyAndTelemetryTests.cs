@@ -1097,10 +1097,10 @@ public class ProxyAndTelemetryTests
         {
             var store = new AgentProxyHub.Core.Storage.HubStateStore(tmpDir);
             var doc = store.LoadOrCreateDefault();
-            Assert.Equal(21, doc.Seats.Count);
+            Assert.Equal(22, doc.Seats.Count);
             string[] expectedIds =
             [
-                "claude", "chatgpt", "agy", "cursor", "claude-desktop",
+                "claude", "chatgpt", "agy", "cursor", "claude-desktop", "chatgpt-desktop",
                 "gemini-cli", "grok-build", "opencode", "openclaw", "hermes",
                 "pi", "minimax-code", "kimi-code", "deepseek-harness", "oh-my-pi"
             ];
@@ -1387,9 +1387,9 @@ public class ProxyAndTelemetryTests
         {
             var store = new HubStateStore(hubDir);
             var doc = store.LoadOrCreateDefault();
-            Assert.Equal(21, doc.Seats.Count);
+            Assert.Equal(22, doc.Seats.Count);
 
-            string[] addedIds = ["windsurf", "kiro", "vscode-copilot", "zed", "trae", "codebuddy"];
+            string[] addedIds = ["chatgpt-desktop", "windsurf", "kiro", "vscode-copilot", "zed", "trae", "codebuddy"];
             foreach (string id in addedIds)
             {
                 Assert.Contains(doc.Seats, s => s.Id == id);
@@ -1643,8 +1643,8 @@ public class ProxyAndTelemetryTests
             int callsAfterFirst = procCalls;
             var r2 = svc.InspectAll(seats);
 
-            Assert.Equal(21, r1.Count);
-            Assert.Equal(21, r2.Count);
+            Assert.Equal(22, r1.Count);
+            Assert.Equal(22, r2.Count);
             Assert.Equal(callsAfterFirst, procCalls); // 第二次命中 2.5s 短缓存，零额外进程扫描
 
             svc.InvalidateCache();
@@ -1784,7 +1784,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.6"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.7"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1805,7 +1805,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.6\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.7\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -1848,7 +1848,7 @@ public class ProxyAndTelemetryTests
             Assert.NotNull(node);
             Assert.Equal("overview", node!["type"]?.GetValue<string>());
             Assert.Equal(ProjectMetadata.Version, node["data"]?["project"]?["version"]?.GetValue<string>());
-            Assert.Equal(21, node["data"]?["seats"]?.AsArray().Count);
+            Assert.Equal(22, node["data"]?["seats"]?.AsArray().Count);
 
             await ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "done", cts.Token);
         }
@@ -3253,6 +3253,127 @@ public class ProxyAndTelemetryTests
         Assert.DoesNotContain("cmd.exe", psi.FileName, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("/SILENT", psi.Arguments, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("/RELAUNCH=1", psi.Arguments, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ChatGptDesktop_ShouldResolveMsixAlias_AndGenerateChromiumProxyTakeoverLauncher()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"aph_gpt_desktop_{Guid.NewGuid():N}");
+        string appDataLocal = Path.Combine(tempRoot, "Local");
+        string programFiles = Path.Combine(tempRoot, "ProgramFiles");
+        string roaming = Path.Combine(tempRoot, "Roaming");
+        Directory.CreateDirectory(appDataLocal);
+        Directory.CreateDirectory(programFiles);
+        Directory.CreateDirectory(roaming);
+
+        try
+        {
+            // 1) 回退扫描 WindowsApps\OpenAI.Codex_*\app\ChatGPT.exe
+            string msixExe = Path.Combine(programFiles, "WindowsApps", "OpenAI.Codex_26.1120.0_x64__abc", "app", "ChatGPT.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(msixExe)!);
+            File.WriteAllText(msixExe, "stub");
+            Assert.Equal(msixExe, AppProxyTakeoverService.ResolveChatGptDesktopExecutable(appDataLocal, programFiles));
+
+            // 2) 存在官方 AppExecutionAlias (chatgpt-desktop.exe) 时优先选用别名
+            string aliasExe = Path.Combine(appDataLocal, "Microsoft", "WindowsApps", "chatgpt-desktop.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(aliasExe)!);
+            File.WriteAllText(aliasExe, "stub");
+            Assert.Equal(aliasExe, AppProxyTakeoverService.ResolveChatGptDesktopExecutable(appDataLocal, programFiles));
+
+            // 3) 独立席位一键接管生成带 --proxy-server 与 WebRTC 防泄露参数的启动脚本，且支持无损还原
+            var svc = new AppProxyTakeoverService(tempRoot, roaming, appDataLocal, _ => false, forceMacOs: false);
+            var seat = new AppSeat
+            {
+                Id = "chatgpt-desktop",
+                Name = "ChatGPT Desktop",
+                LocalPort = 17912,
+                Enabled = true
+            };
+
+            var (okOn, _, stOn) = svc.SetTakeover(seat, true);
+            Assert.True(okOn);
+            Assert.True(stOn.IsTakenOver);
+            Assert.Contains("MSIX", stOn.ModeSummary, StringComparison.OrdinalIgnoreCase);
+            Assert.True(File.Exists(stOn.TargetPath));
+            string script = File.ReadAllText(stOn.TargetPath!);
+            Assert.Contains("--proxy-server=http://127.0.0.1:17912", script);
+            Assert.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", script);
+            Assert.Contains("chatgpt-desktop.exe", script);
+
+            var (okOff, _, stOff) = svc.SetTakeover(seat, false);
+            Assert.True(okOff);
+            Assert.False(stOff.IsTakenOver);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+        }
+    }
+
+    [Fact]
+    public void UsageStatsService_OrderSeats_ShouldDefaultToFrequencyAndRespectManualOrderAndPinned()
+    {
+        var usageSvc = new UsageStatsService(new SessionLogScanner(), new ModelPricingCatalog());
+        var now = new DateTimeOffset(2026, 11, 29, 22, 0, 0, TimeSpan.FromHours(8));
+
+        var seats = new List<AppSeat>
+        {
+            new() { Id = "claude", Name = "Claude", LocalPort = 17891, Enabled = false, SortOrder = 1 },
+            new() { Id = "chatgpt", Name = "ChatGPT", LocalPort = 17892, Enabled = true, SortOrder = 2 },
+            new() { Id = "agy", Name = "Antigravity", LocalPort = 17893, Enabled = true, SortOrder = 3 },
+            new() { Id = "chatgpt-desktop", Name = "ChatGPT Desktop", LocalPort = 17912, Enabled = true, SortOrder = 4 },
+            new() { Id = "cursor", Name = "Cursor", LocalPort = 17894, Enabled = false, SortOrder = 5, IsPinned = true }
+        };
+
+        var entries = new List<UsageLogEntry>
+        {
+            // Antigravity 今日高频 4 次调用
+            new() { Id = "a1", Timestamp = now.AddHours(-1), AppName = "Antigravity", Model = "gemini-4-neon", EffectiveInputTokens = 1000 },
+            new() { Id = "a2", Timestamp = now.AddHours(-2), AppName = "Antigravity", Model = "gemini-4-neon", EffectiveInputTokens = 1000 },
+            new() { Id = "a3", Timestamp = now.AddHours(-3), AppName = "Antigravity", Model = "gemini-4-neon", EffectiveInputTokens = 1000 },
+            new() { Id = "a4", Timestamp = now.AddHours(-4), AppName = "Antigravity", Model = "gemini-4-neon", EffectiveInputTokens = 1000 },
+            // Codex CLI (chatgpt 席位) 今日 1 次调用
+            new() { Id = "c1", Timestamp = now.AddHours(-1), AppName = "Codex", Model = "gpt-5", EffectiveInputTokens = 1000 }
+        };
+
+        // ChatGPT Desktop 无本地日志，但有 10 条本地独立端口穿透连接与真实流量
+        var traffic = new List<SeatTrafficSnapshot>
+        {
+            new() { SeatId = "chatgpt-desktop", TotalConnections = 10, BytesTx = 2048, BytesRx = 8192 },
+            new() { SeatId = "agy", TotalConnections = 20, BytesTx = 4096, BytesRx = 16384 }
+        };
+        var takeovers = new List<SeatTakeoverStatus>
+        {
+            new() { SeatId = "agy", IsTakenOver = true, IsProcessRunning = true },
+            new() { SeatId = "chatgpt-desktop", IsTakenOver = true, IsProcessRunning = true }
+        };
+
+        // 1) 默认按使用频率自动排序：置顶 cursor 第 1，其后 agy > chatgpt-desktop > chatgpt > claude
+        var freqOrdered = usageSvc.OrderSeats(seats, "frequency", traffic, takeovers, nowOverride: now, entriesOverride: entries);
+        Assert.Equal(["cursor", "agy", "chatgpt-desktop", "chatgpt", "claude"], freqOrdered.Select(s => s.Id).ToArray());
+
+        // 2) 手动排序模式：置顶 cursor 第 1，其余严格按 SortOrder (1,2,3,4) 排列
+        var manualOrdered = usageSvc.OrderSeats(seats, "manual", traffic, takeovers, nowOverride: now, entriesOverride: entries);
+        Assert.Equal(["cursor", "claude", "chatgpt", "agy", "chatgpt-desktop"], manualOrdered.Select(s => s.Id).ToArray());
+
+        // 3) 偏好持久化往返验证（默认 frequency，改 manual 后落盘保留）
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"aph_sortpref_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var store = new HubStateStore(tmpDir);
+            var doc = store.LoadOrCreateDefault();
+            Assert.Equal("frequency", doc.Preferences.SeatSortMode);
+            doc.Preferences.SeatSortMode = "manual";
+            store.Save(doc);
+
+            var reloaded = store.LoadOrCreateDefault();
+            Assert.Equal("manual", reloaded.Preferences.SeatSortMode);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true);
+        }
     }
 
     private sealed class DuplexPipeStream : Stream

@@ -70,7 +70,7 @@ public sealed class NodePurityAnalyzer
 
     private static readonly HashSet<string> HighSensitivitySeatIds = new(StringComparer.OrdinalIgnoreCase)
     {
-        "claude", "claude-desktop", "chatgpt", "agy", "antigravity", "cursor", "codex"
+        "claude", "claude-desktop", "chatgpt", "chatgpt-desktop", "agy", "antigravity", "cursor", "codex"
     };
 
     private static readonly ConcurrentDictionary<string, (PurityRawSignals Snapshot, DateTimeOffset CachedAt)> IpIntelCache = new(StringComparer.OrdinalIgnoreCase);

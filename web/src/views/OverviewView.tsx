@@ -80,7 +80,61 @@ export const OverviewView: React.FC<Props> = ({
   const [topoPage, setTopoPage] = useState(0);
   const [togglingAll, setTogglingAll] = useState(false);
   const [togglingIpv6, setTogglingIpv6] = useState(false);
+  const [draggingSeatId, setDraggingSeatId] = useState<string | null>(null);
+  const [dragOverSeatId, setDragOverSeatId] = useState<string | null>(null);
+  const [savingSeatOrder, setSavingSeatOrder] = useState(false);
+  const draggingSeatRef = useRef<string | null>(null);
   const statsInFlightRef = useRef(false);
+
+  const seatSortMode: 'frequency' | 'manual' =
+    data.preferences?.seatSortMode === 'manual' ? 'manual' : 'frequency';
+
+  async function handleChangeSeatSortMode(mode: 'frequency' | 'manual') {
+    if (savingSeatOrder || mode === seatSortMode) return;
+    setSavingSeatOrder(true);
+    try {
+      if (mode === 'frequency') {
+        await api.updatePreferences({ seatSortMode: 'frequency' });
+        await onReload();
+        onToast('已切换为按使用频率自动排序');
+      } else {
+        await api.reorderSeats(data.seats.map(s => s.id));
+        await onReload();
+        onToast('已切换为手动排序 · 拖拽任意席位图标即可调整位置');
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换排序模式失败');
+    } finally {
+      setSavingSeatOrder(false);
+    }
+  }
+
+  async function handleDropSeatCard(targetSeatId: string, transferredId?: string) {
+    const sourceId = draggingSeatRef.current || transferredId || draggingSeatId;
+    draggingSeatRef.current = null;
+    setDraggingSeatId(null);
+    setDragOverSeatId(null);
+    if (!sourceId || sourceId === targetSeatId || savingSeatOrder) return;
+
+    const ids = data.seats.map(s => s.id);
+    const fromIdx = ids.indexOf(sourceId);
+    const toIdx = ids.indexOf(targetSeatId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+    ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, sourceId);
+
+    setSavingSeatOrder(true);
+    try {
+      await api.reorderSeats(ids);
+      await onReload();
+      onToast('已保存手动席位排序（可随时切回按频率自动）');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存席位排序失败');
+    } finally {
+      setSavingSeatOrder(false);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -633,21 +687,36 @@ export const OverviewView: React.FC<Props> = ({
 
         return (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {collapsibleCount > 0 && (
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0 2px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '0 2px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
                   AI 应用独立出口席位（共 {data.seats.length} 款支持应用）
                 </span>
-                <button
-                  type="button"
-                  className="btn-pill btn-soft btn-sm"
-                  style={{ height: 26, fontSize: 11.5 }}
-                  onClick={() => setShowAllSeats(v => !v)}
-                >
-                  {showAllSeats ? '收起至常用席位' : `展开全部 ${unhiddenSeats.length} 款应用 (+${collapsibleCount})`}
-                </button>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                  {seatSortMode === 'frequency' ? '按使用频率自动排序 · 可直接拖拽调整' : '手动排序中 · 拖拽卡片即时保存'}
+                </span>
               </div>
-            )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <SegmentedTabs<'frequency' | 'manual'>
+                  value={seatSortMode}
+                  onChange={m => void handleChangeSeatSortMode(m)}
+                  items={[
+                    { value: 'frequency', label: '按频率自动' },
+                    { value: 'manual', label: '手动排序' }
+                  ]}
+                />
+                {collapsibleCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn-pill btn-soft btn-sm"
+                    style={{ height: 28, fontSize: 11.5 }}
+                    onClick={() => setShowAllSeats(v => !v)}
+                  >
+                    {showAllSeats ? '收起至常用席位' : `展开全部 ${unhiddenSeats.length} 款应用 (+${collapsibleCount})`}
+                  </button>
+                )}
+              </div>
+            </div>
             <div className="seat-gauges-grid">
               {visibleSeats.map(seat => {
           const bound = data.nodes.find(n => n.id === seat.boundNodeId);
@@ -683,14 +752,55 @@ export const OverviewView: React.FC<Props> = ({
           const radius = 37;
           const circumference = 2 * Math.PI * radius;
           const dashOffset = circumference * (1 - progress);
+          const isDragging = draggingSeatId === seat.id;
+          const isDragOver = dragOverSeatId === seat.id && draggingSeatId !== seat.id;
 
           return (
             <button
               key={seat.id}
               type="button"
-              className={`seat-gauge-card ${isSelected ? 'selected' : ''}`}
+              draggable
+              className={`seat-gauge-card ${isSelected ? 'selected' : ''} ${isDragging ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
               onClick={() => onSelectSeat(seat.id)}
+              onDragStart={e => {
+                draggingSeatRef.current = seat.id;
+                setDraggingSeatId(seat.id);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', seat.id);
+              }}
+              onDragOver={e => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragOverSeatId !== seat.id) setDragOverSeatId(seat.id);
+              }}
+              onDragLeave={() => {
+                if (dragOverSeatId === seat.id) setDragOverSeatId(null);
+              }}
+              onDrop={e => {
+                e.preventDefault();
+                const transferred = e.dataTransfer?.getData('text/plain') || undefined;
+                void handleDropSeatCard(seat.id, transferred);
+              }}
+              onDragEnd={() => {
+                draggingSeatRef.current = null;
+                setDraggingSeatId(null);
+                setDragOverSeatId(null);
+              }}
             >
+              <span
+                className="seat-drag-grip"
+                title={seat.isPinned ? '已置顶 · 按住拖拽可调整席位顺序' : '按住拖拽可手动调整席位顺序'}
+                aria-hidden="true"
+              >
+                <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
+                  <circle cx="3.5" cy="2.5" r="1.1" />
+                  <circle cx="8.5" cy="2.5" r="1.1" />
+                  <circle cx="3.5" cy="6" r="1.1" />
+                  <circle cx="8.5" cy="6" r="1.1" />
+                  <circle cx="3.5" cy="9.5" r="1.1" />
+                  <circle cx="8.5" cy="9.5" r="1.1" />
+                </svg>
+              </span>
               <div style={{ color: 'var(--text-primary)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', height: 24 }}>
                 <SeatBrandIcon seatId={seat.id} size={22} />
               </div>

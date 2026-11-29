@@ -260,6 +260,10 @@ public sealed class HubUiPreferences
     /// 上次运行的版本号（用于升级后首次启动弹出版本跃迁更新说明）
     /// </summary>
     public string? LastRunVersion { get; set; }
+    /// <summary>
+    /// 席位排序模式：frequency（默认，按使用频率自动排序） | manual（用户手动拖拽/调整顺序）
+    /// </summary>
+    public string SeatSortMode { get; set; } = "frequency";
 
     public HubUiPreferences ToRedactedCopy() => new()
     {
@@ -275,7 +279,8 @@ public sealed class HubUiPreferences
         LastWebDavSyncAt = LastWebDavSyncAt,
         HasWebDavPassword = !string.IsNullOrEmpty(WebDavPassword) || HasWebDavPassword,
         HasSyncPassphrase = !string.IsNullOrEmpty(WebDavSyncPassphrase) || HasSyncPassphrase,
-        LastRunVersion = LastRunVersion
+        LastRunVersion = LastRunVersion,
+        SeatSortMode = string.Equals(SeatSortMode, "manual", StringComparison.OrdinalIgnoreCase) ? "manual" : "frequency"
     };
 }
 
@@ -738,7 +743,7 @@ public sealed class SidecarEngineStatus
 public static class ProjectMetadata
 {
     public const string Name = "Agent Proxy Hub";
-    public const string Version = "0.8.6";
+    public const string Version = "0.8.7";
     public const string RepoOwner = "HeyoCode";
     public const string RepoName = "Agent_Proxy_Hub";
     public const string RepoSlug = "HeyoCode/Agent_Proxy_Hub";

@@ -146,6 +146,7 @@ export interface HubUiPreferences {
   lastWebDavSyncAt?: string | null;
   hasWebDavPassword?: boolean;
   hasSyncPassphrase?: boolean;
+  seatSortMode?: 'frequency' | 'manual';
 }
 
 export interface SubscriptionSourceDto {

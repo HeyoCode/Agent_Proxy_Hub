@@ -234,7 +234,8 @@ public sealed class HubStateStore
                 LastWebDavSyncAt = pref.LastWebDavSyncAt,
                 HasWebDavPassword = !string.IsNullOrEmpty(pref.WebDavPassword) || pref.HasWebDavPassword,
                 HasSyncPassphrase = !string.IsNullOrEmpty(pref.WebDavSyncPassphrase) || pref.HasSyncPassphrase,
-                LastRunVersion = pref.LastRunVersion
+                LastRunVersion = pref.LastRunVersion,
+                SeatSortMode = string.Equals(pref.SeatSortMode, "manual", StringComparison.OrdinalIgnoreCase) ? "manual" : "frequency"
             },
             Subscriptions = (doc.Subscriptions ?? []).Select(s => new SubscriptionSource
             {
@@ -387,16 +388,16 @@ public sealed class HubStateStore
             Id = "chatgpt",
             Glyph = "GP",
             Name = "ChatGPT",
-            Subtitle = "ChatGPT Desktop + Codex CLI",
-            ProcessWin = "ChatGPT.exe / codex.exe",
-            ProcessMac = "ChatGPT.app",
+            Subtitle = "Codex CLI（终端编码代理）",
+            ProcessWin = "codex.exe",
+            ProcessMac = "codex",
             LocalPort = 17892,
             BoundNodeId = "direct-phy",
             Enabled = true,
             KillSwitchEnabled = true,
             CaptureMode = "独立端口 :17892 + CLI 注入",
             LaunchCommandWin = "codex",
-            LaunchCommandMac = "open -a ChatGPT"
+            LaunchCommandMac = "codex"
         },
         new AppSeat
         {
@@ -445,6 +446,22 @@ public sealed class HubStateStore
             CaptureMode = "独立端口 :17895 + 桌面路由",
             LaunchCommandWin = "Claude --proxy-server=http://127.0.0.1:17895",
             LaunchCommandMac = "open -a Claude --args --proxy-server=http://127.0.0.1:17895"
+        },
+        new AppSeat
+        {
+            Id = "chatgpt-desktop",
+            Glyph = "GD",
+            Name = "ChatGPT Desktop",
+            Subtitle = "OpenAI ChatGPT / Codex 桌面客户端（路由）",
+            ProcessWin = "ChatGPT.exe",
+            ProcessMac = "ChatGPT.app",
+            LocalPort = 17912,
+            BoundNodeId = "direct-phy",
+            Enabled = false,
+            KillSwitchEnabled = true,
+            CaptureMode = "独立端口 :17912 + 桌面路由",
+            LaunchCommandWin = "chatgpt-desktop.exe --proxy-server=http://127.0.0.1:17912",
+            LaunchCommandMac = "open -a ChatGPT --args --proxy-server=http://127.0.0.1:17912"
         },
         new AppSeat
         {

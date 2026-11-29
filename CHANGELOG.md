@@ -2,6 +2,18 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v0.8.7] - 2026-11-30
+
+### 🖥️ ChatGPT Desktop 独立席位与席位智能频率排序 / 拖拽手动排序
+- **新增独立 `ChatGPT Desktop` 席位（`:17912`，内置支持应用扩充至 22 款）**（`HubStateStore` / `AppProxyTakeoverService` / `NodePurityAnalyzer` / `Icons`）：
+  - 与原 `ChatGPT`（`:17892`，专注 Codex CLI）彻底解耦，互不干扰进程检测与流量归集，支持独立出口绑定、国家门禁、多开 `--user-data-dir` 实例及高危席位纯净度预警。
+  - Windows 优先探测 Microsoft Store 官方 MSIX 别名 `%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`（完整保留商店包身份与沙箱服务上下文），回退常规目录与 `WindowsApps\OpenAI.Codex_* / OpenAI.ChatGPT-Desktop_*`；macOS 原生支持 `open -a ChatGPT --args`；拉起与一键接管脚本自动注入 `--proxy-server`、`--proxy-bypass-list`、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与代理/时区环境变量。
+- **席位默认按使用频率自动排序 + 原生拖拽手动排序**（`UsageStatsService` / `HubUiPreferences` / `OverviewView` / `AppsCliView`）：
+  - 新增持久化 `SeatSortMode`（默认 `frequency`）：显式置顶优先，其后综合近期会话调用频次加权（今日 ×10 + 近 7 日 ×3 + 近 30 日 ×1）、本地独立端口实时穿透连接数/流量及启用/接管/运行态智能降序排布，并同步修复 `chatgpt` 席位与 Codex 日志匹配。
+  - 控制台席位卡片网格与「应用接管 & CLI」列表均支持原生拖拽调整顺序（松手即保存并切入 `manual` 模式，随时可通过 **`按频率自动` / `手动排序`** 分段胶囊一键切回）；全套 xUnit 单元测试扩充至 **65 项全绿**。
+
+---
+
 ## [v0.8.6] - 2026-11-29
 
 ### 🚀 修复 Windows 一键覆盖升级安装包误杀自身进程树的缺陷

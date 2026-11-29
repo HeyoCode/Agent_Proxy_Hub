@@ -833,6 +833,95 @@ public sealed class UsageStatsService
         };
     }
 
+    /// <summary>
+    /// 按排序模式排列席位列表：
+    /// - frequency（默认）：显式置顶优先，其次综合近期会话调用频率 + 独立端口实流连接/吞吐 + 启用/接管/运行状态降序；
+    /// - manual：显式置顶优先，其次严格按用户手动拖拽/调整的 SortOrder 升序。
+    /// 同分时按 SortOrder 与原序号稳定排序，避免列表跳动。
+    /// </summary>
+    public List<AppSeat> OrderSeats(
+        IReadOnlyList<AppSeat> seats,
+        string? sortMode,
+        IReadOnlyList<SeatTrafficSnapshot>? trafficSnapshots = null,
+        IReadOnlyList<SeatTakeoverStatus>? seatTakeovers = null,
+        DateTimeOffset? nowOverride = null,
+        IReadOnlyList<UsageLogEntry>? entriesOverride = null)
+    {
+        if (seats.Count <= 1) return seats.ToList();
+
+        bool isManual = string.Equals(sortMode, "manual", StringComparison.OrdinalIgnoreCase);
+        if (isManual)
+        {
+            return seats
+                .Select((seat, index) => (seat, index))
+                .OrderBy(x => x.seat.IsPinned ? 0 : 1)
+                .ThenBy(x => x.seat.SortOrder)
+                .ThenBy(x => x.index)
+                .Select(x => x.seat)
+                .ToList();
+        }
+
+        List<UsageLogEntry> snapshot;
+        lock (_lock)
+        {
+            snapshot = entriesOverride != null ? entriesOverride.ToList() : _entries.ToList();
+        }
+
+        var now = nowOverride ?? DateTimeOffset.Now;
+        var todayStart = new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, now.Offset);
+        var weekCutoff = now.AddDays(-7);
+        var monthCutoff = now.AddDays(-30);
+
+        var recentMonth = snapshot
+            .Where(e => e.Timestamp.ToOffset(now.Offset) >= monthCutoff)
+            .ToList();
+
+        var trafficBySeat = (trafficSnapshots ?? [])
+            .GroupBy(t => t.SeatId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var takeoverBySeat = (seatTakeovers ?? [])
+            .GroupBy(t => t.SeatId, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        return seats
+            .Select((seat, index) =>
+            {
+                var matched = FilterEntriesForSeat(recentMonth, seat);
+                int todayCount = 0;
+                int weekCount = 0;
+                for (int i = 0; i < matched.Count; i++)
+                {
+                    var ts = matched[i].Timestamp.ToOffset(now.Offset);
+                    if (ts >= todayStart) todayCount++;
+                    if (ts >= weekCutoff) weekCount++;
+                }
+
+                long score = todayCount * 10L + weekCount * 3L + matched.Count;
+
+                if (trafficBySeat.TryGetValue(seat.Id, out var snap))
+                {
+                    score += snap.TotalConnections * 5L;
+                    if (snap.ActiveConnections > 0) score += 40L;
+                    if (snap.BytesTx + snap.BytesRx > 0) score += 30L;
+                }
+
+                if (seat.Enabled) score += 120L;
+                if (takeoverBySeat.TryGetValue(seat.Id, out var tk))
+                {
+                    if (tk.IsTakenOver) score += 80L;
+                    if (tk.IsProcessRunning) score += 60L;
+                }
+
+                return (seat, index, score);
+            })
+            .OrderBy(x => x.seat.IsPinned ? 0 : 1)
+            .ThenByDescending(x => x.score)
+            .ThenBy(x => x.seat.SortOrder)
+            .ThenBy(x => x.index)
+            .Select(x => x.seat)
+            .ToList();
+    }
+
     private static List<UsageLogEntry> FilterEntriesForSeat(List<UsageLogEntry> entries, AppSeat seat)
     {
         if (seat.IsInstance)
@@ -847,7 +936,7 @@ public sealed class UsageStatsService
             return id switch
             {
                 "claude" => app is "claude code" or "claude",
-                "codex" => app is "codex",
+                "chatgpt" or "codex" => app is "codex" or "chatgpt",
                 "agy" or "antigravity" => app is "antigravity" or "agy",
                 _ => app.Equals(id, StringComparison.OrdinalIgnoreCase) || app.Equals(seat.Name, StringComparison.OrdinalIgnoreCase)
             };

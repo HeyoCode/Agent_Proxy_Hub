@@ -443,6 +443,57 @@ public sealed class AppProxyTakeoverService
                 }
             }
 
+            if (baseSeatId == "chatgpt-desktop")
+            {
+                if (_isMacOs)
+                {
+                    string macTarget = ResolveCustomOrDetectedExe(seat, () => "ChatGPT") ?? "ChatGPT";
+                    var psi = new ProcessStartInfo("open") { UseShellExecute = false };
+                    psi.ArgumentList.Add("-a");
+                    psi.ArgumentList.Add(macTarget);
+                    psi.ArgumentList.Add("--args");
+                    psi.ArgumentList.Add($"--proxy-server={proxyHttp}");
+                    psi.ArgumentList.Add($"--proxy-bypass-list={BuildChromiumBypassList(noProxy)}");
+                    if (injectWebRtcGuard)
+                        psi.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+                    if (!string.IsNullOrWhiteSpace(profileDir))
+                        psi.ArgumentList.Add($"--user-data-dir={profileDir}");
+                    AppendSplitArgs(psi, extraArgs);
+                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy, exitTimezone);
+                    Process.Start(psi);
+                    return (true, $"已携带 :{seat.LocalPort} 独立代理参数启动 ChatGPT Desktop");
+                }
+
+                string? chatGptExe = ResolveCustomOrDetectedExe(seat, ResolveChatGptDesktopExe);
+                if (!string.IsNullOrEmpty(chatGptExe))
+                {
+                    var psi = new ProcessStartInfo(chatGptExe) { UseShellExecute = false };
+                    psi.ArgumentList.Add($"--proxy-server={proxyHttp}");
+                    psi.ArgumentList.Add($"--proxy-bypass-list={BuildChromiumBypassList(noProxy)}");
+                    if (injectWebRtcGuard)
+                        psi.ArgumentList.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+                    if (!string.IsNullOrWhiteSpace(profileDir))
+                        psi.ArgumentList.Add($"--user-data-dir={profileDir}");
+                    AppendSplitArgs(psi, extraArgs);
+                    ApplyProxyEnv(psi, proxyHttp, proxySocks, noProxy, exitTimezone);
+                    try
+                    {
+                        Process.Start(psi);
+                    }
+                    catch (System.ComponentModel.Win32Exception)
+                    {
+                        // 部分受限系统的 MSIX AppExecutionAlias 仅允许 ShellExecute 激活，自动平滑回退
+                        var shellPsi = new ProcessStartInfo(chatGptExe) { UseShellExecute = true };
+                        foreach (string arg in psi.ArgumentList)
+                            shellPsi.ArgumentList.Add(arg);
+                        Process.Start(shellPsi);
+                    }
+                    return (true, $"已携带 :{seat.LocalPort} 独立代理参数启动 ChatGPT Desktop ({Path.GetFileName(chatGptExe)})");
+                }
+
+                return (false, "未检测到 ChatGPT 桌面版（chatgpt-desktop.exe / ChatGPT.exe）；请先从 Microsoft Store 安装 ChatGPT / Codex 桌面端，或在「应用接管 & CLI」中指定自定义启动路径。");
+            }
+
             // Claude Code / Codex / Gemini CLI / Grok Build / OpenCode 等：打开已预注入该席位代理环境变量（含可选隔离目录）的独立终端窗口
             string bannerTitle = seat.Name;
             string cliHint = !string.IsNullOrWhiteSpace(seat.CustomExecutablePath)
@@ -508,20 +559,40 @@ public sealed class AppProxyTakeoverService
         bool running = procNames.Length > 0 && _processChecker(procNames);
         bool takenOver = File.Exists(launcherPath) && File.ReadAllText(launcherPath).Contains(expectedProxy, StringComparison.OrdinalIgnoreCase);
 
+        string? detectedDesktopExe = seat.Id switch
+        {
+            "claude-desktop" => ResolveClaudeDesktopExe(),
+            "chatgpt-desktop" => ResolveChatGptDesktopExe(),
+            _ => null
+        };
+        bool isDesktopAppSeat = seat.Id is "claude-desktop" or "chatgpt-desktop";
+
         return new SeatTakeoverStatus
         {
             SeatId = seat.Id,
             IsProcessRunning = running,
             SupportsConfigTakeover = true,
             IsTakenOver = takenOver,
-            ModeSummary = seat.Id == "claude-desktop"
-                ? "Claude Desktop 桌面代理路由启动器"
-                : $"{seat.Name} 独立代理环境启动器",
+            ModeSummary = seat.Id switch
+            {
+                "claude-desktop" => "Claude Desktop 桌面代理路由启动器",
+                "chatgpt-desktop" => "ChatGPT Desktop 桌面代理路由启动器 (MSIX / Chromium)",
+                _ => $"{seat.Name} 独立代理环境启动器"
+            },
             TargetPath = launcherPath,
-            LaunchExecutable = seat.Id == "claude-desktop" ? (ResolveClaudeDesktopExe() ?? "Claude") : ResolveCliHint(seat),
+            LaunchExecutable = seat.Id switch
+            {
+                "claude-desktop" => detectedDesktopExe ?? "Claude",
+                "chatgpt-desktop" => detectedDesktopExe ?? (_isMacOs ? "ChatGPT" : "chatgpt-desktop.exe"),
+                _ => ResolveCliHint(seat)
+            },
             StatusHint = takenOver
                 ? $"已生成专属隔离启动脚本 ({expectedProxy})；点击「专线启动」即可以独立出口运行 {seat.Name}。"
-                : $"未生成启动封装：点击「一键接管」生成专属隔离启动脚本，或直接点击「专线启动」拉起预注入代理环境的终端。"
+                : (isDesktopAppSeat
+                    ? (string.IsNullOrEmpty(detectedDesktopExe) && !_isMacOs
+                        ? $"尚未探测到 {seat.Name} 可执行文件；可点击「一键接管」生成启动脚本或在右侧指定自定义启动路径。"
+                        : $"已探测到 {seat.Name} ({Path.GetFileName(detectedDesktopExe ?? seat.Name)})：点击「一键接管」生成专属启动脚本，或直接点击「专线启动」携带 {expectedProxy} 拉起桌面端。")
+                    : $"未生成启动封装：点击「一键接管」生成专属隔离启动脚本，或直接点击「专线启动」拉起预注入代理环境的终端。")
         };
     }
 
@@ -532,20 +603,29 @@ public sealed class AppProxyTakeoverService
         string http = $"http://127.0.0.1:{seat.LocalPort}";
         string socks = $"socks5h://127.0.0.1:{seat.LocalPort}";
         string noProxy = BuildEffectiveNoProxy(seat, _isMacOs);
+        string bypassList = BuildChromiumBypassList(noProxy);
         string cli = ResolveCliHint(seat);
 
         if (_isMacOs)
         {
-            string body = seat.Id == "claude-desktop"
-                ? $"#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport HTTP_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport ALL_PROXY=\"{EscapeBashDoubleQuoted(socks)}\"\nexport NO_PROXY=\"{EscapeBashDoubleQuoted(noProxy)}\"\nopen -a Claude --args --proxy-server=\"{EscapeBashDoubleQuoted(http)}\"\n"
-                : $"#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport HTTP_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport ALL_PROXY=\"{EscapeBashDoubleQuoted(socks)}\"\nexport NO_PROXY=\"{EscapeBashDoubleQuoted(noProxy)}\"\necho \"[Agent Proxy Hub] {EscapeBashDoubleQuoted(seat.Name)} 独立出口已就绪 ({EscapeBashDoubleQuoted(http)})\"\nexec \"{EscapeBashDoubleQuoted(cli)}\" \"$@\"\n";
+            string body = seat.Id switch
+            {
+                "claude-desktop" => $"#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport HTTP_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport ALL_PROXY=\"{EscapeBashDoubleQuoted(socks)}\"\nexport NO_PROXY=\"{EscapeBashDoubleQuoted(noProxy)}\"\nopen -a Claude --args --proxy-server=\"{EscapeBashDoubleQuoted(http)}\" --proxy-bypass-list=\"{EscapeBashDoubleQuoted(bypassList)}\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp\n",
+                "chatgpt-desktop" => $"#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport HTTP_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport ALL_PROXY=\"{EscapeBashDoubleQuoted(socks)}\"\nexport NO_PROXY=\"{EscapeBashDoubleQuoted(noProxy)}\"\nopen -a ChatGPT --args --proxy-server=\"{EscapeBashDoubleQuoted(http)}\" --proxy-bypass-list=\"{EscapeBashDoubleQuoted(bypassList)}\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp\n",
+                _ => $"#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport HTTP_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport ALL_PROXY=\"{EscapeBashDoubleQuoted(socks)}\"\nexport NO_PROXY=\"{EscapeBashDoubleQuoted(noProxy)}\"\necho \"[Agent Proxy Hub] {EscapeBashDoubleQuoted(seat.Name)} 独立出口已就绪 ({EscapeBashDoubleQuoted(http)})\"\nexec \"{EscapeBashDoubleQuoted(cli)}\" \"$@\"\n"
+            };
             File.WriteAllText(path, body, new UTF8Encoding(false));
         }
         else
         {
-            string body = seat.Id == "claude-desktop"
-                ? $"$env:HTTPS_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:HTTP_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:ALL_PROXY='{EscapePwshSingleQuoted(socks)}'\r\n$env:NO_PROXY='{EscapePwshSingleQuoted(noProxy)}'\r\n$exe = \"$env:LOCALAPPDATA\\AnthropicClaude\\Claude.exe\"\r\nif (Test-Path $exe) {{ Start-Process -FilePath $exe -ArgumentList '--proxy-server={EscapePwshSingleQuoted(http)}' }} else {{ Write-Host '未在默认目录找到 Claude.exe，请手动启动并附带 --proxy-server={EscapePwshSingleQuoted(http)}' }}\r\n"
-                : $"$env:HTTPS_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:HTTP_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:ALL_PROXY='{EscapePwshSingleQuoted(socks)}'\r\n$env:NO_PROXY='{EscapePwshSingleQuoted(noProxy)}'\r\nWrite-Host '[Agent Proxy Hub] {EscapePwshSingleQuoted(seat.Name)} 独立出口已就绪 ({EscapePwshSingleQuoted(http)})' -ForegroundColor Cyan\r\nWrite-Host '直接运行: {EscapePwshSingleQuoted(cli)}' -ForegroundColor Green\r\n";
+            string resolvedChatGptExe = ResolveCustomOrDetectedExe(seat, ResolveChatGptDesktopExe)
+                ?? Path.Combine(_appDataLocal, "Microsoft", "WindowsApps", "chatgpt-desktop.exe");
+            string body = seat.Id switch
+            {
+                "claude-desktop" => $"$env:HTTPS_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:HTTP_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:ALL_PROXY='{EscapePwshSingleQuoted(socks)}'\r\n$env:NO_PROXY='{EscapePwshSingleQuoted(noProxy)}'\r\n$exe = \"$env:LOCALAPPDATA\\AnthropicClaude\\Claude.exe\"\r\nif (Test-Path $exe) {{ Start-Process -FilePath $exe -ArgumentList '--proxy-server={EscapePwshSingleQuoted(http)}','--proxy-bypass-list={EscapePwshSingleQuoted(bypassList)}','--force-webrtc-ip-handling-policy=disable_non_proxied_udp' }} else {{ Write-Host '未在默认目录找到 Claude.exe，请手动启动并附带 --proxy-server={EscapePwshSingleQuoted(http)}' }}\r\n",
+                "chatgpt-desktop" => $"$env:HTTPS_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:HTTP_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:ALL_PROXY='{EscapePwshSingleQuoted(socks)}'\r\n$env:NO_PROXY='{EscapePwshSingleQuoted(noProxy)}'\r\n$exe = '{EscapePwshSingleQuoted(resolvedChatGptExe)}'\r\nif (Test-Path $exe) {{ Start-Process -FilePath $exe -ArgumentList '--proxy-server={EscapePwshSingleQuoted(http)}','--proxy-bypass-list={EscapePwshSingleQuoted(bypassList)}','--force-webrtc-ip-handling-policy=disable_non_proxied_udp' }} else {{ Write-Host '未找到 ChatGPT Desktop，请先安装或手动启动并附带 --proxy-server={EscapePwshSingleQuoted(http)}' }}\r\n",
+                _ => $"$env:HTTPS_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:HTTP_PROXY='{EscapePwshSingleQuoted(http)}'\r\n$env:ALL_PROXY='{EscapePwshSingleQuoted(socks)}'\r\n$env:NO_PROXY='{EscapePwshSingleQuoted(noProxy)}'\r\nWrite-Host '[Agent Proxy Hub] {EscapePwshSingleQuoted(seat.Name)} 独立出口已就绪 ({EscapePwshSingleQuoted(http)})' -ForegroundColor Cyan\r\nWrite-Host '直接运行: {EscapePwshSingleQuoted(cli)}' -ForegroundColor Green\r\n"
+            };
             File.WriteAllText(path, body, new UTF8Encoding(true));
         }
 
@@ -576,11 +656,60 @@ public sealed class AppProxyTakeoverService
         return candidates.FirstOrDefault(File.Exists);
     }
 
+    private string? ResolveChatGptDesktopExe() =>
+        ResolveChatGptDesktopExecutable(_appDataLocal, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+
+    /// <summary>
+    /// 按优先级探测 Windows ChatGPT / Codex 桌面端可执行路径：
+    /// 优先使用官方 MSIX AppExecutionAlias (chatgpt-desktop.exe) 以完整保留商店包身份与沙箱服务上下文
+    /// </summary>
+    public static string? ResolveChatGptDesktopExecutable(string appDataLocal, string programFiles)
+    {
+        string[] directCandidates =
+        [
+            Path.Combine(appDataLocal, "Microsoft", "WindowsApps", "chatgpt-desktop.exe"),
+            Path.Combine(appDataLocal, "Microsoft", "WindowsApps", "chatgpt.exe"),
+            Path.Combine(appDataLocal, "Programs", "ChatGPT", "ChatGPT.exe"),
+            Path.Combine(appDataLocal, "OpenAI", "ChatGPT", "ChatGPT.exe"),
+            Path.Combine(programFiles, "ChatGPT", "ChatGPT.exe")
+        ];
+        foreach (string p in directCandidates)
+        {
+            if (File.Exists(p)) return p;
+        }
+
+        // 回退扫描 MSIX 安装目录（若用户在系统设置中关闭了 AppExecutionAlias）
+        try
+        {
+            string winApps = Path.Combine(programFiles, "WindowsApps");
+            if (Directory.Exists(winApps))
+            {
+                foreach (string pattern in new[] { "OpenAI.ChatGPT-Desktop_*", "OpenAI.Codex_*" })
+                {
+                    foreach (string dir in Directory.GetDirectories(winApps, pattern).OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
+                    {
+                        string appExe = Path.Combine(dir, "app", "ChatGPT.exe");
+                        if (File.Exists(appExe)) return appExe;
+                        string rootExe = Path.Combine(dir, "ChatGPT.exe");
+                        if (File.Exists(rootExe)) return rootExe;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // WindowsApps 目录受系统 ACL 保护时静默忽略
+        }
+
+        return null;
+    }
+
     private static string ResolveCliHint(AppSeat seat) => seat.Id switch
     {
         "claude" => "claude",
         "chatgpt" => "codex",
         "claude-desktop" => "Claude",
+        "chatgpt-desktop" => "chatgpt-desktop.exe",
         "gemini-cli" => "gemini",
         "grok-build" => "grok",
         "opencode" => "opencode",
@@ -604,8 +733,9 @@ public sealed class AppProxyTakeoverService
     {
         "claude" => ["claude"],
         "claude-desktop" => ["Claude"],
+        "chatgpt-desktop" => ["ChatGPT"],
         "cursor" => ["Cursor"],
-        "chatgpt" => ["codex", "ChatGPT"],
+        "chatgpt" => ["codex"],
         "gemini-cli" => ["gemini"],
         "grok-build" => ["grok"],
         "opencode" => ["opencode"],
@@ -798,7 +928,7 @@ public sealed class AppProxyTakeoverService
     private SeatTakeoverStatus InspectChatGpt(AppSeat seat, string expectedProxy)
     {
         string launcherPath = GetCodexLauncherPath();
-        bool running = _processChecker(["codex", "ChatGPT"]);
+        bool running = _processChecker(["codex"]);
         bool takenOver = false;
 
         if (File.Exists(launcherPath))

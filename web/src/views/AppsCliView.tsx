@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AppSeat, OverviewResponse, SeatTakeoverStatus, api, formatBytes } from '../api';
 import {
   CheckTinyIcon,
@@ -52,6 +52,12 @@ export const AppsCliView: React.FC<Props> = ({
   const [appSearch, setAppSearch] = useState('');
   const [appFilter, setAppFilter] = useState<'all' | 'active'>('all');
   const [showHidden, setShowHidden] = useState(false);
+  const [draggingSeatId, setDraggingSeatId] = useState<string | null>(null);
+  const [dragOverSeatId, setDragOverSeatId] = useState<string | null>(null);
+  const draggingSeatRef = useRef<string | null>(null);
+
+  const seatSortMode: 'frequency' | 'manual' =
+    data.preferences?.seatSortMode === 'manual' ? 'manual' : 'frequency';
 
   const [instBaseSeat, setInstBaseSeat] = useState('cursor');
   const [instName, setInstName] = useState('');
@@ -188,6 +194,37 @@ export const AppsCliView: React.FC<Props> = ({
     [ids[idx], ids[swapIdx]] = [ids[swapIdx], ids[idx]];
     await api.reorderSeats(ids);
     await onReload();
+    onToast('已更新手动排序');
+  }
+
+  async function handleDropSeatRow(targetSeatId: string, transferredId?: string) {
+    const sourceId = draggingSeatRef.current || transferredId || draggingSeatId;
+    draggingSeatRef.current = null;
+    setDraggingSeatId(null);
+    setDragOverSeatId(null);
+    if (!sourceId || sourceId === targetSeatId) return;
+    const ids = data.seats.map(s => s.id);
+    const fromIdx = ids.indexOf(sourceId);
+    const toIdx = ids.indexOf(targetSeatId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, sourceId);
+    await api.reorderSeats(ids);
+    await onReload();
+    onToast('已保存手动席位排序');
+  }
+
+  async function handleSwitchSortMode(mode: 'frequency' | 'manual') {
+    if (mode === seatSortMode) return;
+    if (mode === 'frequency') {
+      await api.updatePreferences({ seatSortMode: 'frequency' });
+      await onReload();
+      onToast('已恢复按使用频率自动排序');
+    } else {
+      await api.reorderSeats(data.seats.map(s => s.id));
+      await onReload();
+      onToast('已切换为手动排序（支持拖拽或 ↑↓ 调整）');
+    }
   }
 
   async function handleCreateInstance(e: React.FormEvent) {
@@ -242,11 +279,21 @@ export const AppsCliView: React.FC<Props> = ({
   return (
     <div style={{ display: 'grid', gridTemplateColumns: '1.18fr 1fr', gap: 18, alignItems: 'start' }}>
       <div className="surface-card surface-card-pad">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 4 }}>
           <span className="card-title-sm">AI 应用无损接管与独立端口映射</span>
-          <span className="pill-tag tag-indigo num">
-            支持 {data.seats.length} 款应用
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <SegmentedTabs<'frequency' | 'manual'>
+              value={seatSortMode}
+              onChange={m => void handleSwitchSortMode(m)}
+              items={[
+                { value: 'frequency', label: '按频率自动' },
+                { value: 'manual', label: '手动排序' }
+              ]}
+            />
+            <span className="pill-tag tag-indigo num">
+              支持 {data.seats.length} 款应用
+            </span>
+          </div>
         </div>
         <div className="card-subtitle-sm" style={{ marginBottom: 12 }}>
           不改系统全局代理；点击「一键接管」即可自动备份并绑定对应软件配置（支持无损一键还原）。
@@ -297,10 +344,39 @@ export const AppsCliView: React.FC<Props> = ({
             const isFocused = focusedSeat?.id === seat.id;
             const isAntigravity = seat.id === 'agy' || seat.id === 'antigravity';
 
+            const isDragging = draggingSeatId === seat.id;
+            const isDragOver = dragOverSeatId === seat.id && draggingSeatId !== seat.id;
+
             return (
               <div
                 key={seat.id}
+                draggable
+                className={`apps-seat-row ${isDragging ? 'dragging' : ''} ${isDragOver ? 'drag-over' : ''}`}
                 onClick={() => focusSeat(seat.id)}
+                onDragStart={e => {
+                  draggingSeatRef.current = seat.id;
+                  setDraggingSeatId(seat.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', seat.id);
+                }}
+                onDragOver={e => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverSeatId !== seat.id) setDragOverSeatId(seat.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverSeatId === seat.id) setDragOverSeatId(null);
+                }}
+                onDrop={e => {
+                  e.preventDefault();
+                  const transferred = e.dataTransfer?.getData('text/plain') || undefined;
+                  void handleDropSeatRow(seat.id, transferred);
+                }}
+                onDragEnd={() => {
+                  draggingSeatRef.current = null;
+                  setDraggingSeatId(null);
+                  setDragOverSeatId(null);
+                }}
                 style={{
                   background: 'var(--bg-subtle)',
                   borderRadius: 12,

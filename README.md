@@ -231,8 +231,8 @@ flowchart LR
 ### 方式一：直接下载安装程序（推荐）
 
 前往 [**GitHub Releases**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases) 下载对应平台最新安装包：
-- **Windows x64**：`AgentProxyHub-Setup-v0.8.6-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式、`--minimized` 开机静默托盘自启与应用内**一键自动覆盖升级**）
-- **macOS**：`AgentProxyHub-v0.8.6-macos-arm64.dmg`
+- **Windows x64**：`AgentProxyHub-Setup-v0.8.7-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式、`--minimized` 开机静默托盘自启与应用内**一键自动覆盖升级**）
+- **macOS**：`AgentProxyHub-v0.8.7-macos-arm64.dmg`
 
 ### 方式二：3 步完成首次配置
 
@@ -339,16 +339,16 @@ dotnet run --project src/AgentProxyHub.Host/AgentProxyHub.Host.csproj -c Release
 
 ```powershell
 # Windows 轻量安装程序（需安装 Inno Setup 6）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.6
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.7
 
 # Windows 离线独立版（内置完整 .NET 10 运行时）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.6 -SelfContained
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.7 -SelfContained
 ```
 
 ```bash
 # macOS Apple Silicon / Intel DMG 镜像
 chmod +x installer/macos/build-dmg.sh
-./installer/macos/build-dmg.sh osx-arm64 0.8.6
+./installer/macos/build-dmg.sh osx-arm64 0.8.7
 ```
 
 </details>

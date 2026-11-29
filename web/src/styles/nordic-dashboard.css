@@ -963,6 +963,46 @@ html[data-theme="dark"] .nordic-slider {
   opacity: 1;
   transform: scaleX(1);
 }
+.seat-gauge-card.dragging {
+  opacity: 0.45;
+  transform: scale(0.96);
+  cursor: grabbing;
+}
+.seat-gauge-card.drag-over {
+  box-shadow: 0 0 0 2px var(--accent-indigo), var(--shadow-card-lifted);
+  transform: translateY(-4px);
+}
+.seat-drag-grip {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  opacity: 0;
+  cursor: grab;
+  transition: opacity 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+.seat-gauge-card:hover .seat-drag-grip,
+.seat-gauge-card.selected .seat-drag-grip,
+.seat-gauge-card.dragging .seat-drag-grip {
+  opacity: 0.72;
+}
+.seat-gauge-card:hover .seat-drag-grip:hover {
+  opacity: 1;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+.apps-seat-row.dragging {
+  opacity: 0.48;
+}
+.apps-seat-row.drag-over {
+  box-shadow: 0 0 0 1.5px var(--accent-indigo);
+}
 
 .gauge-ring-wrap {
   position: relative;
