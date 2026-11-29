@@ -2,7 +2,7 @@
 ; 遵循 Cult UI 黑曜石视觉语言与用户级零打扰安装规范
 
 #ifndef AppVersion
-  #define AppVersion "0.8.5"
+  #define AppVersion "0.8.6"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\..\dist\publish-win-x64"
@@ -116,6 +116,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\AgentProxyHub.Desktop.Win.exe"; Description: "立即启动 Agent Proxy Hub 控制台"; Flags: nowait postinstall skipifsilent; Check: not IsPortableMode
+Filename: "{app}\AgentProxyHub.Desktop.Win.exe"; Flags: nowait postinstall skipifnotsilent; Check: ShouldRelaunchAfterSilentUpgrade
 
 [Code]
 var
@@ -124,6 +125,11 @@ var
 function IsPortableMode: Boolean;
 begin
   Result := ExpandConstant('{param:PORTABLE|0}') = '1';
+end;
+
+function ShouldRelaunchAfterSilentUpgrade: Boolean;
+begin
+  Result := (not IsPortableMode) and (ExpandConstant('{param:RELAUNCH|0}') = '1');
 end;
 
 function HasWebView2Runtime(): Boolean;
@@ -155,15 +161,24 @@ end;
 function InitializeSetup(): Boolean;
 var
   ErrCode: Integer;
+  WaitTicks: Integer;
 begin
   Result := True;
   IsSelfContained := ('{#SelfContainedMode}' = '1');
 
-  // 非便携模式下，若检测到旧版托盘实例正在运行，先安全终止进程以实现无弹窗平滑覆盖升级
+  // 非便携模式下，若检测到旧版实例正在运行，安全关闭旧实例以实现平滑覆盖升级
+  // 严禁对 taskkill 使用 /T，否则当安装包由旧版一键升级拉起时会把安装包自身进程树一并杀掉
   if (not IsPortableMode) and CheckForMutexes('AgentProxyHub_SingleInstance_Lock') then
   begin
-    Exec('taskkill.exe', '/F /IM AgentProxyHub.Desktop.Win.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
-    Sleep(400);
+    Exec('taskkill.exe', '/F /IM AgentProxyHub.Desktop.Win.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+    Exec('taskkill.exe', '/F /IM AgentProxyHub.Host.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+    WaitTicks := 0;
+    while CheckForMutexes('AgentProxyHub_SingleInstance_Lock') and (WaitTicks < 35) do
+    begin
+      Sleep(100);
+      WaitTicks := WaitTicks + 1;
+    end;
+    Sleep(350);
   end;
 
   if IsPortableMode or WizardSilent then

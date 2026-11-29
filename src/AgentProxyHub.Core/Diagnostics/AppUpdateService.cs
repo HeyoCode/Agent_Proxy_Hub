@@ -373,29 +373,25 @@ public sealed class AppUpdateService
         }
     }
 
+    /// <summary>
+    /// 构造 Windows 覆盖升级安装包启动参数：直接拉起下载完成的安装程序本体（不套 cmd.exe 壳），
+    /// 由安装程序 InitializeSetup 检测并关闭当前运行中的旧版进程，安装完成后借 /RELAUNCH=1 自动拉起新版
+    /// </summary>
+    public static ProcessStartInfo BuildWindowsUpgradeInstallerStartInfo(string installerPath)
+    {
+        return new ProcessStartInfo
+        {
+            FileName = installerPath,
+            Arguments = "/SILENT /SUPPRESSMSGBOXES /NORESTART /SP- /RELAUNCH=1",
+            UseShellExecute = true,
+            WorkingDirectory = Path.GetDirectoryName(installerPath) ?? string.Empty
+        };
+    }
+
     private static void LaunchWindowsSilentUpgradeAndRelaunch(string installerPath)
     {
-        // 推断安装后的桌面端主程序路径（覆盖升级后自动拉起新版）
-        string? currentExe = Environment.ProcessPath;
-        string relaunchExe = !string.IsNullOrWhiteSpace(currentExe)
-            && Path.GetFileName(currentExe).Equals("AgentProxyHub.Desktop.Win.exe", StringComparison.OrdinalIgnoreCase)
-                ? currentExe
-                : Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "Programs",
-                    "AgentProxyHub",
-                    "AgentProxyHub.Desktop.Win.exe");
-
-        // 通过独立 cmd 进程：先以 /SILENT 静默执行覆盖安装（Inno Setup InitializeSetup 会安全终止旧实例），安装返回 0 后自动重启新版
-        string script = $"timeout /t 1 /nobreak >nul & \"{installerPath}\" /SILENT /SUPPRESSMSGBOXES /NORESTART /SP- & if exist \"{relaunchExe}\" start \"\" \"{relaunchExe}\"";
-        Process.Start(new ProcessStartInfo
-        {
-            FileName = "cmd.exe",
-            Arguments = $"/c {script}",
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WindowStyle = ProcessWindowStyle.Hidden
-        });
+        var psi = BuildWindowsUpgradeInstallerStartInfo(installerPath);
+        Process.Start(psi);
     }
 
     /// <summary>

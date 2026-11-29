@@ -2,6 +2,14 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v0.8.6] - 2026-11-29
+
+### 🚀 修复 Windows 一键覆盖升级安装包误杀自身进程树的缺陷
+- **直接启动更新包本体（`AppUpdateService`）**：下载并完成 SHA-256 校验后不再通过 `cmd.exe` 子进程包装，直接以 `UseShellExecute = true` 启动下载好的安装程序并携带 `/SILENT /SUPPRESSMSGBOXES /NORESTART /SP- /RELAUNCH=1`，由安装程序自行接管旧实例关闭、覆盖写入与新版拉起。
+- **修复 Inno Setup `InitializeSetup` `taskkill /T` 误杀自身进程树（`AgentProxyHub.iss`）**：移除 `/T` 参数，改为仅定向结束 `AgentProxyHub.Desktop.Win.exe` 与 `AgentProxyHub.Host.exe` 并轮询等待单实例互斥锁完全释放，彻底避免安装包在由旧版客户端拉起时关闭自身导致升级中断；同步新增 `/RELAUNCH=1` 静默升级后自动重启新版（同时完全兼容 `v0.8.3` 直接一键升级至 `v0.8.6`）；全套 xUnit 单元测试扩充至 **63 项全绿**。
+
+---
+
 ## [v0.8.5] - 2026-11-29
 
 ### 🔧 专线启动终端编码修复、右栏一键接管原子同步与 CI 跨时区根治

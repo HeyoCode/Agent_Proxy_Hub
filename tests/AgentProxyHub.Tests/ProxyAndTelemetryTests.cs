@@ -1784,7 +1784,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.5"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.6"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1805,7 +1805,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.5\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.6\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -3240,6 +3240,19 @@ public class ProxyAndTelemetryTests
         Assert.Equal("powershell.exe", directPsi.FileName);
         Assert.Contains("-EncodedCommand", directPsi.ArgumentList);
         Assert.All(directPsi.ArgumentList, arg => Assert.DoesNotContain(';', arg));
+    }
+
+    [Fact]
+    public void AppUpdateService_WindowsUpgradeShouldLaunchInstallerDirectlyWithoutCmdWrapper()
+    {
+        string installer = @"C:\Users\demo\.agent-proxy-hub\updates\AgentProxyHub-Setup-v0.8.6-win-x64.exe";
+        var psi = AppUpdateService.BuildWindowsUpgradeInstallerStartInfo(installer);
+
+        Assert.Equal(installer, psi.FileName);
+        Assert.True(psi.UseShellExecute);
+        Assert.DoesNotContain("cmd.exe", psi.FileName, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("/SILENT", psi.Arguments, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("/RELAUNCH=1", psi.Arguments, StringComparison.OrdinalIgnoreCase);
     }
 
     private sealed class DuplexPipeStream : Stream
