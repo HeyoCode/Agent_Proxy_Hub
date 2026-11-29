@@ -259,6 +259,7 @@ export interface IsolationSettings {
   autoHealthCheckMinutes?: number;
   injectWebRtcGuard?: boolean;
   alignExitTimezoneOnLaunch?: boolean;
+  externalNetworkEnabled?: boolean;
   ipqsApiKey?: string | null;
   hasIpqsApiKey?: boolean;
   ipApiIsKey?: string | null;
@@ -371,6 +372,8 @@ export interface QuotaBudgetSettings {
   warnPercent: number;
   criticalPercent: number;
   enableClaudeOAuthQuota?: boolean;
+  enableCopilotQuota?: boolean;
+  enableCursorQuota?: boolean;
   claudeOAuthPollMinutes?: number;
   seatRules: Record<string, SeatQuotaRule>;
 }
@@ -405,6 +408,7 @@ export interface AgentQuotaCardDto {
   todayCacheHitRate?: number;
   latestContextTokens?: number;
   todayCacheSavedUsd: number;
+  resetSince?: string | null;
   windows: QuotaWindowDto[];
   highestTone: 'ok' | 'warn' | 'critical';
   maxUsedPercent: number;
@@ -781,7 +785,8 @@ export const api = {
     requestJson<ManagedAppInstance>('/api/instances', { method: 'POST', body: JSON.stringify(body) }),
   updateInstance: (id: string, body: { enabled?: boolean; boundNodeId?: string; killSwitchEnabled?: boolean; name?: string; extraArgs?: string; workingDirectory?: string }) =>
     requestJson<ManagedAppInstance>(`/api/instances/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
-  deleteInstance: (id: string) => requestJson<{ ok: boolean; message: string }>(`/api/instances/${id}`, { method: 'DELETE' }),
+  deleteInstance: (id: string, cleanupDir = false) =>
+    requestJson<{ ok: boolean; message: string }>(`/api/instances/${id}${cleanupDir ? '?cleanupDir=true' : ''}`, { method: 'DELETE' }),
   launchInstance: (id: string) => requestJson<{ ok: boolean; message: string; instance?: ManagedAppInstance }>(`/api/instances/${id}/launch`, { method: 'POST' }),
   getPreferences: () => requestJson<HubUiPreferences>('/api/preferences'),
   updatePreferences: (body: Partial<HubUiPreferences>) =>
@@ -864,6 +869,13 @@ export const api = {
     requestJson<QuotaBudgetSettings>('/api/stats/quota-settings', { method: 'PUT', body: JSON.stringify(body) }),
   refreshLiveQuotas: () =>
     requestJson<QuotaOverviewDto>('/api/stats/quota-refresh', { method: 'POST' }, 15000),
+  markSeatQuotaResetSince: (seatId: string, clear = false) =>
+    requestJson<{ seatId: string; resetSince?: string | null; settings: QuotaBudgetSettings }>(
+      `/api/stats/quota-reset-since/${encodeURIComponent(seatId)}${clear ? '?clear=true' : ''}`,
+      { method: 'POST' }
+    ),
+  checkVersionJump: () =>
+    requestJson<{ jumped: boolean; previousVersion?: string | null; currentVersion: string; highlights: string[] }>('/api/system/version-jump'),
   getDiagnosticLogs: (params?: { level?: string; keyword?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.level) qs.set('level', params.level);

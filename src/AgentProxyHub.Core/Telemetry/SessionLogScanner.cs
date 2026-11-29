@@ -18,16 +18,35 @@ public sealed class SessionLogScanner
         List<UsageLogEntry> Entries,
         CodexRateLimitSnapshot? LatestRateLimit = null);
 
+    private readonly string _antigravityRootDir;
     private readonly string _antigravityBrainDir;
+    private readonly string _antigravityConversationsDir;
     private readonly string _antigravityCliBrainDir;
     private readonly string _claudeProjectsDir;
     private readonly string _codexSessionsDir;
+    private readonly string _diskCachePath;
+    private readonly object _diskCacheLock = new();
+    private DateTimeOffset _lastDiskCacheSave = DateTimeOffset.MinValue;
     private readonly ConcurrentDictionary<string, string> _extraCodexDirs = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedFileResult> _fileCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _conversationFileMap = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, CodexRateLimitSnapshot> _latestRateLimits = new(StringComparer.OrdinalIgnoreCase);
     private List<UsageLogEntry>? _cachedOrdered;
     private int _lastFileCount = -1;
+
+    private sealed class PersistedScanCacheDoc
+    {
+        public int Version { get; set; } = 1;
+        public Dictionary<string, PersistedFileCacheItem> Files { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private sealed class PersistedFileCacheItem
+    {
+        public long LastWriteUtcTicks { get; set; }
+        public long Length { get; set; }
+        public List<UsageLogEntry> Entries { get; set; } = new();
+        public CodexRateLimitSnapshot? LatestRateLimit { get; set; }
+    }
 
     /// <summary>
     /// 同步受管多开实例的独立 Codex 会话目录，使工作号/个人号隔离实例也能各自采集原生 rate_limits
@@ -62,10 +81,68 @@ public sealed class SessionLogScanner
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
             : userHomeOverride;
 
-        _antigravityBrainDir = Path.Combine(home, ".gemini", "antigravity", "brain");
+        _antigravityRootDir = Path.Combine(home, ".gemini", "antigravity");
+        _antigravityBrainDir = Path.Combine(_antigravityRootDir, "brain");
+        _antigravityConversationsDir = Path.Combine(_antigravityRootDir, "conversations");
         _antigravityCliBrainDir = Path.Combine(home, ".gemini", "antigravity-cli", "brain");
         _claudeProjectsDir = Path.Combine(home, ".claude", "projects");
         _codexSessionsDir = Path.Combine(home, ".codex", "sessions");
+        _diskCachePath = Path.Combine(home, ".agent-proxy-hub", "cache", "scan-cache-v1.json");
+        TryLoadPersistedCache();
+    }
+
+    private void TryLoadPersistedCache()
+    {
+        try
+        {
+            if (!File.Exists(_diskCachePath)) return;
+            var fi = new FileInfo(_diskCachePath);
+            if (fi.Length == 0 || fi.Length > 32 * 1024 * 1024) return;
+            var doc = JsonSerializer.Deserialize<PersistedScanCacheDoc>(File.ReadAllText(_diskCachePath));
+            if (doc == null || doc.Version != 1 || doc.Files == null) return;
+            foreach (var kv in doc.Files)
+            {
+                _fileCache[kv.Key] = new CachedFileResult(
+                    new DateTime(kv.Value.LastWriteUtcTicks, DateTimeKind.Utc),
+                    kv.Value.Length,
+                    kv.Value.Entries ?? new(),
+                    kv.Value.LatestRateLimit);
+            }
+        }
+        catch { }
+    }
+
+    private void TrySavePersistedCache()
+    {
+        if ((DateTimeOffset.UtcNow - _lastDiskCacheSave).TotalSeconds < 10)
+            return;
+
+        lock (_diskCacheLock)
+        {
+            if ((DateTimeOffset.UtcNow - _lastDiskCacheSave).TotalSeconds < 10)
+                return;
+            try
+            {
+                string? dir = Path.GetDirectoryName(_diskCachePath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var doc = new PersistedScanCacheDoc { Version = 1 };
+                foreach (var kv in _fileCache)
+                {
+                    doc.Files[kv.Key] = new PersistedFileCacheItem
+                    {
+                        LastWriteUtcTicks = kv.Value.LastWriteUtc.Ticks,
+                        Length = kv.Value.Length,
+                        Entries = kv.Value.Entries,
+                        LatestRateLimit = kv.Value.LatestRateLimit
+                    };
+                }
+                string tmp = _diskCachePath + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(doc));
+                File.Move(tmp, _diskCachePath, overwrite: true);
+                _lastDiskCacheSave = DateTimeOffset.UtcNow;
+            }
+            catch { }
+        }
     }
 
     public (List<UsageLogEntry> Entries, SyncStatsResult SyncInfo) ScanIncremental()
@@ -131,6 +208,7 @@ public sealed class SessionLogScanner
         int reparsedCount = 0;
         var allEntries = new List<UsageLogEntry>();
         var seenEntryIds = new HashSet<string>(StringComparer.Ordinal);
+        var coveredAgyConvTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var rateLimitMap = new Dictionary<string, CodexRateLimitSnapshot>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var (file, parser) in fileCandidates)
@@ -145,6 +223,8 @@ public sealed class SessionLogScanner
             {
                 if (!string.IsNullOrWhiteSpace(item.ConversationId))
                 {
+                    if (item.ConversationId.StartsWith("agy:", StringComparison.OrdinalIgnoreCase))
+                        coveredAgyConvTags.Add(item.ConversationId[4..]);
                     // Desktop 会话优先覆盖 CLI 镜像，保证文件定位一致
                     _conversationFileMap.AddOrUpdate(
                         item.ConversationId,
@@ -156,6 +236,51 @@ public sealed class SessionLogScanner
                 // Desktop 与 antigravity-cli 可能镜像同一对话 ID，严格去重避免双计
                 if (seenEntryIds.Add(item.Id))
                     allEntries.Add(item);
+            }
+        }
+
+        // 第二波补充源：零锁只读扫描 ~/.gemini/antigravity/conversations/*.db（仅补齐无 transcript.jsonl 的对话与 Swarm 子代理，严格零双计）
+        if (Directory.Exists(_antigravityConversationsDir))
+        {
+            Dictionary<string, string>? wsMap = null;
+            HashSet<string>? swarmWorkerIds = null;
+            foreach (string dbFile in SafeEnumerateFiles(_antigravityConversationsDir, "*.db"))
+            {
+                string convTag = Path.GetFileNameWithoutExtension(dbFile);
+                if (string.IsNullOrWhiteSpace(convTag) || coveredAgyConvTags.Contains(convTag))
+                    continue;
+
+                seenFiles.Add(dbFile);
+                scannedFiles++;
+                var (walWrite, walLen) = AntigravityNativeTelemetryReader.GetWalCompositeFingerprint(dbFile);
+                if (walLen <= 0) continue;
+
+                List<UsageLogEntry> dbEntries;
+                if (_fileCache.TryGetValue(dbFile, out var cachedDb)
+                    && cachedDb.LastWriteUtc == walWrite
+                    && cachedDb.Length == walLen)
+                {
+                    dbEntries = cachedDb.Entries;
+                }
+                else
+                {
+                    wsMap ??= AntigravityNativeTelemetryReader.ReadWorkspaceSummaryMap(_antigravityRootDir);
+                    swarmWorkerIds ??= AntigravityNativeTelemetryReader.DiscoverSwarmWorkerConversationIds(_antigravityBrainDir);
+                    wsMap.TryGetValue(convTag, out string? wsHint);
+                    dbEntries = AntigravityNativeTelemetryReader.ReadConversationDb(dbFile, convTag, wsHint);
+                    if (swarmWorkerIds.Contains(convTag))
+                    {
+                        foreach (var e in dbEntries) e.Source = "AGY Swarm 子代理";
+                    }
+                    _fileCache[dbFile] = new CachedFileResult(walWrite, walLen, dbEntries, null);
+                    reparsedCount++;
+                }
+
+                foreach (var item in dbEntries)
+                {
+                    if (seenEntryIds.Add(item.Id))
+                        allEntries.Add(item);
+                }
             }
         }
         _latestRateLimits = rateLimitMap;
@@ -175,6 +300,11 @@ public sealed class SessionLogScanner
             {
                 _conversationFileMap.TryRemove(kv.Key, out _);
             }
+        }
+
+        if (reparsedCount > 0 || removedAny)
+        {
+            TrySavePersistedCache();
         }
 
         bool changed = _cachedOrdered == null

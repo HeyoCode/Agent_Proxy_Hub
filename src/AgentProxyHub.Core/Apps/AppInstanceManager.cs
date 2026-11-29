@@ -87,7 +87,30 @@ public sealed class AppInstanceManager
         return instance;
     }
 
-    public bool DeleteInstance(HubStateDocument doc, string instanceId, out string message)
+    public static string GetDefaultManagedInstancesRoot() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".agent-proxy-hub", "instances");
+
+    /// <summary>
+    /// 严格校验目录是否位于受管实例根目录内（防目录穿越与符号链接误删外部用户目录）
+    /// </summary>
+    public static bool IsInsideManagedInstancesRoot(string? profileDir, string? managedRootOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(profileDir)) return false;
+        try
+        {
+            string root = Path.GetFullPath(managedRootOverride ?? GetDefaultManagedInstancesRoot())
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string full = Path.GetFullPath(profileDir.Trim());
+            if (!full.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                return false;
+            if (Directory.Exists(full) && (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+                return false;
+            return true;
+        }
+        catch { return false; }
+    }
+
+    public bool DeleteInstance(HubStateDocument doc, string instanceId, out string message, bool cleanupManagedDir = false, string? managedRootOverride = null)
     {
         int idx = doc.Instances.FindIndex(i => i.Id.Equals(instanceId, StringComparison.OrdinalIgnoreCase));
         if (idx < 0)
@@ -99,6 +122,38 @@ public sealed class AppInstanceManager
         var inst = doc.Instances[idx];
         doc.Instances.RemoveAt(idx);
         _store.Save(doc);
+
+        if (cleanupManagedDir && !string.IsNullOrWhiteSpace(inst.ProfileDir))
+        {
+            if (IsInsideManagedInstancesRoot(inst.ProfileDir, managedRootOverride))
+            {
+                try
+                {
+                    if (Directory.Exists(inst.ProfileDir))
+                    {
+                        string trashRoot = Path.Combine(
+                            Path.GetDirectoryName(Path.GetFullPath(managedRootOverride ?? GetDefaultManagedInstancesRoot()))!,
+                            "trash");
+                        Directory.CreateDirectory(trashRoot);
+                        string safeDest = Path.Combine(trashRoot, $"{Path.GetFileName(inst.ProfileDir)}_{DateTimeOffset.Now:yyyyMMddHHmmss}");
+                        Directory.Move(inst.ProfileDir, safeDest);
+                        message = $"已移除实例「{inst.Name}」，受管配置目录已安全移入可恢复回收区 ({safeDest})";
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    message = $"已移除实例「{inst.Name}」，但移动受管目录失败（已保留原目录）：{ex.Message}";
+                    return true;
+                }
+            }
+            else
+            {
+                message = $"已解除登记实例「{inst.Name}」（目录位于受管根目录之外，安全策略禁止删除外部目录：{inst.ProfileDir}）";
+                return true;
+            }
+        }
+
         message = $"已移除实例「{inst.Name}」(保留磁盘目录 {inst.ProfileDir} 以防数据误删)";
         return true;
     }

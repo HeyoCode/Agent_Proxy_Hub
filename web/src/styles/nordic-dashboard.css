@@ -2881,3 +2881,19 @@ html[data-mini='1'] #root {
   background: #34d399;
   box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
 }
+
+.btn-inline-link {
+  background: transparent;
+  border: 1px solid var(--divider);
+  border-radius: 999px;
+  padding: 1px 7px;
+  cursor: pointer;
+  font-weight: 600;
+  line-height: 1.45;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.btn-inline-link:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border-color: var(--accent-indigo);
+}

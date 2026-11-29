@@ -250,6 +250,7 @@ public sealed class AgentQuotaCardDto
     public double TodayCacheHitRate { get; set; }
     public long LatestContextTokens { get; set; }
     public double TodayCacheSavedUsd { get; set; }
+    public DateTimeOffset? ResetSince { get; set; }
     public List<QuotaWindowDto> Windows { get; set; } = new();
     public string HighestTone { get; set; } = "ok"; // ok | warn | critical
     public double MaxUsedPercent { get; set; }

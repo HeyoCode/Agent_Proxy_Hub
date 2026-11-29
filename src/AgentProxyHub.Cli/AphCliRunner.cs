@@ -254,6 +254,69 @@ public static class AphCliRunner
                     return 0;
                 }
 
+                case "purity":
+                {
+                    bool force = pos.Contains("--force");
+                    string? target = pos.Skip(1).FirstOrDefault(x => x != "--force");
+                    string url = string.IsNullOrWhiteSpace(target) || target == "--all"
+                        ? $"{baseUrl}/api/nodes/purity-all{(force ? "?force=true" : "")}"
+                        : $"{baseUrl}/api/nodes/{Uri.EscapeDataString(target)}/purity{(force ? "?force=true" : "")}";
+                    using var resp = await http.PostAsync(url, new StringContent("{}", Encoding.UTF8, "application/json"), ct);
+                    string body = await resp.Content.ReadAsStringAsync(ct);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        await stderr.WriteLineAsync($"纯净度体检失败 HTTP {(int)resp.StatusCode}: {body}");
+                        return 1;
+                    }
+                    await stdout.WriteLineAsync(jsonMode ? FormatJson(body) : body);
+                    return 0;
+                }
+
+                case "reset-since":
+                {
+                    string? seatId = pos.Skip(1).FirstOrDefault(x => x != "--clear");
+                    bool clear = pos.Contains("--clear");
+                    if (string.IsNullOrWhiteSpace(seatId))
+                    {
+                        await stderr.WriteLineAsync("用法: aph reset-since <seatId> [--clear] [--json]");
+                        return 2;
+                    }
+                    using var resp = await http.PostAsync(
+                        $"{baseUrl}/api/stats/quota-reset-since/{Uri.EscapeDataString(seatId)}{(clear ? "?clear=true" : "")}",
+                        new StringContent("{}", Encoding.UTF8, "application/json"),
+                        ct);
+                    string body = await resp.Content.ReadAsStringAsync(ct);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        await stderr.WriteLineAsync($"操作失败 HTTP {(int)resp.StatusCode}: {body}");
+                        return 1;
+                    }
+                    await stdout.WriteLineAsync(jsonMode ? FormatJson(body) : body);
+                    return 0;
+                }
+
+                case "update":
+                {
+                    bool doUpgrade = pos.Contains("--upgrade");
+                    string body;
+                    if (doUpgrade)
+                    {
+                        using var resp = await http.PostAsync($"{baseUrl}/api/system/upgrade", new StringContent("{}", Encoding.UTF8, "application/json"), ct);
+                        body = await resp.Content.ReadAsStringAsync(ct);
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            await stderr.WriteLineAsync($"触发一键升级失败 HTTP {(int)resp.StatusCode}: {body}");
+                            return 1;
+                        }
+                    }
+                    else
+                    {
+                        body = await http.GetStringAsync($"{baseUrl}/api/system/update-check?force=true", ct);
+                    }
+                    await stdout.WriteLineAsync(jsonMode ? FormatJson(body) : body);
+                    return 0;
+                }
+
                 default:
                     await stderr.WriteLineAsync($"未知命令: {cmd}");
                     await stdout.WriteLineAsync(GetHelpText());
@@ -281,15 +344,18 @@ public static class AphCliRunner
 
     public static string GetHelpText() =>
         """
-        Agent Proxy Hub CLI (aph) v0.8.3 — 本地网关自动化与脚本控制工具
+        Agent Proxy Hub CLI (aph) v0.8.4 — 本地网关自动化与脚本控制工具
         用法:
           aph status [--json] [--port 17880]
           aph seats [--json]
           aph nodes [--json]
           aph verify [<nodeId>|--all] [--json]
+          aph purity [<nodeId>|--all] [--force] [--json]
           aph bind <seatId> <nodeId> [--fallback <nodeId>] [--relay <nodeId>] [--json]
           aph takeover <seatId> <on|off> [--json]
           aph launch <seatId> [--json]
+          aph reset-since <seatId> [--clear] [--json]
+          aph update [--upgrade] [--json]
           aph cleanup [--json]
         """;
 }

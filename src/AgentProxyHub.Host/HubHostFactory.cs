@@ -124,6 +124,7 @@ public static class HubHostFactory
         int? AutoHealthCheckMinutes = null,
         bool? InjectWebRtcGuard = null,
         bool? AlignExitTimezoneOnLaunch = null,
+        bool? ExternalNetworkEnabled = null,
         string? IpqsApiKey = null,
         string? IpApiIsKey = null);
 
@@ -201,9 +202,11 @@ public static class HubHostFactory
         builder.Services.AddSingleton(usageService);
         var externalQuotaProvider = new ExternalQuotaProviderService();
         var claudeOAuthClient = new ClaudeOAuthQuotaClient();
+        var multiPlatformQuotaClient = new MultiPlatformQuotaClient();
         var purityAnalyzer = new NodePurityAnalyzer();
         builder.Services.AddSingleton(externalQuotaProvider);
         builder.Services.AddSingleton(claudeOAuthClient);
+        builder.Services.AddSingleton(multiPlatformQuotaClient);
         builder.Services.AddSingleton(purityAnalyzer);
         builder.Services.AddSingleton(takeoverService);
         builder.Services.AddSingleton(instanceManager);
@@ -234,6 +237,12 @@ public static class HubHostFactory
             var claudeSnap = claudeOAuthClient.GetCachedSnapshot();
             if (claudeSnap != null && !merged.ContainsKey("claude"))
                 merged["claude"] = claudeSnap;
+
+            foreach (var kv in multiPlatformQuotaClient.GetCachedSnapshots())
+            {
+                if (!merged.ContainsKey(kv.Key))
+                    merged[kv.Key] = kv.Value;
+            }
 
             return merged;
         }
@@ -354,7 +363,8 @@ public static class HubHostFactory
                         }
                         bool extChanged = await externalQuotaProvider.RefreshAsync(liveSnapDoc, force: false, stoppingToken);
                         bool oauthChanged = await claudeOAuthClient.RefreshAsync(liveSnapDoc, force: false, stoppingToken);
-                        if (extChanged || oauthChanged)
+                        bool multiChanged = await multiPlatformQuotaClient.RefreshAsync(liveSnapDoc, force: false, stoppingToken);
+                        if (extChanged || oauthChanged || multiChanged)
                             Interlocked.Increment(ref stateRevision);
                     }
                     catch (OperationCanceledException) { break; }
@@ -1600,10 +1610,61 @@ public static class HubHostFactory
             }
 
             AppSeat? seat;
+            ProxyNode? boundNode;
+            ProxyNode? relayNode;
+            IsolationSettings iso;
             lock (stateLock)
             {
                 seat = doc.Seats.FirstOrDefault(s => s.Id == id);
                 if (seat == null) return Results.NotFound();
+                boundNode = doc.Nodes.FirstOrDefault(n => n.Id == seat.BoundNodeId);
+                relayNode = string.IsNullOrWhiteSpace(seat.RelayNodeId)
+                    ? null
+                    : doc.Nodes.FirstOrDefault(n => n.Id == seat.RelayNodeId && n.Enabled);
+                iso = doc.Isolation;
+            }
+
+            // 重启前实流路由与国家门禁预检：未通过直接拒绝重启，绝不误关用户正在工作的 IDE 窗口
+            if (boundNode != null && boundNode.AllowInsecure && !boundNode.InsecureApproved)
+            {
+                return Results.Ok(new
+                {
+                    ok = false,
+                    message = $"重启预检拦截（已保留当前运行窗口）：节点「{boundNode.Name}」声明跳过 TLS 校验且尚未批准风险",
+                    seatTakeovers = takeoverService.InspectAll(doc.Seats)
+                });
+            }
+
+            if (!string.IsNullOrWhiteSpace(seat.ExpectedCountryCode))
+            {
+                var check = await healthChecker.CheckSeatCountryGuardAsync(seat, boundNode, iso, ct, relayNode);
+                if (!check.Passed)
+                {
+                    HubEventLogger.Default.Warn("GUARD", $"重启预检拦截 {seat.Name}：{check.Reason}");
+                    return Results.Ok(new
+                    {
+                        ok = false,
+                        blockedByCountryGuard = true,
+                        countryCheck = check,
+                        message = $"重启预检拦截（已保留当前运行窗口）：{check.Reason}",
+                        seatTakeovers = takeoverService.InspectAll(doc.Seats)
+                    });
+                }
+            }
+            else if (boundNode != null && boundNode.Protocol != ProxyProtocol.DIRECT_PHYSICAL && string.Equals(boundNode.Status, "offline", StringComparison.OrdinalIgnoreCase))
+            {
+                using var preCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                preCts.CancelAfter(TimeSpan.FromSeconds(5));
+                var probed = await healthChecker.ProbeExitIpOnlyAsync(boundNode, iso, preCts.Token);
+                if (!probed.Ok)
+                {
+                    return Results.Ok(new
+                    {
+                        ok = false,
+                        message = $"重启预检失败（已保留当前运行窗口）：绑定线路「{boundNode.Name}」当前离线不可达，请先切换可用节点",
+                        seatTakeovers = takeoverService.InspectAll(doc.Seats)
+                    });
+                }
             }
 
             var (ok, message) = await takeoverService.GracefulRestartWithProxyAsync(seat, ct);
@@ -1670,11 +1731,11 @@ public static class HubHostFactory
             }
         });
 
-        app.MapDelete("/api/instances/{id}", (string id) =>
+        app.MapDelete("/api/instances/{id}", (string id, bool? cleanupDir) =>
         {
             lock (stateLock)
             {
-                if (!instanceManager.DeleteInstance(doc, id, out string message))
+                if (!instanceManager.DeleteInstance(doc, id, out string message, cleanupManagedDir: cleanupDir == true))
                     return Results.NotFound(new { message });
                 if (!isVerifyOnly)
                     proxyServer.UpdateTopology(BuildEffectiveSeats(doc), doc.Nodes, doc.Isolation);
@@ -1747,6 +1808,7 @@ public static class HubHostFactory
                 if (req.AutoHealthCheckMinutes.HasValue) doc.Isolation.AutoHealthCheckMinutes = Math.Clamp(req.AutoHealthCheckMinutes.Value, 1, 60);
                 if (req.InjectWebRtcGuard.HasValue) doc.Isolation.InjectWebRtcGuard = req.InjectWebRtcGuard.Value;
                 if (req.AlignExitTimezoneOnLaunch.HasValue) doc.Isolation.AlignExitTimezoneOnLaunch = req.AlignExitTimezoneOnLaunch.Value;
+                if (req.ExternalNetworkEnabled.HasValue) doc.Isolation.ExternalNetworkEnabled = req.ExternalNetworkEnabled.Value;
                 if (req.IpqsApiKey != null)
                 {
                     string cleanKey = req.IpqsApiKey.Trim();
@@ -2035,7 +2097,8 @@ public static class HubHostFactory
                             && kv.Value.DailyBudgetUsd is not > 0
                             && kv.Value.PrimaryLimit is not > 0
                             && extCmd == null
-                            && !resetDow.HasValue)
+                            && !resetDow.HasValue
+                            && !kv.Value.ResetSince.HasValue)
                             continue;
 
                         cleanedRules[kv.Key.Trim()] = new SeatQuotaRule
@@ -2049,7 +2112,8 @@ public static class HubHostFactory
                             WeeklyResetDayOfWeek = resetDow,
                             WeeklyResetHour = resetHour,
                             ExternalCommand = extCmd,
-                            ExternalPollMinutes = Math.Clamp(kv.Value.ExternalPollMinutes <= 0 ? 5 : kv.Value.ExternalPollMinutes, 3, 120)
+                            ExternalPollMinutes = Math.Clamp(kv.Value.ExternalPollMinutes <= 0 ? 5 : kv.Value.ExternalPollMinutes, 3, 120),
+                            ResetSince = kv.Value.ResetSince
                         };
                     }
                 }
@@ -2061,6 +2125,8 @@ public static class HubHostFactory
                     WarnPercent = warn,
                     CriticalPercent = crit,
                     EnableClaudeOAuthQuota = req.EnableClaudeOAuthQuota,
+                    EnableCopilotQuota = req.EnableCopilotQuota,
+                    EnableCursorQuota = req.EnableCursorQuota,
                     ClaudeOAuthPollMinutes = Math.Clamp(req.ClaudeOAuthPollMinutes <= 0 ? 5 : req.ClaudeOAuthPollMinutes, 5, 120),
                     SeatRules = cleanedRules
                 };
@@ -2072,7 +2138,7 @@ public static class HubHostFactory
                     Seats = doc.Seats.ToList(),
                     QuotaSettings = saved
                 };
-                HubEventLogger.Default.Info("QUOTA", $"已更新预算护栏与配额规则（日预算=${saved.DailyBudgetUsd}，月预算=${saved.MonthlyBudgetUsd}，Claude OAuth={saved.EnableClaudeOAuthQuota}）");
+                HubEventLogger.Default.Info("QUOTA", $"已更新预算护栏与配额规则（日预算=${saved.DailyBudgetUsd}，月预算=${saved.MonthlyBudgetUsd}，Claude/Copilot/Cursor={saved.EnableClaudeOAuthQuota}/{saved.EnableCopilotQuota}/{saved.EnableCursorQuota}）");
             }
 
             // 异步触发一次外部配额 / OAuth 刷新，绝不阻塞保存响应
@@ -2082,7 +2148,8 @@ public static class HubHostFactory
                 {
                     bool extChanged = await externalQuotaProvider.RefreshAsync(refreshDoc, force: true, stoppingToken);
                     bool oauthChanged = await claudeOAuthClient.RefreshAsync(refreshDoc, force: true, stoppingToken);
-                    if (extChanged || oauthChanged)
+                    bool multiChanged = await multiPlatformQuotaClient.RefreshAsync(refreshDoc, force: true, stoppingToken);
+                    if (extChanged || oauthChanged || multiChanged)
                         Interlocked.Increment(ref stateRevision);
                 }
                 catch { }
@@ -2108,6 +2175,7 @@ public static class HubHostFactory
 
             await externalQuotaProvider.RefreshAsync(quotaDocSnap, force: true, ct);
             await claudeOAuthClient.RefreshAsync(quotaDocSnap, force: true, ct);
+            await multiPlatformQuotaClient.RefreshAsync(quotaDocSnap, force: true, ct);
             Interlocked.Increment(ref stateRevision);
 
             var traffic = proxyServer.GetTrafficSnapshots();
@@ -2190,8 +2258,76 @@ public static class HubHostFactory
 
         app.MapGet("/api/system/update-check", async (string? proxyUrl, bool? force, CancellationToken ct) =>
         {
+            bool extEnabled;
+            lock (stateLock) extEnabled = doc.Isolation.ExternalNetworkEnabled;
+            if (!extEnabled && force != true)
+            {
+                return Results.Ok(new UpdateCheckReport
+                {
+                    Ok = true,
+                    CurrentVersion = ProjectMetadata.Version,
+                    LatestVersion = ProjectMetadata.Version,
+                    HasUpdate = false,
+                    HtmlUrl = ProjectMetadata.RepoUrl + "/releases",
+                    Error = "已开启离线隐私模式（ExternalNetworkEnabled=false），已跳过自动外网更新检查"
+                });
+            }
             var report = await updateService.CheckForUpdateAsync(proxyUrl, ResolveFallbackLocalProxyUrl(), force == true, ct);
             return Results.Ok(report);
+        });
+
+        app.MapGet("/api/system/version-jump", () =>
+        {
+            lock (stateLock)
+            {
+                doc.Preferences ??= new HubUiPreferences();
+                string current = ProjectMetadata.Version;
+                string? prev = doc.Preferences.LastRunVersion;
+                if (string.IsNullOrWhiteSpace(prev))
+                {
+                    doc.Preferences.LastRunVersion = current;
+                    store.Save(doc);
+                    return Results.Ok(new { jumped = false, previousVersion = (string?)null, currentVersion = current, highlights = Array.Empty<string>() });
+                }
+
+                if (!string.Equals(prev.Trim(), current, StringComparison.OrdinalIgnoreCase))
+                {
+                    doc.Preferences.LastRunVersion = current;
+                    store.Save(doc);
+                    string[] highlights =
+                    [
+                        "右侧检视栏切换为实时上下文用量微瓶（自动适配 512K / 1M 上限）",
+                        "新增按席位「换号重置统计起点」，原对话续聊也能精准区分新账号累计用量",
+                        "重启 IDE 前自动执行路由连通性与出口国家硬门禁预检，失败绝不误关当前窗口",
+                        "新增全局「零外联隐私总开关」、持久化日志扫描缓存与多平台独立出口只读配额"
+                    ];
+                    return Results.Ok(new { jumped = true, previousVersion = prev, currentVersion = current, highlights });
+                }
+
+                return Results.Ok(new { jumped = false, previousVersion = prev, currentVersion = current, highlights = Array.Empty<string>() });
+            }
+        });
+
+        app.MapPost("/api/stats/quota-reset-since/{seatId}", (string seatId, bool? clear) =>
+        {
+            lock (stateLock)
+            {
+                doc.QuotaSettings ??= new QuotaBudgetSettings();
+                doc.QuotaSettings.SeatRules ??= new Dictionary<string, SeatQuotaRule>(StringComparer.OrdinalIgnoreCase);
+                if (!doc.QuotaSettings.SeatRules.TryGetValue(seatId, out var rule))
+                {
+                    rule = new SeatQuotaRule();
+                    doc.QuotaSettings.SeatRules[seatId] = rule;
+                }
+
+                rule.ResetSince = clear == true ? null : DateTimeOffset.Now;
+                store.Save(doc);
+                Interlocked.Increment(ref stateRevision);
+                HubEventLogger.Default.Info("USAGE", clear == true
+                    ? $"已恢复席位 {seatId} 全量历史统计起点"
+                    : $"已标记席位 {seatId} 换号统计起点：{rule.ResetSince:HH:mm:ss}");
+                return Results.Ok(new { seatId, resetSince = rule.ResetSince, settings = doc.QuotaSettings });
+            }
         });
 
         app.MapGet("/api/system/upgrade-status", () => Results.Ok(updateService.GetProgress()));

@@ -46,7 +46,7 @@ type TabKey = 'overview' | 'usage' | 'nodes' | 'apps' | 'isolation';
 
 const FALLBACK_PROJECT = {
   name: 'Agent Proxy Hub',
-  version: '0.8.3',
+  version: '0.8.4',
   repoOwner: 'HeyoCode',
   repoName: 'Agent_Proxy_Hub',
   repoSlug: 'HeyoCode/Agent_Proxy_Hub',
@@ -92,6 +92,7 @@ export const App: React.FC = () => {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [upgradeProgress, setUpgradeProgress] = useState<UpgradeProgressDto | null>(null);
   const [startingUpgrade, setStartingUpgrade] = useState(false);
+  const [versionJump, setVersionJump] = useState<{ previousVersion?: string | null; currentVersion: string; highlights: string[] } | null>(null);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() => {
     try { return localStorage.getItem('aph_dismissed_update_ver') ?? ''; } catch { return ''; }
   });
@@ -191,6 +192,11 @@ export const App: React.FC = () => {
   }, [toast]);
 
   useEffect(() => {
+    const vj = window.setTimeout(() => {
+      void api.checkVersionJump().then(res => {
+        if (res.jumped) setVersionJump(res);
+      }).catch(() => {});
+    }, 1400);
     const t = window.setTimeout(() => {
       void api.checkUpdate(false).then(res => {
         setUpdateInfo(res);
@@ -199,7 +205,10 @@ export const App: React.FC = () => {
         }
       }).catch(() => {});
     }, 3000);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(vj);
+      window.clearTimeout(t);
+    };
   }, [dismissedUpdateVer, toast]);
 
   useEffect(() => {
@@ -596,6 +605,32 @@ export const App: React.FC = () => {
         onToast={toast}
         onOpenBatch={() => { setTab('nodes'); setShowBatch(true); }}
       />
+
+      {/* 升级后首次启动版本跃迁更新日志弹窗 */}
+      {versionJump && (
+        <div className="modal-backdrop" onClick={() => setVersionJump(null)}>
+          <div className="modal-surface narrow" style={{ maxWidth: 480 }} onClick={e => e.stopPropagation()}>
+            <div style={{ padding: '18px 22px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <strong style={{ fontSize: 15 }}>已成功升级至 v{versionJump.currentVersion}</strong>
+                {versionJump.previousVersion && (
+                  <span className="pill-tag pill-tag--xs tag-emerald num">
+                    v{versionJump.previousVersion} → v{versionJump.currentVersion}
+                  </span>
+                )}
+              </div>
+              <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setVersionJump(null)}>知道了</button>
+            </div>
+            <div className="soft-divider" />
+            <div style={{ padding: '14px 22px 18px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>本版本核心升级亮点：</div>
+              <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>
+                {versionJump.highlights.map((h, i) => <li key={i}>{h}</li>)}
+              </ul>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 单层极简 GitHub 项目信息与更新检查浮窗 */}
       {showRepoModal && (

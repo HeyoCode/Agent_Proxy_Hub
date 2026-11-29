@@ -1784,7 +1784,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.3"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.4"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1805,7 +1805,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.3\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.4\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -3080,6 +3080,119 @@ public class ProxyAndTelemetryTests
         Assert.Equal("cfba94effae3122ca96039f4e47a9c7b186374ed35d45f76ba3db962d5472239",
             AppUpdateService.ParseExpectedSha256(sums, "AgentProxyHub-Setup-v0.9.0-win-x64.exe"));
         Assert.Null(AppUpdateService.ParseExpectedSha256(sums, "other.exe"));
+    }
+
+    [Fact]
+    public void Wave1_ResetSince_ShouldFilterCumulativeUsage_WhilePreservingRealContextTokens()
+    {
+        var now = new DateTimeOffset(2026, 11, 29, 2, 0, 0, TimeSpan.FromHours(8));
+        var resetAt = now.AddMinutes(-30);
+        var entries = new List<UsageLogEntry>
+        {
+            new() { Id = "old-1", Timestamp = now.AddHours(-1), AppName = "Antigravity", Model = "gemini-4", EffectiveInputTokens = 10000, CacheReadTokens = 190000, OutputTokens = 2000, ConversationId = "agy:c1" },
+            new() { Id = "new-1", Timestamp = now.AddMinutes(-10), AppName = "Antigravity", Model = "gemini-4", EffectiveInputTokens = 15000, CacheReadTokens = 300000, OutputTokens = 3000, ConversationId = "agy:c1" }
+        };
+
+        var doc = new HubStateDocument
+        {
+            Seats = [new AppSeat { Id = "agy", Name = "Antigravity", LocalPort = 17893, Enabled = true }],
+            QuotaSettings = new QuotaBudgetSettings
+            {
+                SeatRules = new(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["agy"] = new SeatQuotaRule { ResetSince = resetAt }
+                }
+            }
+        };
+
+        var usageSvc = new UsageStatsService(new SessionLogScanner(Path.Combine(Path.GetTempPath(), $"aph-empty-{Guid.NewGuid():N}")), new ModelPricingCatalog());
+        var ov = usageSvc.BuildQuotaOverview(doc, [], nowOverride: now, entriesOverride: entries, rateLimitsOverride: new Dictionary<string, CodexRateLimitSnapshot>());
+        var card = Assert.Single(ov.ActiveAgents, a => a.SeatId == "agy");
+
+        // 仅统计 ResetSince 之后的 1 条新调用，但保留原对话真实上下文 315K
+        Assert.Equal(1, card.TodayRequests);
+        Assert.Equal(318_000, card.TodayTokens);
+        Assert.Equal(315_000, card.LatestContextTokens);
+        Assert.Equal(resetAt, card.ResetSince);
+    }
+
+    [Fact]
+    public void Wave2_AntigravityProtobufDecoder_ShouldEnforceZeroDoubleCountingInvariant()
+    {
+        // 手工构造二进制 Protobuf Usage 消息：
+        // f2(input)=1000, f3(combined_out)=600, f4(cache_write)=200, f5(cache_read)=5000, f9(thinking)=400 (无 f10 -> output 应为 600-400=200，绝不双计)
+        static void WriteVarint(List<byte> buf, ulong v)
+        {
+            while (v >= 0x80) { buf.Add((byte)((v & 0x7F) | 0x80)); v >>= 7; }
+            buf.Add((byte)v);
+        }
+        static void WriteField(List<byte> buf, uint fn, ulong val)
+        {
+            WriteVarint(buf, (fn << 3) | 0);
+            WriteVarint(buf, val);
+        }
+
+        var bytes = new List<byte>();
+        WriteField(bytes, 2, 1000);
+        WriteField(bytes, 3, 600);
+        WriteField(bytes, 4, 200);
+        WriteField(bytes, 5, 5000);
+        WriteField(bytes, 9, 400);
+
+        var usage = AntigravityNativeTelemetryReader.DecodeUsageProto(bytes.ToArray());
+        Assert.NotNull(usage);
+        Assert.Equal(1000, usage!.InputTokens);
+        Assert.Equal(200, usage.OutputTokens);
+        Assert.Equal(400, usage.ThinkingTokens);
+        Assert.Equal(5000, usage.CacheReadTokens);
+        Assert.Equal(200, usage.CacheWriteTokens);
+        Assert.Equal(6800, usage.TotalTokens);
+    }
+
+    [Fact]
+    public void Wave3_MultiPlatformQuotaParsers_AndManagedInstanceBoundary_ShouldWorkSafely()
+    {
+        var now = new DateTimeOffset(2026, 11, 29, 2, 0, 0, TimeSpan.FromHours(8));
+
+        // 1. Copilot 配额 JSON 解析
+        string copilotJson = """
+        {
+          "copilot_plan": "pro",
+          "quota_reset_date_utc": "2026-12-05T00:00:00Z",
+          "quota_snapshots": {
+            "premium_interactions": { "percent_remaining": 32.5, "unlimited": false },
+            "completions": { "unlimited": true }
+          }
+        }
+        """;
+        var copilot = MultiPlatformQuotaClient.ParseCopilotQuotaJson(copilotJson, now);
+        Assert.NotNull(copilot);
+        Assert.Equal("PRO", copilot!.PlanBadge);
+        Assert.Equal(2, copilot.Windows.Count);
+        Assert.Equal(67.5, copilot.Windows[0].UsedPercent);
+        Assert.Equal("warn", copilot.Windows[0].Tone);
+
+        // 2. Cursor 配额 JSON 解析
+        string cursorJson = """
+        {
+          "gpt-4": { "numRequests": 450, "maxRequestUsage": 500 }
+        }
+        """;
+        var cursor = MultiPlatformQuotaClient.ParseCursorUsageJson(cursorJson, now);
+        Assert.NotNull(cursor);
+        Assert.Single(cursor!.Windows);
+        Assert.Equal(90.0, cursor.Windows[0].UsedPercent);
+        Assert.Equal("critical", cursor.Windows[0].Tone);
+
+        // 3. 多开实例受管目录边界保护（仅允许受管根目录子路径，拒绝外部目录与目录穿越）
+        string managedRoot = Path.Combine(Path.GetTempPath(), $"aph-managed-{Guid.NewGuid():N}", "instances");
+        string safeChild = Path.Combine(managedRoot, "cursor-work");
+        string traversal = Path.Combine(managedRoot, "..", "outside");
+        string externalDir = Path.Combine(Path.GetTempPath(), "unrelated-user-folder");
+
+        Assert.True(AppInstanceManager.IsInsideManagedInstancesRoot(safeChild, managedRoot));
+        Assert.False(AppInstanceManager.IsInsideManagedInstancesRoot(traversal, managedRoot));
+        Assert.False(AppInstanceManager.IsInsideManagedInstancesRoot(externalDir, managedRoot));
     }
 
     private sealed class DuplexPipeStream : Stream

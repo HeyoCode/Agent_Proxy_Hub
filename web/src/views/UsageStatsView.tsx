@@ -67,6 +67,8 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
     warnPercent: 65,
     criticalPercent: 85,
     enableClaudeOAuthQuota: false,
+    enableCopilotQuota: false,
+    enableCursorQuota: false,
     claudeOAuthPollMinutes: 5,
     seatRules: {}
   });
@@ -82,6 +84,8 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
         warnPercent: cfg.warnPercent ?? 65,
         criticalPercent: cfg.criticalPercent ?? 85,
         enableClaudeOAuthQuota: Boolean(cfg.enableClaudeOAuthQuota),
+        enableCopilotQuota: Boolean(cfg.enableCopilotQuota),
+        enableCursorQuota: Boolean(cfg.enableCursorQuota),
         claudeOAuthPollMinutes: cfg.claudeOAuthPollMinutes ?? 5,
         seatRules: cfg.seatRules ?? {}
       });
@@ -629,20 +633,35 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
 
                   <div className="quota-card-foot num">
                     {agent.showCostMode ? (
-                      <>
-                        <span>今日 {formatCompactTokens(agent.todayTokens)} Tokens</span>
-                        <span style={{ color: 'var(--accent-emerald-text)' }}>
-                          缓省 ${agent.todayCacheSavedUsd.toFixed(2)}
-                        </span>
-                      </>
+                      <span>今日 {formatCompactTokens(agent.todayTokens)} · 缓省 ${agent.todayCacheSavedUsd.toFixed(2)}</span>
                     ) : (
-                      <>
-                        <span>净入 {formatCompactTokens(agent.todayEffectiveInputTokens ?? 0)} · 出 {formatCompactTokens(agent.todayOutputTokens ?? 0)}</span>
-                        <span style={{ color: 'var(--accent-emerald-text)' }}>
+                      <span>
+                        净入 {formatCompactTokens(agent.todayEffectiveInputTokens ?? 0)} · 出 {formatCompactTokens(agent.todayOutputTokens ?? 0)}
+                        <span style={{ color: 'var(--accent-emerald-text)', marginLeft: 6 }}>
                           缓存 {(agent.todayCacheHitRate ?? 0).toFixed(1)}%
                         </span>
-                      </>
+                      </span>
                     )}
+                    <button
+                      type="button"
+                      className="btn-inline-link num"
+                      style={{ fontSize: 10.5, color: agent.resetSince ? 'var(--accent-amber-text)' : 'var(--text-muted)' }}
+                      title={agent.resetSince
+                        ? `当前仅统计 ${new Date(agent.resetSince).toLocaleString('zh-CN')} 之后的新账号消耗（上下文不受影响）；点击恢复全量历史统计`
+                        : '换号后点击标记统计起点：即使留在原对话续聊，也仅统计此刻之后的新账号消耗（真实上下文仍保留）'}
+                      onClick={async () => {
+                        const clear = !!agent.resetSince;
+                        await api.markSeatQuotaResetSince(agent.seatId, clear);
+                        await loadAll(page, true);
+                        onToast(clear
+                          ? `已恢复「${agent.appName}」全量历史用量统计`
+                          : `已标记「${agent.appName}」换号起点，此刻起仅统计新账号累计用量`);
+                      }}
+                    >
+                      {agent.resetSince
+                        ? `自 ${new Date(agent.resetSince).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })} · 恢复`
+                        : '换号归零'}
+                    </button>
                   </div>
                 </div>
                 );
@@ -1162,6 +1181,38 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
                       type="checkbox"
                       checked={Boolean(quotaDraft.enableClaudeOAuthQuota)}
                       onChange={e => setQuotaDraft(d => ({ ...d, enableClaudeOAuthQuota: e.target.checked }))}
+                    />
+                    <span className="mini-tiny-slider" />
+                  </label>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, paddingTop: 8, marginTop: 8, borderTop: '1px solid var(--divider)' }}>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>GitHub Copilot 独立出口只读配额（默认关闭）</div>
+                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                      只读本地 hosts.json 凭据并强制经由 vscode-copilot 独立端口查询防 IP 串线
+                    </div>
+                  </div>
+                  <label className="mini-tiny-switch" title="启用 GitHub Copilot 独立出口实时配额">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(quotaDraft.enableCopilotQuota)}
+                      onChange={e => setQuotaDraft(d => ({ ...d, enableCopilotQuota: e.target.checked }))}
+                    />
+                    <span className="mini-tiny-slider" />
+                  </label>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, paddingTop: 8, marginTop: 8, borderTop: '1px solid var(--divider)' }}>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 600 }}>Cursor 独立出口只读配额（默认关闭）</div>
+                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                      只读本地 state.vscdb 令牌并强制经由 cursor 独立端口查询防 IP 串线
+                    </div>
+                  </div>
+                  <label className="mini-tiny-switch" title="启用 Cursor 独立出口实时配额">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(quotaDraft.enableCursorQuota)}
+                      onChange={e => setQuotaDraft(d => ({ ...d, enableCursorQuota: e.target.checked }))}
                     />
                     <span className="mini-tiny-slider" />
                   </label>

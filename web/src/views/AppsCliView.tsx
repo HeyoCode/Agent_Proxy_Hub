@@ -200,10 +200,10 @@ export const AppsCliView: React.FC<Props> = ({ data, privacyMode = false, onRelo
     }
   }
 
-  async function handleDeleteInstance(id: string) {
+  async function handleDeleteInstance(id: string, cleanupDir = false) {
     setBusyInstId(id);
     try {
-      const res = await api.deleteInstance(id);
+      const res = await api.deleteInstance(id, cleanupDir);
       await onReload();
       onToast(res.message);
     } finally {
@@ -580,9 +580,19 @@ export const AppsCliView: React.FC<Props> = ({ data, privacyMode = false, onRelo
                         type="button"
                         className="btn-pill btn-soft btn-sm"
                         disabled={busyInstId === inst.id}
-                        onClick={() => handleDeleteInstance(inst.id)}
+                        title="仅移除实例记录，保留磁盘配置目录"
+                        onClick={() => handleDeleteInstance(inst.id, false)}
                       >
-                        删除
+                        移除
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-pill btn-soft btn-sm"
+                        disabled={busyInstId === inst.id}
+                        title="移除实例并将位于受管根目录下的配置目录安全移入回收区（外部自定义目录受保护绝不删除）"
+                        onClick={() => handleDeleteInstance(inst.id, true)}
+                      >
+                        清理回收
                       </button>
                     </div>
                   </div>

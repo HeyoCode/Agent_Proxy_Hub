@@ -256,6 +256,10 @@ public sealed class HubUiPreferences
     public DateTimeOffset? LastWebDavSyncAt { get; set; }
     public bool HasWebDavPassword { get; set; }
     public bool HasSyncPassphrase { get; set; }
+    /// <summary>
+    /// 上次运行的版本号（用于升级后首次启动弹出版本跃迁更新说明）
+    /// </summary>
+    public string? LastRunVersion { get; set; }
 
     public HubUiPreferences ToRedactedCopy() => new()
     {
@@ -270,7 +274,8 @@ public sealed class HubUiPreferences
         WebDavSyncPassphrase = string.IsNullOrEmpty(WebDavSyncPassphrase) ? null : "••••••••",
         LastWebDavSyncAt = LastWebDavSyncAt,
         HasWebDavPassword = !string.IsNullOrEmpty(WebDavPassword) || HasWebDavPassword,
-        HasSyncPassphrase = !string.IsNullOrEmpty(WebDavSyncPassphrase) || HasSyncPassphrase
+        HasSyncPassphrase = !string.IsNullOrEmpty(WebDavSyncPassphrase) || HasSyncPassphrase,
+        LastRunVersion = LastRunVersion
     };
 }
 
@@ -392,6 +397,10 @@ public sealed class SeatQuotaRule
     /// 外部配额命令轮询冷却分钟数（最小 3 分钟，默认 5 分钟）
     /// </summary>
     public int ExternalPollMinutes { get; set; } = 5;
+    /// <summary>
+    /// 可选「换号重置统计起点」时间戳：仅累计该时间点之后的本地用量（不影响原对话真实上下文体积）
+    /// </summary>
+    public DateTimeOffset? ResetSince { get; set; }
 }
 
 /// <summary>
@@ -407,6 +416,14 @@ public sealed class QuotaBudgetSettings
     /// 是否启用 Claude Code 官方 OAuth 实时配额查询（默认关闭；启用后强制经由 claude 席位独立出口请求）
     /// </summary>
     public bool EnableClaudeOAuthQuota { get; set; } = false;
+    /// <summary>
+    /// 是否启用 GitHub Copilot 独立出口只读实时配额（默认关闭，经由 vscode-copilot 独立端口查询防串线）
+    /// </summary>
+    public bool EnableCopilotQuota { get; set; } = false;
+    /// <summary>
+    /// 是否启用 Cursor 独立出口只读实时配额（默认关闭，经由 cursor 独立端口查询防串线）
+    /// </summary>
+    public bool EnableCursorQuota { get; set; } = false;
     /// <summary>
     /// Claude OAuth 轮询最小间隔（分钟，最低 5 分钟防 429）
     /// </summary>
@@ -497,6 +514,10 @@ public sealed class IsolationSettings
     /// </summary>
     public bool AlignExitTimezoneOnLaunch { get; set; } = false;
     /// <summary>
+    /// 全局外网探测总开关（默认开启；关闭后禁止自动更新检测与外网纯净度情报探测，仅保留纯本地功能）
+    /// </summary>
+    public bool ExternalNetworkEnabled { get; set; } = true;
+    /// <summary>
     /// 可选用户自带 IPQualityScore (IPQS) API Key（静态 AES-256-GCM 加密落盘，前端脱敏）
     /// </summary>
     public string? IpqsApiKey { get; set; }
@@ -523,6 +544,7 @@ public sealed class IsolationSettings
         AutoHealthCheckMinutes = AutoHealthCheckMinutes,
         InjectWebRtcGuard = InjectWebRtcGuard,
         AlignExitTimezoneOnLaunch = AlignExitTimezoneOnLaunch,
+        ExternalNetworkEnabled = ExternalNetworkEnabled,
         IpqsApiKey = null,
         HasIpqsApiKey = !string.IsNullOrEmpty(IpqsApiKey) || HasIpqsApiKey,
         IpApiIsKey = null,
@@ -716,7 +738,7 @@ public sealed class SidecarEngineStatus
 public static class ProjectMetadata
 {
     public const string Name = "Agent Proxy Hub";
-    public const string Version = "0.8.3";
+    public const string Version = "0.8.4";
     public const string RepoOwner = "HeyoCode";
     public const string RepoName = "Agent_Proxy_Hub";
     public const string RepoSlug = "HeyoCode/Agent_Proxy_Hub";

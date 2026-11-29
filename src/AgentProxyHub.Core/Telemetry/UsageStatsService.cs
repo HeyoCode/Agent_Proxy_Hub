@@ -554,16 +554,32 @@ public sealed class UsageStatsService
         var agentCards = new List<AgentQuotaCardDto>();
         foreach (var seat in allSeats)
         {
-            var seatToday = FilterEntriesForSeat(todayEntries, seat);
-            var seatWeek = FilterEntriesForSeat(weekEntries, seat);
+            var rawSeatToday = FilterEntriesForSeat(todayEntries, seat);
+            var rawSeatWeek = FilterEntriesForSeat(weekEntries, seat);
             rateLimits.TryGetValue(seat.Id, out var codexRl);
             quotaCfg.SeatRules.TryGetValue(seat.Id, out var rule);
             var snap = proxySnapshots.FirstOrDefault(s => s.SeatId.Equals(seat.Id, StringComparison.OrdinalIgnoreCase));
             var tk = takeovers?.FirstOrDefault(t => t.SeatId.Equals(seat.Id, StringComparison.OrdinalIgnoreCase));
 
+            // 上下文体积取真实最新一轮（即使标记了「换号重置统计起点」，原对话续聊的上下文依然真实反映）
+            var latestEntry = rawSeatToday.OrderByDescending(e => e.Timestamp).FirstOrDefault()
+                ?? rawSeatWeek.OrderByDescending(e => e.Timestamp).FirstOrDefault();
+            long latestCtxTokens = latestEntry != null
+                ? latestEntry.EffectiveInputTokens + latestEntry.CacheReadTokens
+                : 0;
+
+            // 若用户标记了「换号统计起点」，累计用量仅统计该时间点之后的新调用
+            DateTimeOffset? resetSince = rule?.ResetSince;
+            var seatToday = resetSince.HasValue
+                ? rawSeatToday.Where(e => e.Timestamp >= resetSince.Value).ToList()
+                : rawSeatToday;
+            var seatWeek = resetSince.HasValue
+                ? rawSeatWeek.Where(e => e.Timestamp >= resetSince.Value).ToList()
+                : rawSeatWeek;
+
             bool isRunning = (tk?.IsProcessRunning ?? false) || (snap?.ActiveConnections > 0) || seat.Enabled;
-            bool hasActivity = isRunning || seatWeek.Count > 0 || codexRl != null || rule != null;
-            if (!hasActivity || seat.IsHidden && seatWeek.Count == 0 && !(tk?.IsProcessRunning ?? false))
+            bool hasActivity = isRunning || rawSeatWeek.Count > 0 || codexRl != null || rule != null;
+            if (!hasActivity || seat.IsHidden && rawSeatWeek.Count == 0 && !(tk?.IsProcessRunning ?? false))
                 continue;
 
             double sTodayCost = Math.Round(seatToday.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
@@ -574,11 +590,6 @@ public sealed class UsageStatsService
             long sTodayInAll = sTodayEffIn + sTodayCacheRead;
             double sTodayCacheHitRate = sTodayInAll > 0 ? Math.Round(sTodayCacheRead * 100.0 / sTodayInAll, 1) : 0;
             double sTodaySaved = Math.Round(seatToday.Where(e => e.IsPriced).Sum(e => e.CacheSavedUsd), 4);
-            var latestEntry = seatToday.OrderByDescending(e => e.Timestamp).FirstOrDefault()
-                ?? seatWeek.OrderByDescending(e => e.Timestamp).FirstOrDefault();
-            long latestCtxTokens = latestEntry != null
-                ? latestEntry.EffectiveInputTokens + latestEntry.CacheReadTokens
-                : 0;
             bool showCostMode = rule != null && string.Equals(rule.BillingMode, "budget_usd", StringComparison.OrdinalIgnoreCase);
 
             var windows = new List<QuotaWindowDto>();
@@ -751,6 +762,7 @@ public sealed class UsageStatsService
                 TodayCacheHitRate = sTodayCacheHitRate,
                 LatestContextTokens = latestCtxTokens,
                 TodayCacheSavedUsd = sTodaySaved,
+                ResetSince = resetSince,
                 Windows = windows,
                 HighestTone = highestTone,
                 MaxUsedPercent = maxPct

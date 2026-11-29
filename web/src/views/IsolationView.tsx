@@ -420,6 +420,24 @@ export const IsolationView: React.FC<Props> = ({ onReloadOverview, onToast }) =>
         </div>
         <div className="soft-divider" />
 
+        <div style={{ padding: '14px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13 }}>允许后台外网探测（自动更新与纯净度情报）</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
+              默认开启；关闭后进入零外联隐私模式，停止自动检查 GitHub 更新与外网 IP 纯净度查询（不影响本地代理转发与日志统计）
+            </div>
+          </div>
+          <label className="nordic-switch">
+            <input
+              type="checkbox"
+              checked={settings?.externalNetworkEnabled ?? true}
+              onChange={e => updateToggle({ externalNetworkEnabled: e.target.checked }, '后台外网探测总开关')}
+            />
+            <span className="nordic-slider" />
+          </label>
+        </div>
+        <div className="soft-divider" />
+
         <div style={{ padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <div style={{ fontWeight: 600, fontSize: 12.5 }}>可选深度情报源：IPQualityScore (IPQS) API Key</div>

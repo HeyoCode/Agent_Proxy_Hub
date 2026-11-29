@@ -231,8 +231,8 @@ flowchart LR
 ### 方式一：直接下载安装程序（推荐）
 
 前往 [**GitHub Releases**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases) 下载对应平台最新安装包：
-- **Windows x64**：`AgentProxyHub-Setup-v0.8.3-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式、`--minimized` 开机静默托盘自启与应用内**一键自动覆盖升级**）
-- **macOS**：`AgentProxyHub-v0.8.3-macos-arm64.dmg`
+- **Windows x64**：`AgentProxyHub-Setup-v0.8.4-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式、`--minimized` 开机静默托盘自启与应用内**一键自动覆盖升级**）
+- **macOS**：`AgentProxyHub-v0.8.4-macos-arm64.dmg`
 
 ### 方式二：3 步完成首次配置
 
@@ -310,7 +310,7 @@ Agent_Proxy_Hub/
 ├── macos/                              # macOS 原生菜单栏 NSPopover + WKWebView 宿主与脚本
 ├── web/                                # React 19 + TypeScript + Vite 前端（双主题自适应 + 隐私护盾 + 365天热力图）
 ├── installer/                          # Inno Setup 6 (Windows) 与 DMG (macOS) 打包脚本
-├── tests/AgentProxyHub.Tests/          # 58 项 xUnit 测试（多协议 / 21 应用 / 五维纯净度与反造假 / 一键升级 / 三层配额 / CLI）
+├── tests/AgentProxyHub.Tests/          # 61 项 xUnit 测试（多协议 / 21 应用 / 五维纯净度 / 原生 Protobuf / 多平台配额 / 一键升级 / CLI）
 └── docs/screenshots/                   # README 展示截图与宣传图资源
 ```
 
@@ -321,7 +321,7 @@ Agent_Proxy_Hub/
 pnpm --dir web install --frozen-lockfile --config.node-linker=hoisted --config.package-import-method=copy
 pnpm --dir web build
 
-# 2. 运行全套 xUnit 单元测试（58 项全绿）
+# 2. 运行全套 xUnit 单元测试（61 项全绿）
 dotnet test AgentProxyHub.sln -c Release
 
 # 3. 命令行脚本控制示例 (aph CLI)
@@ -339,16 +339,16 @@ dotnet run --project src/AgentProxyHub.Host/AgentProxyHub.Host.csproj -c Release
 
 ```powershell
 # Windows 轻量安装程序（需安装 Inno Setup 6）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.3
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.4
 
 # Windows 离线独立版（内置完整 .NET 10 运行时）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.3 -SelfContained
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.4 -SelfContained
 ```
 
 ```bash
 # macOS Apple Silicon / Intel DMG 镜像
 chmod +x installer/macos/build-dmg.sh
-./installer/macos/build-dmg.sh osx-arm64 0.8.3
+./installer/macos/build-dmg.sh osx-arm64 0.8.4
 ```
 
 </details>
@@ -392,7 +392,9 @@ chmod +x installer/macos/build-dmg.sh
 | `PUT` | `/api/isolation` | 切换锁定物理网卡、SNI 还原、全局熔断锁、IPv6 双栈及每 5 分钟自动巡检开关 (`autoHealthCheckEnabled`) |
 | `GET` | `/api/stats/dashboard` | 查询双源 AI 用量统计、自适应多规则配额水位（`5h/周/日/Credits`）与 365 天活跃热力图 |
 | `GET / PUT` | `/api/stats/quota-settings` | 读写全局预算护栏、周重置锚点、外部配额 CLI 命令与 Claude OAuth 实时配额开关 |
-| `POST` | `/api/stats/quota-refresh` | 立即触发一次外部 CLI 与 Claude OAuth 实时配额刷新（仍受 429 冷却保护） |
+| `POST` | `/api/stats/quota-refresh` | 立即触发一次外部 CLI 与 Claude / Copilot / Cursor 独立出口实时配额刷新（仍受 429 冷却保护） |
+| `POST` | `/api/stats/quota-reset-since/{seatId}` | 标记或清除席位「换号统计起点」（过滤旧号累计用量，保留原对话真实上下文体积） |
+| `GET` | `/api/system/version-jump` | 升级覆盖重启后首次启动自动检测版本跃迁并展示新版本亮点 |
 | `POST` | `/api/stats/sync` | 立即触发一次增量会话日志同步（后台默认每 5 秒自动执行） |
 | `GET` | `/api/diagnostics/logs` | 查询自动脱敏的运行时事件日志（启动自动从 `~/.agent-proxy-hub/logs/` 回填最近 200 条记录） |
 | `GET` | `/api/system/update-check` | 检查 GitHub Releases 最新版本、平台安装包资产与 `SHA256SUMS.txt`（支持本机代理自动兜底） |

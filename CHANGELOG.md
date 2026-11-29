@@ -2,6 +2,17 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v0.8.4] - 2026-11-29
+
+### 🧠 上下文监控升级、三波架构演进与多平台只读独立出口配额
+- **右侧检视栏切换为实时上下文用量微瓶 (`RightInspector`)**：直观展示当前席位最近一轮会话的上下文体积（自动适配 `512K / 1M` 上限）及水位变色进度条，并与右侧订阅剩余流量并排呈现。
+- **按席位「换号重置统计起点 (`ResetSince`)」与版本跃迁日志 (`UsageStatsService` / `App.tsx`)**：每个席位卡片新增 **`换号归零`**（`POST /api/stats/quota-reset-since/{seatId}`），即使换号后继续在原对话续聊，累计用量也仅计入此刻之后的新消耗，同时如实保留原对话真实上下文；新增 `GET /api/system/version-jump`，覆盖升级后首次启动自动一次性呈现新版本核心亮点。
+- **重启前路由/国家门禁预检、零外联隐私总开关与写盘符号链接防护 (`HubHostFactory` / `HubStateStore`)**：`POST /api/seats/{id}/restart` 在关闭运行中进程前强制预检未批准跳过证书、国家门禁及节点连通性，失败则保留当前工作窗口不误关；新增 `ExternalNetworkEnabled` 零外联总开关及状态落盘符号链接拦截。
+- **Antigravity 原生只读 SQLite / Protobuf 遥测与持久化指纹缓存 (`AntigravityNativeTelemetryReader` / `SessionLogScanner`)**：零第三方 NuGet 依赖直调系统 `winsqlite3.dll` / `libsqlite3`（`SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`），结合 `.db-wal` 复合指纹与 `~/.agent-proxy-hub/cache/scan-cache-v1.json` 持久化缓存，补齐 `transcript.jsonl` 未覆盖的历史会话、Swarm 子代理及 `ThinkingTokens`（严格 `f3 = f9 + f10` 零双计不变式）。
+- **GitHub Copilot & Cursor 独立出口只读配额、多开安全回收站与 `aph` CLI 增强 (`MultiPlatformQuotaClient` / `AppInstanceManager` / `AphCliRunner`)**：默认关闭、只读加载本地凭据并强制经由席位独立代理端口查询 Copilot / Cursor 配额防串线；多开删除新增受管根目录边界保护与可恢复回收区迁移；`aph` 新增 `purity` / `reset-since` / `update` 子命令；全套 xUnit 单元测试扩充至 **61 项全绿**。
+
+---
+
 ## [v0.8.3] - 2026-11-29
 
 ### 🚀 GitHub 自动更新提示与安全一键覆盖升级

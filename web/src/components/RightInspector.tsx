@@ -444,25 +444,33 @@ export const RightInspector: React.FC<Props> = ({
             </div>
 
             {(seatQuotaCard || boundTrafficPool) && (() => {
-              const hasLeftPct = primarySeatWin?.usedPercent != null;
+              const ctxTokens = seatQuotaCard?.latestContextTokens ?? 0;
+              const ctxCap = ctxTokens > 512_000 ? 1_000_000 : 512_000;
+              const ctxPct = ctxTokens > 0 ? Math.min(100, Math.round((ctxTokens * 100) / ctxCap)) : null;
+              const ctxTone = ctxPct != null
+                ? (ctxPct >= 85 ? 'critical' : (ctxPct >= 65 ? 'warn' : 'indigo'))
+                : (primarySeatWin?.tone ?? 'ok');
+              const hasLeftPct = ctxPct != null || primarySeatWin?.usedPercent != null;
+              const leftPctVal = ctxPct ?? primarySeatWin?.usedPercent ?? 0;
               const hasRightPct = boundTrafficPool?.remainingPercent != null;
-              const leftLabel = primarySeatWin
-                ? `${primarySeatWin.label} ${primarySeatWin.usedDisplay}`
-                : (seatQuotaCard && seatQuotaCard.todayTokens > 0
-                    ? `今日 ${formatCompactTokens(seatQuotaCard.todayTokens)} Tokens`
-                    : '今日暂无调用');
+              const leftLabel = ctxTokens > 0
+                ? `上下文 ${formatCompactTokens(ctxTokens)} / ${ctxCap === 1_000_000 ? '1M' : '512K'}`
+                : (primarySeatWin
+                    ? `${primarySeatWin.label} ${primarySeatWin.usedDisplay}`
+                    : '暂无上下文');
               return (
               <div
                 className="insp-quota-strip"
                 title={
                   [
+                    ctxTokens > 0 ? `最近会话上下文: ${formatCompactTokens(ctxTokens)} / ${ctxCap === 1_000_000 ? '1M' : '512K'} (${ctxPct}%)` : '',
                     seatQuotaCard ? seatQuotaCard.windows.map(w => `${w.label}: ${w.usedDisplay}${w.subDisplay ? ` (${w.subDisplay})` : ''}`).join(' | ') : '',
                     boundTrafficPool?.remainingBytes != null ? `${boundTrafficPool.name}: 剩余 ${formatBytes(boundTrafficPool.remainingBytes)}` : ''
                   ].filter(Boolean).join('\n')
                 }
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 10.5, gap: 6 }}>
-                  <span className="cell-ellipsis" style={{ color: 'var(--insp-val)', fontWeight: 600 }}>
+                  <span className="cell-ellipsis num" style={{ color: 'var(--insp-val)', fontWeight: 600 }}>
                     {leftLabel}
                   </span>
                   <span
@@ -484,8 +492,8 @@ export const RightInspector: React.FC<Props> = ({
                     {hasLeftPct && (
                       <div className="meter-track" style={{ height: 4 }}>
                         <div
-                          className={`meter-fill tone-${primarySeatWin?.tone ?? 'ok'}`}
-                          style={{ width: `${Math.max(primarySeatWin!.usedPercent! > 0 ? 6 : 0, primarySeatWin!.usedPercent!)}%` }}
+                          className={`meter-fill tone-${ctxTone}`}
+                          style={{ width: `${Math.max(leftPctVal > 0 ? 6 : 0, leftPctVal)}%` }}
                         />
                       </div>
                     )}

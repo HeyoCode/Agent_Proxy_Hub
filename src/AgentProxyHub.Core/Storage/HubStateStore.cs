@@ -72,12 +72,29 @@ public sealed class HubStateStore
     {
         lock (_ioLock)
         {
+            RejectSymlinkPath(_statePath);
+            string tmpPath = _statePath + ".tmp";
+            RejectSymlinkPath(tmpPath);
             var protectedClone = CreateEncryptedClone(doc);
             string json = JsonSerializer.Serialize(protectedClone, JsonOpts);
-            string tmpPath = _statePath + ".tmp";
             File.WriteAllText(tmpPath, json);
             File.Move(tmpPath, _statePath, overwrite: true);
         }
+    }
+
+    private static void RejectSymlinkPath(string path)
+    {
+        try
+        {
+            if (File.Exists(path) || Directory.Exists(path))
+            {
+                var attrs = File.GetAttributes(path);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException($"安全拦截：拒绝写入符号链接路径 {path}");
+            }
+        }
+        catch (IOException) { throw; }
+        catch { }
     }
 
     private static bool DetectUnencryptedSecrets(HubStateDocument doc)
@@ -192,6 +209,7 @@ public sealed class HubStateStore
                 AutoHealthCheckMinutes = iso.AutoHealthCheckMinutes,
                 InjectWebRtcGuard = iso.InjectWebRtcGuard,
                 AlignExitTimezoneOnLaunch = iso.AlignExitTimezoneOnLaunch,
+                ExternalNetworkEnabled = iso.ExternalNetworkEnabled,
                 IpqsApiKey = string.IsNullOrEmpty(iso.IpqsApiKey) ? iso.IpqsApiKey : _vault.Protect(iso.IpqsApiKey),
                 HasIpqsApiKey = !string.IsNullOrEmpty(iso.IpqsApiKey) || iso.HasIpqsApiKey,
                 IpApiIsKey = string.IsNullOrEmpty(iso.IpApiIsKey) ? iso.IpApiIsKey : _vault.Protect(iso.IpApiIsKey),
@@ -215,7 +233,8 @@ public sealed class HubStateStore
                 WebDavSyncPassphrase = string.IsNullOrEmpty(pref.WebDavSyncPassphrase) ? pref.WebDavSyncPassphrase : _vault.Protect(pref.WebDavSyncPassphrase),
                 LastWebDavSyncAt = pref.LastWebDavSyncAt,
                 HasWebDavPassword = !string.IsNullOrEmpty(pref.WebDavPassword) || pref.HasWebDavPassword,
-                HasSyncPassphrase = !string.IsNullOrEmpty(pref.WebDavSyncPassphrase) || pref.HasSyncPassphrase
+                HasSyncPassphrase = !string.IsNullOrEmpty(pref.WebDavSyncPassphrase) || pref.HasSyncPassphrase,
+                LastRunVersion = pref.LastRunVersion
             },
             Subscriptions = (doc.Subscriptions ?? []).Select(s => new SubscriptionSource
             {
