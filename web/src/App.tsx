@@ -46,7 +46,7 @@ type TabKey = 'overview' | 'usage' | 'nodes' | 'apps' | 'isolation';
 
 const FALLBACK_PROJECT = {
   name: 'Agent Proxy Hub',
-  version: '0.8.4',
+  version: '0.8.5',
   repoOwner: 'HeyoCode',
   repoName: 'Agent_Proxy_Hub',
   repoSlug: 'HeyoCode/Agent_Proxy_Hub',
@@ -104,6 +104,10 @@ export const App: React.FC = () => {
   const [wsConnected, setWsConnected] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const overviewInFlightRef = useRef(false);
+  const overviewPendingRef = useRef(false);
+  const overviewSeqRef = useRef(0);
+  const lastWsRevRef = useRef(-1);
+  const lastTakeoverLocalAtRef = useRef(0);
   const logsInFlightRef = useRef(false);
 
   useEffect(() => {
@@ -129,16 +133,48 @@ export const App: React.FC = () => {
   }, []);
 
   const reloadOverview = useCallback(async () => {
-    if (overviewInFlightRef.current) return;
+    // 若已有轮询/刷新在途，不再静默丢弃，而是标记补刷，确保接管/切换后一定拿到最新快照
+    if (overviewInFlightRef.current) {
+      overviewPendingRef.current = true;
+      return;
+    }
     overviewInFlightRef.current = true;
     try {
-      const res = await api.getOverview();
-      setOverview(res);
-    } catch {
-      // 保留上次正常状态，等待下轮刷新
+      do {
+        overviewPendingRef.current = false;
+        const seq = ++overviewSeqRef.current;
+        try {
+          const res = await api.getOverview();
+          if (seq === overviewSeqRef.current) {
+            setOverview(res);
+          }
+        } catch {
+          // 保留上次正常状态，等待下轮刷新
+        }
+      } while (overviewPendingRef.current);
     } finally {
       overviewInFlightRef.current = false;
     }
+  }, []);
+
+  const applyTakeoverSnapshot = useCallback((
+    seatId: string,
+    updatedSeat?: OverviewResponse['seats'][number],
+    seatTakeovers?: OverviewResponse['seatTakeovers']
+  ) => {
+    // 推进序号并记录本地接管时间戳，防止更早发出的 HTTP/WS 旧帧回写覆盖刚接管的状态
+    overviewSeqRef.current += 1;
+    lastTakeoverLocalAtRef.current = Date.now();
+    setOverview(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        seats: updatedSeat
+          ? prev.seats.map(s => (s.id === seatId ? { ...s, ...updatedSeat } : s))
+          : prev.seats,
+        seatTakeovers: seatTakeovers && seatTakeovers.length > 0 ? seatTakeovers : prev.seatTakeovers
+      };
+    });
   }, []);
 
   const handleChangeThroughputMode = useCallback((mode: 'realtime' | 'cumulative') => {
@@ -267,7 +303,20 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void reloadOverview();
-    const unsubWs = connectOverviewStream(ov => setOverview(ov), setWsConnected);
+    const unsubWs = connectOverviewStream((ov, rev) => {
+      const isStalePreMutationFrame =
+        typeof rev === 'number'
+        && rev <= lastWsRevRef.current
+        && Date.now() - lastTakeoverLocalAtRef.current < 1200;
+      if (typeof rev === 'number' && rev > lastWsRevRef.current) {
+        lastWsRevRef.current = rev;
+      }
+      if (isStalePreMutationFrame) {
+        setOverview(prev => (prev ? { ...prev, trafficSnapshots: ov.trafficSnapshots } : ov));
+        return;
+      }
+      setOverview(ov);
+    }, setWsConnected);
     return () => unsubWs();
   }, [reloadOverview]);
 
@@ -585,7 +634,17 @@ export const App: React.FC = () => {
                   onToast={toast}
                 />
               )}
-              {tab === 'apps' && <AppsCliView data={overview} privacyMode={privacyMode} onReload={reloadOverview} onToast={toast} />}
+              {tab === 'apps' && (
+                <AppsCliView
+                  data={overview}
+                  selectedSeatId={selectedSeatId}
+                  onSelectSeat={setSelectedSeatId}
+                  privacyMode={privacyMode}
+                  onReload={reloadOverview}
+                  onApplyTakeover={applyTakeoverSnapshot}
+                  onToast={toast}
+                />
+              )}
               {tab === 'isolation' && <IsolationView onReloadOverview={reloadOverview} onToast={toast} />}
             </div>
           )}
@@ -602,6 +661,7 @@ export const App: React.FC = () => {
         onChangeThroughputMode={handleChangeThroughputMode}
         maximized={maximized}
         onReload={reloadOverview}
+        onApplyTakeover={applyTakeoverSnapshot}
         onToast={toast}
         onOpenBatch={() => { setTab('nodes'); setShowBatch(true); }}
       />

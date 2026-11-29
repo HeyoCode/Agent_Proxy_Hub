@@ -1784,7 +1784,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.4"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.5"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1805,7 +1805,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.4\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.5\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -2726,6 +2726,21 @@ public class ProxyAndTelemetryTests
         Assert.Equal(DayOfWeek.Thursday, card2.Windows[1].ResetsAt!.Value.DayOfWeek);
         Assert.Equal(12, card2.Windows[1].ResetsAt!.Value.Hour);
         Assert.Contains("4d 20h 后重置", card2.Windows[1].SubDisplay);
+
+        // 3) 跨时区防回归：传入 UTC+0 与 UTC-5 的周六 15:45，结果不得受宿主机本地时区影响
+        foreach (var offset in new[] { TimeSpan.Zero, TimeSpan.FromHours(-5) })
+        {
+            var tzNow = new DateTimeOffset(2026, 11, 28, 15, 45, 0, offset);
+            var tzEntries = new List<UsageLogEntry>
+            {
+                new() { Id = "tz-e1", Timestamp = tzNow.AddHours(-2), AppName = "Antigravity", Model = "gemini-4-hydrogen-high", EffectiveInputTokens = 5_000_000, CostUsd = 4.5, IsPriced = true }
+            };
+            var ovTz = usageSvc.BuildQuotaOverview(docNoAnchor, [], nowOverride: tzNow, entriesOverride: tzEntries, rateLimitsOverride: new Dictionary<string, CodexRateLimitSnapshot>());
+            var cardTz = Assert.Single(ovTz.ActiveAgents, a => a.SeatId == "agy");
+            Assert.Equal(offset, cardTz.Windows[1].ResetsAt!.Value.Offset);
+            Assert.Equal(12, cardTz.Windows[1].ResetsAt!.Value.Hour);
+            Assert.Contains("4d 20h 后重置", cardTz.Windows[1].SubDisplay);
+        }
     }
 
     [Fact]
@@ -3193,6 +3208,38 @@ public class ProxyAndTelemetryTests
         Assert.True(AppInstanceManager.IsInsideManagedInstancesRoot(safeChild, managedRoot));
         Assert.False(AppInstanceManager.IsInsideManagedInstancesRoot(traversal, managedRoot));
         Assert.False(AppInstanceManager.IsInsideManagedInstancesRoot(externalDir, managedRoot));
+    }
+
+    [Fact]
+    public void AppProxyTakeoverService_WindowsInteractiveShellShouldUseEncodedCommandWithoutSemicolons()
+    {
+        string script =
+            "$env:HTTP_PROXY='http://127.0.0.1:17892'; $env:HTTPS_PROXY='http://127.0.0.1:17892'\n" +
+            "Write-Host '直接输入 codex 即可从专属出口通道通信，不影响系统或 Clash。' -ForegroundColor DarkGray";
+
+        var wtPsi = AppProxyTakeoverService.BuildWindowsInteractiveShellStartInfo(
+            script,
+            @"C:\Program Files\PowerShell\7\pwsh.exe",
+            @"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\wt.exe");
+
+        Assert.Equal(@"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\wt.exe", wtPsi.FileName);
+        Assert.True(wtPsi.UseShellExecute);
+        Assert.Contains("-EncodedCommand", wtPsi.ArgumentList);
+        Assert.DoesNotContain("-Command", wtPsi.ArgumentList);
+        // 关键防回归：wt.exe 参数中绝不能出现分号 ';'，否则 Windows Terminal 会将其拆分为多标签并触发 0x80070002
+        Assert.All(wtPsi.ArgumentList, arg => Assert.DoesNotContain(';', arg));
+
+        int idx = wtPsi.ArgumentList.IndexOf("-EncodedCommand");
+        string decoded = Encoding.Unicode.GetString(Convert.FromBase64String(wtPsi.ArgumentList[idx + 1]));
+        Assert.Equal(script, decoded);
+
+        var directPsi = AppProxyTakeoverService.BuildWindowsInteractiveShellStartInfo(
+            script,
+            "powershell.exe",
+            wtAliasPath: null);
+        Assert.Equal("powershell.exe", directPsi.FileName);
+        Assert.Contains("-EncodedCommand", directPsi.ArgumentList);
+        Assert.All(directPsi.ArgumentList, arg => Assert.DoesNotContain(';', arg));
     }
 
     private sealed class DuplexPipeStream : Stream

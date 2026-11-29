@@ -1388,6 +1388,7 @@ public static class HubHostFactory
                 {
                     ok,
                     message,
+                    seat,
                     status,
                     seatTakeovers = takeoverService.InspectAll(doc.Seats)
                 });
@@ -2296,10 +2297,10 @@ public static class HubHostFactory
                     store.Save(doc);
                     string[] highlights =
                     [
-                        "右侧检视栏切换为实时上下文用量微瓶（自动适配 512K / 1M 上限）",
-                        "新增按席位「换号重置统计起点」，原对话续聊也能精准区分新账号累计用量",
-                        "重启 IDE 前自动执行路由连通性与出口国家硬门禁预检，失败绝不误关当前窗口",
-                        "新增全局「零外联隐私总开关」、持久化日志扫描缓存与多平台独立出口只读配额"
+                        "修复 Windows Terminal「专线启动」分号拆标签报 0x80070002 的问题（改用 UTF-16LE Base64 -EncodedCommand）",
+                        "修复右栏「一键接管」并发轮询覆盖与左右席位未联动问题，点击即刻原子更新状态",
+                        "右侧检视栏切换为实时上下文用量微瓶（自动适配 512K / 1M 上限），支持按席位「换号归零」",
+                        "修复 UTC+0 CI 时区测试偏移，并集成重启前国家门禁预检、零外联开关与零依赖 SQLite/Protobuf 遥测"
                     ];
                     return Results.Ok(new { jumped = true, previousVersion = prev, currentVersion = current, highlights });
                 }

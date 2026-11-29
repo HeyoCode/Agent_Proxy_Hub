@@ -6,6 +6,7 @@ import {
   ProjectMetadataDto,
   ProxyNode,
   RecentConnectionEntry,
+  SeatTakeoverStatus,
   api,
   formatBytes,
   formatCompactTokens,
@@ -42,6 +43,7 @@ interface Props {
   onChangeThroughputMode: (mode: 'realtime' | 'cumulative') => void;
   maximized: boolean;
   onReload: () => Promise<void>;
+  onApplyTakeover?: (seatId: string, updatedSeat?: AppSeat, seatTakeovers?: SeatTakeoverStatus[]) => void;
   onToast: (msg: string) => void;
   onOpenBatch: () => void;
 }
@@ -75,11 +77,12 @@ export const RightInspector: React.FC<Props> = ({
   onChangeThroughputMode,
   maximized,
   onReload,
+  onApplyTakeover,
   onToast,
   onOpenBatch
 }) => {
   const [verifying, setVerifying] = useState(false);
-  const [togglingTakeover, setTogglingTakeover] = useState(false);
+  const [togglingSeatId, setTogglingSeatId] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
   const [checkingCountry, setCheckingCountry] = useState(false);
   const [showConnections, setShowConnections] = useState(false);
@@ -242,18 +245,22 @@ export const RightInspector: React.FC<Props> = ({
     onToast(`${seat.name} 防串 IP 熔断锁已${killSwitchEnabled ? '开启' : '关闭'}`);
   }
 
+  const togglingTakeover = Boolean(seat && togglingSeatId === seat.id);
+
   async function handleToggleTakeover() {
-    if (!seat || togglingTakeover) return;
-    setTogglingTakeover(true);
+    if (!seat || togglingSeatId === seat.id) return;
+    const targetSeatId = seat.id;
+    const next = !(takeover?.isTakenOver ?? false);
+    setTogglingSeatId(targetSeatId);
     try {
-      const next = !(takeover?.isTakenOver ?? false);
-      const res = await api.setSeatTakeover(seat.id, next);
+      const res = await api.setSeatTakeover(targetSeatId, next);
+      onApplyTakeover?.(targetSeatId, res.seat, res.seatTakeovers);
       await onReload();
       onToast(res.message);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '接管操作失败');
     } finally {
-      setTogglingTakeover(false);
+      setTogglingSeatId(prev => (prev === targetSeatId ? null : prev));
     }
   }
 
@@ -321,7 +328,7 @@ export const RightInspector: React.FC<Props> = ({
   const totalBytes = (snap?.bytesTx ?? 0) + (snap?.bytesRx ?? 0);
 
   let takeoverDotClass = 'idle';
-  let takeoverHintText = '仅端口监听 · 点击右侧接管应用流量';
+  let takeoverHintText = '仅端口监听 · 点击下方「一键接管」接入流量';
   if (takeover?.isTakenOver) {
     takeoverDotClass = 'ok';
     takeoverHintText = totalBytes === 0 && takeover.isProcessRunning

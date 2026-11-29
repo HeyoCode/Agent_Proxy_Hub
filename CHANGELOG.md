@@ -2,6 +2,17 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v0.8.5] - 2026-11-29
+
+### 🔧 专线启动终端编码修复、右栏一键接管原子同步与 CI 跨时区根治
+- **修复 Windows Terminal「专线启动」报错 `0x80070002` (`AppProxyTakeoverService`)**：将 CLI 席位（ChatGPT/Codex、Claude Code、Gemini CLI 等）交互式终端初始化命令改为多行脚本并通过 UTF-16LE Base64（`-NoExit -NoProfile -EncodedCommand`）传递，彻底解决 `wt.exe` 把未转义分号 `;` 误拆为多个标签页导致找不到文件报错的问题。
+- **修复右栏「一键接管」首次点击状态同步与左右席位联动 (`RightInspector` / `AppsCliView` / `App.tsx` / `HubHostFactory`)**：
+  - `/api/seats/{id}/takeover` 原子返回最新 `seat` 与 `seatTakeovers`，前端点击后 0ms 立即生效并阻断更早发出的在途 HTTP/WebSocket 旧帧回写覆盖；`reloadOverview` 改为并发排队补刷不再静默丢弃。
+  - 「应用接管 & CLI」页面与右侧常驻检视栏实现 `selectedSeatId` 双向联动，点击左侧任意应用卡片即刻同步切换右栏。
+- **根治 GitHub Actions UTC+0 CI 时区测试失败 (`UsageStatsService`)**：全面替换 `UsageStatsService` 内部对 `nowOverride` 的强制 `.ToLocalTime()` 为 `.ToOffset(now.Offset)`（生产环境仍自动使用本机时区），消除 UTC+0 运行器下 `v0.8.1`～`v0.8.4` 连续 4 次 Release 工作流失败的问题，确保 GitHub Releases 恢复自动发布 Windows / macOS 安装包；全套 xUnit 单元测试扩充至 **62 项全绿**（含跨 `UTC+0 / UTC-5 / UTC+8` 时区断言与 `wt.exe` 零分号防回归断言）。
+
+---
+
 ## [v0.8.4] - 2026-11-29
 
 ### 🧠 上下文监控升级、三波架构演进与多平台只读独立出口配额

@@ -764,7 +764,7 @@ export const api = {
   toggleAllSeats: (enabled: boolean) =>
     requestJson<AppSeat[]>('/api/seats/toggle-all', { method: 'POST', body: JSON.stringify({ enabled }) }),
   setSeatTakeover: (id: string, enabled: boolean) =>
-    requestJson<{ ok: boolean; message: string; status: SeatTakeoverStatus; seatTakeovers: SeatTakeoverStatus[] }>(
+    requestJson<{ ok: boolean; message: string; seat?: AppSeat; status: SeatTakeoverStatus; seatTakeovers: SeatTakeoverStatus[] }>(
       `/api/seats/${id}/takeover`,
       { method: 'POST', body: JSON.stringify({ enabled }) }
     ),
@@ -905,7 +905,7 @@ export const api = {
 };
 
 export function connectOverviewStream(
-  onOverview: (data: OverviewResponse) => void,
+  onOverview: (data: OverviewResponse, revision?: number) => void,
   onStatusChange?: (connected: boolean) => void
 ): () => void {
   if (typeof window === 'undefined' || typeof WebSocket === 'undefined') {
@@ -924,9 +924,9 @@ export function connectOverviewStream(
       ws.onopen = () => onStatusChange?.(true);
       ws.onmessage = ev => {
         try {
-          const parsed = JSON.parse(String(ev.data)) as { type?: string; data?: OverviewResponse };
+          const parsed = JSON.parse(String(ev.data)) as { type?: string; revision?: number; data?: OverviewResponse };
           if (parsed?.type === 'overview' && parsed.data) {
-            onOverview(parsed.data);
+            onOverview(parsed.data, parsed.revision);
           }
         } catch { }
       };

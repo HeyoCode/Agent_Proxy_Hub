@@ -93,7 +93,7 @@ public sealed class UsageStatsService
             syncInfo = _lastSync;
         }
 
-        var now = (nowOverride ?? DateTimeOffset.Now).ToLocalTime();
+        var now = nowOverride ?? DateTimeOffset.Now;
         DateTimeOffset? cutoff = range switch
         {
             "today" => new DateTimeOffset(now.Year, now.Month, now.Day, 0, 0, 0, now.Offset),
@@ -104,7 +104,7 @@ public sealed class UsageStatsService
         };
 
         var inRange = cutoff.HasValue
-            ? snapshot.Where(e => e.Timestamp.ToLocalTime() >= cutoff.Value).ToList()
+            ? snapshot.Where(e => e.Timestamp.ToOffset(now.Offset) >= cutoff.Value).ToList()
             : snapshot;
 
         // 统计当前时间范围内各应用的请求角标
@@ -148,7 +148,7 @@ public sealed class UsageStatsService
             heatmapQuery = heatmapQuery.Where(e => e.AppName.Equals(appFilter, StringComparison.OrdinalIgnoreCase));
         if (!string.IsNullOrWhiteSpace(modelFilter) && !modelFilter.Equals("all", StringComparison.OrdinalIgnoreCase))
             heatmapQuery = heatmapQuery.Where(e => e.Model.Equals(modelFilter, StringComparison.OrdinalIgnoreCase));
-        var (heatmapCells, activeDaysLastYear) = BuildYearHeatmap(heatmapQuery, now.Date);
+        var (heatmapCells, activeDaysLastYear) = BuildYearHeatmap(heatmapQuery, now.Date, now.Offset);
 
         // 生成时间轴分桶（当天/24h 按小时，其余按天）
         var timeline = BuildTimeline(range, filtered, now);
@@ -263,7 +263,7 @@ public sealed class UsageStatsService
         if (range == "today")
         {
             int maxHour = Math.Max(0, now.Hour);
-            var byHour = entries.GroupBy(e => e.Timestamp.ToLocalTime().Hour)
+            var byHour = entries.GroupBy(e => e.Timestamp.ToOffset(now.Offset).Hour)
                 .ToDictionary(g => g.Key, g => g.ToList());
 
             for (int h = 0; h <= maxHour; h++)
@@ -279,7 +279,7 @@ public sealed class UsageStatsService
             var startHour = new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, 0, 0, now.Offset).AddHours(-23);
             var byKey = entries.GroupBy(e =>
             {
-                var lt = e.Timestamp.ToLocalTime();
+                var lt = e.Timestamp.ToOffset(now.Offset);
                 return new DateTimeOffset(lt.Year, lt.Month, lt.Day, lt.Hour, 0, 0, lt.Offset);
             }).ToDictionary(g => g.Key, g => g.ToList());
 
@@ -294,12 +294,12 @@ public sealed class UsageStatsService
 
         int days = range == "7d" ? 7 : 30;
         var todayDate = now.Date;
-        var byDay = entries.GroupBy(e => e.Timestamp.ToLocalTime().Date)
+        var byDay = entries.GroupBy(e => e.Timestamp.ToOffset(now.Offset).Date)
             .ToDictionary(g => g.Key, g => g.ToList());
 
         if (range == "all" && entries.Count > 0)
         {
-            var minDate = entries.Min(e => e.Timestamp.ToLocalTime().Date);
+            var minDate = entries.Min(e => e.Timestamp.ToOffset(now.Offset).Date);
             days = Math.Clamp((todayDate - minDate).Days + 1, 7, 60);
         }
 
@@ -337,11 +337,12 @@ public sealed class UsageStatsService
 
     private static (List<DailyHeatmapCell> Cells, int ActiveDays) BuildYearHeatmap(
         IEnumerable<UsageLogEntry> entries,
-        DateTime todayDate)
+        DateTime todayDate,
+        TimeSpan offset)
     {
         var startDate = todayDate.AddDays(-364);
         var byDay = entries
-            .GroupBy(e => e.Timestamp.ToLocalTime().Date)
+            .GroupBy(e => e.Timestamp.ToOffset(offset).Date)
             .ToDictionary(
                 g => g.Key,
                 g => (
@@ -497,7 +498,8 @@ public sealed class UsageStatsService
         }
 
         var rateLimits = rateLimitsOverride ?? _scanner.GetLatestCodexRateLimits();
-        var now = (nowOverride ?? DateTimeOffset.Now).ToLocalTime();
+        // 保留 nowOverride 自带时区偏移（生产环境为本机时区），避免在 UTC+0 CI 环境下强转本地时区导致周重置锚点偏差
+        var now = nowOverride ?? DateTimeOffset.Now;
         var quotaCfg = doc.QuotaSettings ?? new QuotaBudgetSettings();
         int warnPct = Math.Clamp(quotaCfg.WarnPercent, 10, 98);
         int criticalPct = Math.Clamp(quotaCfg.CriticalPercent, warnPct + 1, 99);
@@ -506,9 +508,9 @@ public sealed class UsageStatsService
         var monthStart = new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, now.Offset);
         var weekAgo = now.AddDays(-7);
 
-        var todayEntries = snapshot.Where(e => e.Timestamp.ToLocalTime() >= todayStart).ToList();
-        var monthEntries = snapshot.Where(e => e.Timestamp.ToLocalTime() >= monthStart).ToList();
-        var weekEntries = snapshot.Where(e => e.Timestamp.ToLocalTime() >= weekAgo).ToList();
+        var todayEntries = snapshot.Where(e => e.Timestamp.ToOffset(now.Offset) >= todayStart).ToList();
+        var monthEntries = snapshot.Where(e => e.Timestamp.ToOffset(now.Offset) >= monthStart).ToList();
+        var weekEntries = snapshot.Where(e => e.Timestamp.ToOffset(now.Offset) >= weekAgo).ToList();
 
         double dailySpent = Math.Round(todayEntries.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
         double monthlySpent = Math.Round(monthEntries.Where(e => e.IsPriced && e.CostUsd.HasValue).Sum(e => e.CostUsd!.Value), 4);
@@ -531,7 +533,7 @@ public sealed class UsageStatsService
         double burnRate = 0;
         if (todayEntries.Count > 0 && dailySpent > 0)
         {
-            var firstTs = todayEntries.Min(e => e.Timestamp.ToLocalTime());
+            var firstTs = todayEntries.Min(e => e.Timestamp.ToOffset(now.Offset));
             double activeHours = Math.Max(0.25, (now - firstTs).TotalHours);
             burnRate = Math.Round(dailySpent / activeHours, 2);
         }
@@ -653,12 +655,12 @@ public sealed class UsageStatsService
                 sourceKind = "local_estimate";
                 var blockCutoff = now.AddHours(-5);
                 var blockEntries = FilterEntriesForSeat(snapshot, seat)
-                    .Where(e => e.Timestamp.ToLocalTime() >= blockCutoff)
+                    .Where(e => e.Timestamp.ToOffset(now.Offset) >= blockCutoff)
                     .ToList();
 
                 long blockTokens = blockEntries.Sum(e => e.TotalTokens);
                 DateTimeOffset? resetsAt = blockEntries.Count > 0
-                    ? blockEntries.Min(e => e.Timestamp.ToLocalTime()).AddHours(5)
+                    ? blockEntries.Min(e => e.Timestamp.ToOffset(now.Offset)).AddHours(5)
                     : null;
 
                 windows.Add(new QuotaWindowDto
@@ -934,7 +936,7 @@ public sealed class UsageStatsService
             }
 
             var list = FilterEntriesForSeat(allEntries, seat)
-                .Where(e => e.Timestamp.ToLocalTime() >= start)
+                .Where(e => e.Timestamp.ToOffset(now.Offset) >= start)
                 .ToList();
 
             double cost = Math.Round(list.Where(x => x.IsPriced && x.CostUsd.HasValue).Sum(x => x.CostUsd!.Value), 4);
@@ -942,7 +944,7 @@ public sealed class UsageStatsService
 
             if (windowMins != 1440 && windowMins != 43200 && windowMins != 10080 && list.Count > 0)
             {
-                resetAt = list.Min(x => x.Timestamp.ToLocalTime()).AddMinutes(windowMins);
+                resetAt = list.Min(x => x.Timestamp.ToOffset(now.Offset)).AddMinutes(windowMins);
             }
 
             double? pct = null;

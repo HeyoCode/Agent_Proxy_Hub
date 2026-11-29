@@ -463,16 +463,22 @@ public sealed class AppProxyTakeoverService
             string safeProfileDir = EscapePwshSingleQuoted(profileDir ?? string.Empty);
             string profileEnvCmd = string.IsNullOrWhiteSpace(profileDir)
                 ? string.Empty
-                : $"$env:CLAUDE_CONFIG_DIR='{safeProfileDir}'; $env:CODEX_HOME='{safeProfileDir}'; $env:GEMINI_CLI_HOME='{safeProfileDir}'; $env:XDG_CONFIG_HOME='{safeProfileDir}'; ";
+                : $"$env:CLAUDE_CONFIG_DIR='{safeProfileDir}'\n$env:CODEX_HOME='{safeProfileDir}'\n$env:GEMINI_CLI_HOME='{safeProfileDir}'\n$env:XDG_CONFIG_HOME='{safeProfileDir}'\n";
             string cdCmd = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
-                ? $"Set-Location '{EscapePwshSingleQuoted(workingDirectory)}'; "
+                ? $"Set-Location -LiteralPath '{EscapePwshSingleQuoted(workingDirectory)}'\n"
                 : string.Empty;
 
+            // 使用多行脚本并通过 UTF-16LE Base64 (-EncodedCommand) 传递给 PowerShell，
+            // 彻底规避 Windows Terminal (wt.exe) 把分号 ';' 误拆为多个标签页导致 0x80070002 报错的问题
             string initCmd =
+                $"$Host.UI.RawUI.WindowTitle = 'Agent Proxy Hub · {EscapePwshSingleQuoted(bannerTitle)} (:{seat.LocalPort})'\n" +
                 cdCmd +
-                $"$env:HTTP_PROXY='{EscapePwshSingleQuoted(proxyHttp)}'; $env:HTTPS_PROXY='{EscapePwshSingleQuoted(proxyHttp)}'; $env:ALL_PROXY='{EscapePwshSingleQuoted(proxySocks)}'; $env:NO_PROXY='{EscapePwshSingleQuoted(noProxy)}'; " +
+                $"$env:HTTP_PROXY='{EscapePwshSingleQuoted(proxyHttp)}'\n" +
+                $"$env:HTTPS_PROXY='{EscapePwshSingleQuoted(proxyHttp)}'\n" +
+                $"$env:ALL_PROXY='{EscapePwshSingleQuoted(proxySocks)}'\n" +
+                $"$env:NO_PROXY='{EscapePwshSingleQuoted(noProxy)}'\n" +
                 profileEnvCmd +
-                $"Write-Host '[Agent Proxy Hub] {EscapePwshSingleQuoted(bannerTitle)} 独立专线已挂载 -> {EscapePwshSingleQuoted(proxyHttp)}' -ForegroundColor Cyan; " +
+                $"Write-Host '[Agent Proxy Hub] {EscapePwshSingleQuoted(bannerTitle)} 独立专线已挂载 -> {EscapePwshSingleQuoted(proxyHttp)}' -ForegroundColor Cyan\n" +
                 $"Write-Host '直接输入 {EscapePwshSingleQuoted(cliHint)} 即可从专属出口通道通信，不影响系统或 Clash。' -ForegroundColor DarkGray";
 
             StartWindowsInteractiveShell(initCmd);
@@ -1382,6 +1388,37 @@ public sealed class AppProxyTakeoverService
         return "powershell.exe";
     }
 
+    /// <summary>
+    /// 构造 Windows 交互式终端启动参数（PowerShell 脚本使用 UTF-16LE Base64 -EncodedCommand，
+    /// 避免 wt.exe 把未转义分号拆分为多标签页或出现引号/中文编码异常）
+    /// </summary>
+    public static ProcessStartInfo BuildWindowsInteractiveShellStartInfo(
+        string initCmd,
+        string psExe,
+        string? wtAliasPath = null)
+    {
+        string encodedCmd = Convert.ToBase64String(Encoding.Unicode.GetBytes(initCmd ?? string.Empty));
+        if (!string.IsNullOrWhiteSpace(wtAliasPath))
+        {
+            var wtPsi = new ProcessStartInfo(wtAliasPath) { UseShellExecute = true };
+            wtPsi.ArgumentList.Add("-w");
+            wtPsi.ArgumentList.Add("new");
+            wtPsi.ArgumentList.Add(psExe);
+            wtPsi.ArgumentList.Add("-NoExit");
+            wtPsi.ArgumentList.Add("-NoProfile");
+            wtPsi.ArgumentList.Add("-EncodedCommand");
+            wtPsi.ArgumentList.Add(encodedCmd);
+            return wtPsi;
+        }
+
+        var termPsi = new ProcessStartInfo(psExe) { UseShellExecute = true };
+        termPsi.ArgumentList.Add("-NoExit");
+        termPsi.ArgumentList.Add("-NoProfile");
+        termPsi.ArgumentList.Add("-EncodedCommand");
+        termPsi.ArgumentList.Add(encodedCmd);
+        return termPsi;
+    }
+
     private static void StartWindowsInteractiveShell(string initCmd)
     {
         string psExe = ResolveWindowsPowerShellExe();
@@ -1391,14 +1428,7 @@ public sealed class AppProxyTakeoverService
         {
             try
             {
-                var wtPsi = new ProcessStartInfo(wtAlias) { UseShellExecute = true };
-                wtPsi.ArgumentList.Add("-w");
-                wtPsi.ArgumentList.Add("new");
-                wtPsi.ArgumentList.Add(psExe);
-                wtPsi.ArgumentList.Add("-NoExit");
-                wtPsi.ArgumentList.Add("-NoProfile");
-                wtPsi.ArgumentList.Add("-Command");
-                wtPsi.ArgumentList.Add(initCmd);
+                var wtPsi = BuildWindowsInteractiveShellStartInfo(initCmd, psExe, wtAlias);
                 Process.Start(wtPsi);
                 return;
             }
@@ -1408,11 +1438,7 @@ public sealed class AppProxyTakeoverService
             }
         }
 
-        var termPsi = new ProcessStartInfo(psExe) { UseShellExecute = true };
-        termPsi.ArgumentList.Add("-NoExit");
-        termPsi.ArgumentList.Add("-NoProfile");
-        termPsi.ArgumentList.Add("-Command");
-        termPsi.ArgumentList.Add(initCmd);
+        var termPsi = BuildWindowsInteractiveShellStartInfo(initCmd, psExe, wtAliasPath: null);
         Process.Start(termPsi);
     }
 

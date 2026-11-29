@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { OverviewResponse, api, formatBytes } from '../api';
+import { AppSeat, OverviewResponse, SeatTakeoverStatus, api, formatBytes } from '../api';
 import {
   CheckTinyIcon,
   CopyIcon,
@@ -15,17 +15,40 @@ import { maskIp } from '../privacy';
 
 interface Props {
   data: OverviewResponse;
+  selectedSeatId?: string;
+  onSelectSeat?: (seatId: string) => void;
   privacyMode?: boolean;
   onReload: () => Promise<void>;
+  onApplyTakeover?: (seatId: string, updatedSeat?: AppSeat, seatTakeovers?: SeatTakeoverStatus[]) => void;
   onToast: (msg: string) => void;
 }
 
-export const AppsCliView: React.FC<Props> = ({ data, privacyMode = false, onReload, onToast }) => {
+export const AppsCliView: React.FC<Props> = ({
+  data,
+  selectedSeatId,
+  onSelectSeat,
+  privacyMode = false,
+  onReload,
+  onApplyTakeover,
+  onToast
+}) => {
   const [cliTab, setCliTab] = useState<'ps' | 'zsh' | 'ssh' | 'claude' | 'agy'>(data.os === 'mac' ? 'zsh' : 'ps');
   const [sshHost, setSshHost] = useState('dev@your-remote-server');
   const [copied, setCopied] = useState(false);
   const [busySeat, setBusySeat] = useState<string | null>(null);
-  const [focusedSeatId, setFocusedSeatId] = useState<string>(data.seats[0]?.id ?? 'claude');
+  const [focusedSeatId, setFocusedSeatId] = useState<string>(selectedSeatId ?? data.seats[0]?.id ?? 'claude');
+
+  // 与右侧常驻检视栏双向同步当前选中席位，避免在左页点击 ChatGPT 后右栏仍指向其他应用
+  useEffect(() => {
+    if (selectedSeatId && data.seats.some(s => s.id === selectedSeatId)) {
+      setFocusedSeatId(selectedSeatId);
+    }
+  }, [selectedSeatId, data.seats]);
+
+  function focusSeat(seatId: string) {
+    setFocusedSeatId(seatId);
+    onSelectSeat?.(seatId);
+  }
   const [appSearch, setAppSearch] = useState('');
   const [appFilter, setAppFilter] = useState<'all' | 'active'>('all');
   const [showHidden, setShowHidden] = useState(false);
@@ -105,9 +128,11 @@ export const AppsCliView: React.FC<Props> = ({ data, privacyMode = false, onRelo
   }
 
   async function handleToggleTakeover(seatId: string, enable: boolean) {
+    focusSeat(seatId);
     setBusySeat(seatId);
     try {
       const res = await api.setSeatTakeover(seatId, enable);
+      onApplyTakeover?.(seatId, res.seat, res.seatTakeovers);
       await onReload();
       onToast(res.message);
     } catch (err) {
@@ -275,7 +300,7 @@ export const AppsCliView: React.FC<Props> = ({ data, privacyMode = false, onRelo
             return (
               <div
                 key={seat.id}
-                onClick={() => setFocusedSeatId(seat.id)}
+                onClick={() => focusSeat(seat.id)}
                 style={{
                   background: 'var(--bg-subtle)',
                   borderRadius: 12,
