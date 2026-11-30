@@ -1,0 +1,352 @@
+//! REST API 请求与查询参数 DTO 定义（与前端 TypeScript 字段 100% 一致）。
+
+use aph_core::ProxyProtocol;
+use serde::Deserialize;
+use std::collections::HashMap;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualNodeRequest {
+    pub protocol: ProxyProtocol,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub group: String,
+    pub host: String,
+    pub port: i32,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub allow_insecure: bool,
+    #[serde(default)]
+    pub extra: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionFetchRequest {
+    pub url: String,
+    #[serde(default)]
+    pub default_group: Option<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionUpsertRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub auto_refresh_hours: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPreviewRequest {
+    #[serde(default)]
+    pub raw_text: String,
+    #[serde(default = "default_socks5")]
+    pub default_protocol: ProxyProtocol,
+    #[serde(default)]
+    pub default_group: String,
+}
+
+fn default_socks5() -> ProxyProtocol {
+    ProxyProtocol::SOCKS5
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatUpdateRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub bound_node_id: Option<String>,
+    #[serde(default)]
+    pub relay_node_id: Option<String>,
+    #[serde(default)]
+    pub local_port: Option<i32>,
+    #[serde(default)]
+    pub kill_switch_enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_same_group_failover: Option<bool>,
+    #[serde(default)]
+    pub expected_country_code: Option<String>,
+    #[serde(default)]
+    pub custom_no_proxy: Option<String>,
+    #[serde(default)]
+    pub custom_executable_path: Option<String>,
+    #[serde(default)]
+    pub acknowledge_drift: Option<bool>,
+    #[serde(default)]
+    pub is_hidden: Option<bool>,
+    #[serde(default)]
+    pub is_pinned: Option<bool>,
+    #[serde(default)]
+    pub sort_order: Option<i32>,
+    #[serde(default)]
+    pub fallback_node_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderSeatsRequest {
+    #[serde(default)]
+    pub ordered_seat_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInstanceRequest {
+    pub base_seat_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub profile_dir: Option<String>,
+    #[serde(default)]
+    pub bound_node_id: Option<String>,
+    #[serde(default)]
+    pub extra_args: Option<String>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInstanceRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub bound_node_id: Option<String>,
+    #[serde(default)]
+    pub kill_switch_enabled: Option<bool>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub extra_args: Option<String>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreferencesUpdateRequest {
+    #[serde(default)]
+    pub close_action: Option<String>,
+    #[serde(default)]
+    pub tray_left_click_action: Option<String>,
+    #[serde(default)]
+    pub mini_card_enabled: Option<bool>,
+    #[serde(default)]
+    pub mini_card_x: Option<i32>,
+    #[serde(default)]
+    pub mini_card_y: Option<i32>,
+    #[serde(default)]
+    pub web_dav_url: Option<String>,
+    #[serde(default)]
+    pub web_dav_username: Option<String>,
+    #[serde(default)]
+    pub web_dav_password: Option<String>,
+    #[serde(default)]
+    pub web_dav_sync_passphrase: Option<String>,
+    #[serde(default)]
+    pub seat_sort_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingBoxImportRequest {
+    pub local_path: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavActionRequest {
+    #[serde(default)]
+    pub web_dav_url: Option<String>,
+    #[serde(default)]
+    pub web_dav_username: Option<String>,
+    #[serde(default)]
+    pub web_dav_password: Option<String>,
+    #[serde(default)]
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleAllSeatsRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatTakeoverRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SingBoxInstallRequest {
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingBoxPathRequest {
+    #[serde(default)]
+    pub binary_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IsolationUpdateRequest {
+    #[serde(default)]
+    pub locked_physical_nic_id: Option<String>,
+    #[serde(default)]
+    pub auto_bypass_virtual_nics: Option<bool>,
+    #[serde(default)]
+    pub tls_sni_recovery_enabled: Option<bool>,
+    #[serde(default)]
+    pub force_remote_dns: Option<bool>,
+    #[serde(default)]
+    pub direct_physical_doh_enabled: Option<bool>,
+    #[serde(default)]
+    pub doh_server_ip: Option<String>,
+    #[serde(default)]
+    pub global_kill_switch: Option<bool>,
+    #[serde(default)]
+    pub enable_ipv6: Option<bool>,
+    #[serde(default)]
+    pub auto_health_check_enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_health_check_minutes: Option<i32>,
+    #[serde(default)]
+    pub inject_web_rtc_guard: Option<bool>,
+    #[serde(default)]
+    pub align_exit_timezone_on_launch: Option<bool>,
+    #[serde(default)]
+    pub external_network_enabled: Option<bool>,
+    #[serde(default)]
+    pub ipqs_api_key: Option<String>,
+    #[serde(default)]
+    pub ip_api_is_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PricingUpsertRequest {
+    pub pattern: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub input_per_million: f64,
+    #[serde(default)]
+    pub output_per_million: f64,
+    #[serde(default)]
+    pub cache_read_per_million: f64,
+    #[serde(default)]
+    pub cache_write_per_million: f64,
+}
+
+// ==================== 查询参数结构 ====================
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceQuery {
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveNodesQuery {
+    #[serde(default)]
+    pub remove_nodes: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupDirQuery {
+    #[serde(default)]
+    pub cleanup_dir: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardQuery {
+    #[serde(default)]
+    pub range: Option<String>,
+    #[serde(default)]
+    pub app_filter: Option<String>,
+    #[serde(default)]
+    pub model_filter: Option<String>,
+    #[serde(default)]
+    pub page: Option<i32>,
+    #[serde(default)]
+    pub page_size: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LogsQuery {
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub keyword: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckQuery {
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearQuery {
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyUrlQuery {
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetUrlQuery {
+    #[serde(default)]
+    pub target_url: Option<String>,
+}

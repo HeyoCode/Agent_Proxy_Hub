@@ -15,7 +15,9 @@ const TRAY_SEAT_TITLES: Record<string, string> = {
 export const TrayQuickPanel: React.FC = () => {
   const rootRef = useRef<HTMLDivElement>(null);
   const inFlightRef = useRef(false);
-  const [visible, setVisible] = useState<boolean>(() => !isDesktopShell());
+  const [visible, setVisible] = useState<boolean>(
+    () => !isDesktopShell() || new URLSearchParams(window.location.search).get('shown') === '1'
+  );
   const [privacyMode, setPrivacyMode] = useState<boolean>(() => loadPrivacyMode());
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [busySeatId, setBusySeatId] = useState<string | null>(null);

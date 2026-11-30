@@ -1,0 +1,16 @@
+[package]
+name = "aph-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aph"
+path = "src/main.rs"
+
+[dependencies]
+aph-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true

@@ -1,0 +1,950 @@
+//! 节点物理直连验真器（NodeHealthChecker）：
+//! - 并行测试落地出口 IP 与 Claude / ChatGPT / Antigravity TLS RTT（6s 硬超时）
+//! - 后台低并发静默巡检（并发上限 3）
+//! - 经由本地席位监听端口 (127.0.0.1:localPort) 发起全链路实流验真，识别 Cloudflare 403/503/cf-mitigated 盾
+//! - 启动前出口国家硬门禁校验 (Country Guard)
+
+use aph_core::{
+    utc_now_fixed, AppSeat, CountryCheckRecord, HubEventLogger, IsolationSettings,
+    ProjectMetadata, ProxyNode, ProxyProtocol, TunnelVerificationResult,
+};
+use chrono::Local;
+use reqwest::header::{SERVER, USER_AGENT};
+use reqwest::{Client, Proxy};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsConnector;
+
+use crate::upstream::UpstreamConnector;
+
+#[derive(Debug, Clone)]
+pub struct ExitProbeResult {
+    pub ok: bool,
+    pub ip: Option<String>,
+    pub loc: Option<String>,
+    pub elapsed_ms: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SilentPatrolSummary {
+    pub checked_count: i32,
+    pub online_count: i32,
+    pub offline_count: i32,
+}
+
+pub struct NodeHealthChecker {
+    connector: Arc<UpstreamConnector>,
+    country_history: Mutex<HashMap<String, Vec<CountryCheckRecord>>>,
+    tls_config: Arc<ClientConfig>,
+}
+
+impl NodeHealthChecker {
+    pub fn new(connector: Arc<UpstreamConnector>) -> Self {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Self {
+            connector,
+            country_history: Mutex::new(HashMap::new()),
+            tls_config: Arc::new(tls_config),
+        }
+    }
+
+    pub fn get_country_check_history(&self, seat_id: &str) -> Vec<CountryCheckRecord> {
+        let Ok(guard) = self.country_history.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(seat_id))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn append_country_history(&self, seat_id: &str, record: CountryCheckRecord) {
+        let Ok(mut guard) = self.country_history.lock() else {
+            return;
+        };
+        let key = guard
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(seat_id))
+            .cloned()
+            .unwrap_or_else(|| seat_id.to_string());
+        let list = guard.entry(key).or_default();
+        list.insert(0, record);
+        if list.len() > 12 {
+            list.truncate(12);
+        }
+    }
+
+    /// 席位启动前出口国家硬门禁校验 (Country Guard)
+    pub async fn check_seat_country_guard(
+        &self,
+        seat: &AppSeat,
+        bound_node: Option<&ProxyNode>,
+        settings: &IsolationSettings,
+        relay_node: Option<&ProxyNode>,
+    ) -> CountryCheckRecord {
+        let expected = seat
+            .expected_country_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_uppercase());
+
+        if let Some(bn) = bound_node {
+            if bn.allow_insecure && !bn.insecure_approved {
+                let rec = CountryCheckRecord {
+                    timestamp: Local::now().fixed_offset(),
+                    seat_id: seat.id.clone(),
+                    expected_country: expected,
+                    observed_country: None,
+                    exit_ip: "—".to_string(),
+                    latency_ms: None,
+                    passed: false,
+                    reason: format!(
+                        "出口拦截：{} 声明跳过 TLS 证书校验且尚未获得批准，请先在线路池点击「批准风险」",
+                        bn.name
+                    ),
+                };
+                self.append_country_history(&seat.id, rec.clone());
+                return rec;
+            }
+        }
+
+        let has_relay = relay_node
+            .zip(bound_node)
+            .is_some_and(|(r, b)| r.id != b.id);
+        if has_relay {
+            if let Some(rn) = relay_node {
+                if rn.allow_insecure && !rn.insecure_approved {
+                    let rec = CountryCheckRecord {
+                        timestamp: Local::now().fixed_offset(),
+                        seat_id: seat.id.clone(),
+                        expected_country: expected,
+                        observed_country: None,
+                        exit_ip: "—".to_string(),
+                        latency_ms: None,
+                        passed: false,
+                        reason: format!(
+                            "出口拦截：前置中转「{}」声明跳过 TLS 证书校验且尚未获得批准，请先批准风险",
+                            rn.name
+                        ),
+                    };
+                    self.append_country_history(&seat.id, rec.clone());
+                    return rec;
+                }
+            }
+        }
+
+        if let Some(bn) = bound_node {
+            if !settings.enable_ipv6 && UpstreamConnector::is_ipv6_literal(&bn.host) {
+                let rec = CountryCheckRecord {
+                    timestamp: Local::now().fixed_offset(),
+                    seat_id: seat.id.clone(),
+                    expected_country: expected,
+                    observed_country: None,
+                    exit_ip: "—".to_string(),
+                    latency_ms: None,
+                    passed: false,
+                    reason: "出口国家核验失败：IPv6 开关处于关闭状态，无法拨通当前 IPv6 绑定线路"
+                        .to_string(),
+                };
+                self.append_country_history(&seat.id, rec.clone());
+                return rec;
+            }
+        }
+
+        let sw = Instant::now();
+        let mut exit_ip: Option<String> = None;
+        let mut observed_loc: Option<String> = None;
+        let mut latency_ms: Option<i32> = None;
+
+        if seat.enabled && seat.local_port > 0 {
+            if let Ok(http) = build_local_seat_client(seat.local_port, has_relay) {
+                let (ip, loc, lat) = probe_exit_ip_via_local_proxy(&http).await;
+                exit_ip = ip;
+                observed_loc = loc;
+                latency_ms = lat;
+            }
+        } else if has_relay {
+            if let (Some(rn), Some(bn)) = (relay_node, bound_node) {
+                let res = self.probe_exit_ip_via_chain(rn, bn, settings).await;
+                exit_ip = res.ip;
+                observed_loc = res.loc;
+                latency_ms = (res.elapsed_ms > 0).then_some(res.elapsed_ms);
+            }
+        } else if let Some(bn) = bound_node {
+            let res = self.probe_exit_ip_via_node(bn, settings).await;
+            exit_ip = res.ip;
+            observed_loc = res.loc;
+            latency_ms = (res.elapsed_ms > 0).then_some(res.elapsed_ms);
+        }
+
+        let elapsed = sw.elapsed().as_millis().max(1) as i32;
+        let norm_loc = observed_loc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_uppercase());
+
+        let (passed, reason) = match (exit_ip.as_deref(), norm_loc.as_deref()) {
+            (Some(ip), Some(loc)) if !ip.is_empty() => {
+                if let Some(ref exp) = expected {
+                    if !loc.eq_ignore_ascii_case(exp) {
+                        (
+                            false,
+                            format!(
+                                "出口国家门禁阻断：预期 {exp}，实测 {loc}（出口 IP {ip}），已禁止启动防止风控"
+                            ),
+                        )
+                    } else {
+                        (
+                            true,
+                            format!(
+                                "出口国家门禁通过：{loc} 符合预期（{ip} · {} ms）",
+                                latency_ms.unwrap_or(elapsed)
+                            ),
+                        )
+                    }
+                } else {
+                    (
+                        true,
+                        format!(
+                            "当前出口地区：{loc}（{ip} · {} ms）",
+                            latency_ms.unwrap_or(elapsed)
+                        ),
+                    )
+                }
+            }
+            _ => (
+                false,
+                match expected.as_deref() {
+                    Some(exp) => format!(
+                        "出口国家门禁阻断：无法获取 {} 实时出口地区（预期 {exp}），已拒绝启动以防回退直连",
+                        seat.name
+                    ),
+                    None => format!(
+                        "未能识别 {} 出口地区（节点可能离线或无法访问 Cloudflare Trace）",
+                        seat.name
+                    ),
+                },
+            ),
+        };
+
+        let record = CountryCheckRecord {
+            timestamp: Local::now().fixed_offset(),
+            seat_id: seat.id.clone(),
+            expected_country: expected,
+            observed_country: norm_loc,
+            exit_ip: exit_ip.unwrap_or_else(|| "—".to_string()),
+            latency_ms: Some(latency_ms.unwrap_or(elapsed)),
+            passed,
+            reason: reason.clone(),
+        };
+
+        self.append_country_history(&seat.id, record.clone());
+        if passed {
+            HubEventLogger::default_logger().info("GUARD", format!("{} {reason}", seat.name));
+        } else {
+            HubEventLogger::default_logger().warn("GUARD", format!("{} {reason}", seat.name));
+        }
+        record
+    }
+
+    /// 单个节点直连验真（6s 硬超时，并发探测出口 IP 与三大 AI TLS 端点）
+    pub async fn verify_node(
+        &self,
+        node: &mut ProxyNode,
+        settings: &IsolationSettings,
+    ) -> ProxyNode {
+        if node.allow_insecure && !node.insecure_approved {
+            node.status = "unverified".to_string();
+            node.latency_ms = None;
+            node.exit_ip = "—".to_string();
+            node.isp_summary =
+                "该节点声明跳过 TLS 证书校验，请先点击「批准风险」后再验真或绑定".to_string();
+            node.ai_reachability = vec!["待批准风险".to_string()];
+            node.last_checked_at = Some(utc_now_fixed());
+            return node.clone();
+        }
+
+        if !settings.enable_ipv6 && UpstreamConnector::is_ipv6_literal(&node.host) {
+            node.status = "offline".to_string();
+            node.latency_ms = None;
+            node.exit_ip = "—".to_string();
+            node.isp_summary = "IPv6 开关已关闭，请开启后验真".to_string();
+            node.ai_reachability = vec!["IPv6 已禁用".to_string()];
+            node.last_checked_at = Some(utc_now_fixed());
+            return node.clone();
+        }
+
+        if node.requires_sidecar_engine() {
+            if let Some(sidecar) = self.connector.sidecar() {
+                if !sidecar.get_status().installed {
+                    node.status = "offline".to_string();
+                    node.latency_ms = None;
+                    node.exit_ip = "—".to_string();
+                    node.isp_summary = "需先在「网卡隔离」页一键安装 sing-box 扩展内核".to_string();
+                    node.ai_reachability = vec!["缺少扩展内核".to_string()];
+                    node.last_checked_at = Some(utc_now_fixed());
+                    return node.clone();
+                }
+            }
+        }
+
+        let probe_fut = async {
+            let (exit_res, claude_res, gpt_res, agy_res) = tokio::join!(
+                self.probe_exit_ip_via_node(node, settings),
+                self.probe_tls_endpoint(node, "api.anthropic.com", 443, settings),
+                self.probe_tls_endpoint(node, "chatgpt.com", 443, settings),
+                self.probe_tls_endpoint(node, "generativelanguage.googleapis.com", 443, settings),
+            );
+            (exit_res, claude_res, gpt_res, agy_res)
+        };
+
+        match tokio::time::timeout(Duration::from_secs(6), probe_fut).await {
+            Ok((exit_res, claude_res, gpt_res, agy_res)) => {
+                let ai_checks = vec![
+                    if claude_res.0 {
+                        format!("Claude {}ms", claude_res.1)
+                    } else {
+                        "Claude ✕".to_string()
+                    },
+                    if gpt_res.0 {
+                        format!("ChatGPT {}ms", gpt_res.1)
+                    } else {
+                        "ChatGPT ✕".to_string()
+                    },
+                    if agy_res.0 {
+                        format!("AGY {}ms", agy_res.1)
+                    } else {
+                        "AGY ✕".to_string()
+                    },
+                ];
+
+                let mut latencies = Vec::new();
+                if claude_res.0 {
+                    latencies.push(claude_res.1);
+                }
+                if gpt_res.0 {
+                    latencies.push(gpt_res.1);
+                }
+                if agy_res.0 {
+                    latencies.push(agy_res.1);
+                }
+                if exit_res.ok && exit_res.elapsed_ms > 0 {
+                    latencies.push(exit_res.elapsed_ms);
+                }
+
+                let any_ok = claude_res.0 || gpt_res.0 || agy_res.0 || exit_res.ip.is_some();
+                node.status = if any_ok { "online" } else { "offline" }.to_string();
+                node.latency_ms = latencies.into_iter().min().map(|m| m.max(1));
+                node.exit_ip = exit_res
+                    .ip
+                    .unwrap_or_else(|| if any_ok { node.host.clone() } else { "—".to_string() });
+                node.isp_summary = build_summary(any_ok, exit_res.loc.as_deref(), Some(node));
+                node.ai_reachability = if any_ok {
+                    ai_checks
+                } else {
+                    vec!["连接超时".to_string()]
+                };
+                node.last_checked_at = Some(utc_now_fixed());
+            }
+            Err(_) => {
+                node.status = "offline".to_string();
+                node.latency_ms = None;
+                node.exit_ip = "—".to_string();
+                node.isp_summary = build_summary(false, None, Some(node));
+                node.ai_reachability = vec!["连接超时".to_string()];
+                node.last_checked_at = Some(utc_now_fixed());
+            }
+        }
+
+        node.clone()
+    }
+
+    /// 后台静默低并发巡检（并发上限 3）
+    pub async fn run_silent_patrol(
+        self: &Arc<Self>,
+        target_nodes: Vec<ProxyNode>,
+        settings: &IsolationSettings,
+        locked_nic_name: Option<&str>,
+    ) -> (SilentPatrolSummary, Vec<ProxyNode>) {
+        let candidates: Vec<ProxyNode> = target_nodes
+            .into_iter()
+            .filter(|n| {
+                n.protocol != ProxyProtocol::DIRECT_PHYSICAL
+                    && n.enabled
+                    && (!n.allow_insecure || n.insecure_approved)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return (
+                SilentPatrolSummary {
+                    checked_count: 0,
+                    online_count: 0,
+                    offline_count: 0,
+                },
+                Vec::new(),
+            );
+        }
+
+        let l2_targets: Vec<ProxyNode> = candidates
+            .iter()
+            .filter(|n| n.requires_sidecar_engine())
+            .cloned()
+            .collect();
+        let l2_ids: Vec<String> = l2_targets.iter().map(|n| n.id.clone()).collect();
+        let mut sidecar_prepared = false;
+        if !l2_targets.is_empty() {
+            if let Some(sidecar) = self.connector.sidecar() {
+                if sidecar.get_status().installed {
+                    sidecar_prepared = sidecar
+                        .ensure_ephemeral_nodes_ready(&l2_targets, locked_nic_name, settings, None)
+                        .is_ok();
+                }
+            }
+        }
+
+        let gate = Arc::new(Semaphore::new(3));
+        let mut handles = Vec::with_capacity(candidates.len());
+        for mut node in candidates {
+            let checker = Arc::clone(self);
+            let sem = Arc::clone(&gate);
+            let iso = settings.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                Some(checker.verify_node(&mut node, &iso).await)
+            }));
+        }
+
+        let mut updated = Vec::new();
+        let mut online = 0i32;
+        let mut offline = 0i32;
+        for h in handles {
+            if let Ok(Some(n)) = h.await {
+                if n.status == "online" {
+                    online += 1;
+                } else {
+                    offline += 1;
+                }
+                updated.push(n);
+            }
+        }
+
+        if sidecar_prepared && !l2_ids.is_empty() {
+            if let Some(sidecar) = self.connector.sidecar() {
+                sidecar.release_ephemeral_nodes(Some(&l2_ids));
+            }
+        }
+
+        (
+            SilentPatrolSummary {
+                checked_count: updated.len() as i32,
+                online_count: online,
+                offline_count: offline,
+            },
+            updated,
+        )
+    }
+
+    /// 经由本地席位监听端口 (127.0.0.1:localPort) 发起全链路实流验真
+    pub async fn verify_via_local_seat(
+        &self,
+        seat_id: &str,
+        local_port: i32,
+        mut bound_node: Option<ProxyNode>,
+        settings: &IsolationSettings,
+        custom_probe_urls: Option<&[(String, String)]>,
+        relay_node: Option<&ProxyNode>,
+    ) -> TunnelVerificationResult {
+        let has_relay = relay_node
+            .zip(bound_node.as_ref())
+            .is_some_and(|(r, b)| r.id != b.id);
+
+        if let Some(ref bn) = bound_node {
+            if !settings.enable_ipv6 && UpstreamConnector::is_ipv6_literal(&bn.host) {
+                return TunnelVerificationResult {
+                    ok: false,
+                    seat_id: seat_id.to_string(),
+                    local_port,
+                    exit_ip: "—".to_string(),
+                    message: "IPv6 开关已关闭，当前席位绑定的 IPv6 节点无法建立隧道".to_string(),
+                    ..TunnelVerificationResult::default()
+                };
+            }
+        }
+
+        let http = match build_local_seat_client(local_port, has_relay) {
+            Ok(c) => c,
+            Err(e) => {
+                return TunnelVerificationResult {
+                    ok: false,
+                    seat_id: seat_id.to_string(),
+                    local_port,
+                    exit_ip: "—".to_string(),
+                    message: format!("创建本地验真客户端失败: {e}"),
+                    ..TunnelVerificationResult::default()
+                };
+            }
+        };
+
+        let total_timeout = Duration::from_millis(if has_relay { 10500 } else { 7500 });
+        let mut exit_ip: Option<String> = None;
+        let mut loc: Option<String> = None;
+        let mut exit_latency: Option<i32> = None;
+        let mut ai_checks: Vec<String> = Vec::new();
+        let mut latencies: Vec<i32> = Vec::new();
+
+        let _ = tokio::time::timeout(total_timeout, async {
+            if let Some(customs) = custom_probe_urls.filter(|c| !c.is_empty()) {
+                for (label, url) in customs {
+                    let sw = Instant::now();
+                    match http.get(url).send().await {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            let body = resp.text().await.unwrap_or_default();
+                            let ms = sw.elapsed().as_millis().max(1) as i32;
+                            if status.is_success() {
+                                latencies.push(ms);
+                                ai_checks.push(format!("{label} {ms}ms"));
+                                if exit_ip.is_none() && body.contains("ip=") {
+                                    let (ip, l) = parse_cf_trace(&body);
+                                    exit_ip = ip;
+                                    loc = l;
+                                }
+                            } else {
+                                ai_checks.push(format!("{label} HTTP {}", status.as_u16()));
+                            }
+                        }
+                        Err(_) => ai_checks.push(format!("{label} ✕")),
+                    }
+                }
+            } else {
+                let (exit_res, claude_res, gpt_res, agy_res) = tokio::join!(
+                    probe_exit_ip_via_local_proxy(&http),
+                    probe_http_head_via_local_proxy(&http, "Claude", "https://api.anthropic.com/"),
+                    probe_http_head_via_local_proxy(&http, "ChatGPT", "https://chatgpt.com/"),
+                    probe_http_head_via_local_proxy(
+                        &http,
+                        "AGY",
+                        "https://generativelanguage.googleapis.com/"
+                    ),
+                );
+                exit_ip = exit_res.0;
+                loc = exit_res.1;
+                exit_latency = exit_res.2;
+                if let Some(lat) = exit_latency {
+                    latencies.push(lat);
+                }
+                for (label, ok, ms, challenged) in [claude_res, gpt_res, agy_res] {
+                    if challenged {
+                        ai_checks.push(format!("{label} CF盾"));
+                    } else if ok {
+                        latencies.push(ms);
+                        ai_checks.push(format!("{label} {ms}ms"));
+                    } else {
+                        ai_checks.push(format!("{label} ✕"));
+                    }
+                }
+            }
+        })
+        .await;
+
+        let any_ok = !latencies.is_empty() || exit_ip.is_some();
+        let best_ms = latencies.into_iter().min().map(|m| m.max(1)).or(exit_latency);
+        let final_exit_ip = exit_ip.clone().unwrap_or_else(|| {
+            if let Some(ref bn) = bound_node {
+                if bn.protocol == ProxyProtocol::DIRECT_PHYSICAL {
+                    bn.exit_ip.clone()
+                } else if any_ok {
+                    bn.host.clone()
+                } else {
+                    "—".to_string()
+                }
+            } else {
+                "—".to_string()
+            }
+        });
+
+        if let Some(ref mut bn) = bound_node {
+            if !has_relay || any_ok {
+                bn.status = if any_ok { "online" } else { "offline" }.to_string();
+                bn.latency_ms = best_ms;
+                if bn.protocol != ProxyProtocol::DIRECT_PHYSICAL {
+                    bn.exit_ip = final_exit_ip.clone();
+                    bn.isp_summary = build_summary(any_ok, loc.as_deref(), Some(bn));
+                } else if let Some(ref ip) = exit_ip {
+                    bn.exit_ip = ip.clone();
+                    bn.isp_summary = match loc.as_deref() {
+                        Some(l) if !l.is_empty() => format!("物理直出 · {l}"),
+                        _ => "本机物理出口直绑（未经代理节点）".to_string(),
+                    };
+                }
+                bn.ai_reachability = if any_ok {
+                    ai_checks.clone()
+                } else {
+                    vec!["隧道拦截或超时".to_string()]
+                };
+                bn.last_checked_at = Some(utc_now_fixed());
+            }
+        }
+
+        let msg = if has_relay {
+            let rn_name = relay_node.map(|r| r.name.as_str()).unwrap_or("中转");
+            let bn_name = bound_node
+                .as_ref()
+                .map(|b| b.name.as_str())
+                .unwrap_or("未绑定");
+            if any_ok {
+                format!(
+                    "双跳全链路验真通过（{rn_name} → {bn_name}）：{final_exit_ip} ({} ms · 流量已真实穿过 :{local_port})",
+                    best_ms.unwrap_or(1)
+                )
+            } else {
+                format!("端口 :{local_port} 双跳全链路验真失败（{rn_name} → {bn_name}），请检查前置中转与落地节点连通性")
+            }
+        } else if any_ok {
+            format!(
+                "全链路验真通过：{final_exit_ip} ({} ms · 流量已真实穿过 :{local_port})",
+                best_ms.unwrap_or(1)
+            )
+        } else {
+            format!(
+                "端口 :{local_port} 全链路验真失败，{}",
+                build_summary(false, None, bound_node.as_ref())
+            )
+        };
+
+        TunnelVerificationResult {
+            ok: any_ok,
+            seat_id: seat_id.to_string(),
+            local_port,
+            exit_ip: final_exit_ip,
+            latency_ms: best_ms,
+            bytes_tx: 0,
+            bytes_rx: 0,
+            ai_reachability: ai_checks,
+            message: msg,
+            node: bound_node.as_ref().map(|b| b.to_redacted_copy()),
+        }
+    }
+
+    pub async fn probe_exit_ip_via_node(
+        &self,
+        node: &ProxyNode,
+        settings: &IsolationSettings,
+    ) -> ExitProbeResult {
+        if node.allow_insecure && !node.insecure_approved {
+            return ExitProbeResult {
+                ok: false,
+                ip: None,
+                loc: None,
+                elapsed_ms: 0,
+            };
+        }
+        let cf = self.probe_cloudflare_trace(node, settings).await;
+        if cf.ip.is_some() {
+            return cf;
+        }
+        let ipify = self.probe_ipify(node, settings).await;
+        if ipify.ip.is_some() {
+            return ipify;
+        }
+        ExitProbeResult {
+            ok: false,
+            ip: None,
+            loc: None,
+            elapsed_ms: 0,
+        }
+    }
+
+    async fn probe_exit_ip_via_chain(
+        &self,
+        relay: &ProxyNode,
+        landing: &ProxyNode,
+        settings: &IsolationSettings,
+    ) -> ExitProbeResult {
+        let sw = Instant::now();
+        let res = tokio::time::timeout(Duration::from_millis(8500), async {
+            let stream = self
+                .connector
+                .connect_chain(Some(relay), landing, "1.1.1.1", 443, settings)
+                .await
+                .ok()?;
+            self.fetch_cf_trace_over_stream(stream, sw).await
+        })
+        .await;
+        res.ok().flatten().unwrap_or(ExitProbeResult {
+            ok: false,
+            ip: None,
+            loc: None,
+            elapsed_ms: 0,
+        })
+    }
+
+    async fn probe_cloudflare_trace(
+        &self,
+        node: &ProxyNode,
+        settings: &IsolationSettings,
+    ) -> ExitProbeResult {
+        let sw = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = self
+                .connector
+                .connect_via_node(node, "1.1.1.1", 443, settings)
+                .await
+                .ok()?;
+            self.fetch_cf_trace_over_stream(stream, sw).await
+        })
+        .await;
+        res.ok().flatten().unwrap_or(ExitProbeResult {
+            ok: false,
+            ip: None,
+            loc: None,
+            elapsed_ms: 0,
+        })
+    }
+
+    async fn fetch_cf_trace_over_stream(
+        &self,
+        stream: crate::upstream::BoxedStream,
+        sw: Instant,
+    ) -> Option<ExitProbeResult> {
+        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+        let server_name = ServerName::try_from("cloudflare.com".to_string()).ok()?;
+        let mut tls = connector.connect(server_name, stream).await.ok()?;
+        let req = format!(
+            "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\nUser-Agent: AgentProxyHub/{}\r\n\r\n",
+            ProjectMetadata::VERSION
+        );
+        tls.write_all(req.as_bytes()).await.ok()?;
+        tls.flush().await.ok()?;
+        let body = read_bounded_text(&mut tls, 32768).await;
+        let ms = sw.elapsed().as_millis().max(1) as i32;
+        let (ip, loc) = parse_cf_trace(&body);
+        Some(ExitProbeResult {
+            ok: ip.is_some(),
+            ip,
+            loc,
+            elapsed_ms: ms,
+        })
+    }
+
+    async fn probe_ipify(
+        &self,
+        node: &ProxyNode,
+        settings: &IsolationSettings,
+    ) -> ExitProbeResult {
+        let sw = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(4), async {
+            let stream = self
+                .connector
+                .connect_via_node(node, "api.ipify.org", 443, settings)
+                .await
+                .ok()?;
+            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+            let server_name = ServerName::try_from("api.ipify.org".to_string()).ok()?;
+            let mut tls = connector.connect(server_name, stream).await.ok()?;
+            let req = format!(
+                "GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\nUser-Agent: AgentProxyHub/{}\r\n\r\n",
+                ProjectMetadata::VERSION
+            );
+            tls.write_all(req.as_bytes()).await.ok()?;
+            tls.flush().await.ok()?;
+            let body = read_bounded_text(&mut tls, 16384).await;
+            let ms = sw.elapsed().as_millis().max(1) as i32;
+            let ip = body
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.trim().to_string())
+                .filter(|s| s.parse::<IpAddr>().is_ok());
+            Some(ExitProbeResult {
+                ok: ip.is_some(),
+                ip,
+                loc: None,
+                elapsed_ms: ms,
+            })
+        })
+        .await;
+        res.ok().flatten().unwrap_or(ExitProbeResult {
+            ok: false,
+            ip: None,
+            loc: None,
+            elapsed_ms: 0,
+        })
+    }
+
+    async fn probe_tls_endpoint(
+        &self,
+        node: &ProxyNode,
+        host: &str,
+        port: u16,
+        settings: &IsolationSettings,
+    ) -> (bool, i32) {
+        let sw = Instant::now();
+        let res = tokio::time::timeout(Duration::from_millis(4200), async {
+            let stream = self
+                .connector
+                .connect_via_node(node, host, port, settings)
+                .await
+                .ok()?;
+            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+            let server_name = ServerName::try_from(host.to_string()).ok()?;
+            let _tls = connector.connect(server_name, stream).await.ok()?;
+            Some((true, sw.elapsed().as_millis().max(1) as i32))
+        })
+        .await;
+        res.ok().flatten().unwrap_or((false, 0))
+    }
+}
+
+fn build_local_seat_client(local_port: i32, has_relay: bool) -> Result<Client, String> {
+    let proxy = Proxy::all(format!("http://127.0.0.1:{local_port}"))
+        .map_err(|e| format!("代理 URL 无效: {e}"))?;
+    Client::builder()
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(if has_relay { 8 } else { 5 }))
+        .timeout(Duration::from_secs(if has_relay { 11 } else { 8 }))
+        .pool_max_idle_per_host(0)
+        .default_headers({
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert(
+                USER_AGENT,
+                format!("AgentProxyHub/{}", ProjectMetadata::VERSION)
+                    .parse()
+                    .unwrap(),
+            );
+            h
+        })
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+async fn probe_exit_ip_via_local_proxy(http: &Client) -> (Option<String>, Option<String>, Option<i32>) {
+    let sw = Instant::now();
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_millis(3200),
+        http.get("https://cloudflare.com/cdn-cgi/trace").send(),
+    )
+    .await
+    {
+        if let Ok(body) = resp.text().await {
+            let (ip, loc) = parse_cf_trace(&body);
+            if ip.is_some() {
+                return (ip, loc, Some(sw.elapsed().as_millis().max(1) as i32));
+            }
+        }
+    }
+
+    let sw2 = Instant::now();
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_millis(2800),
+        http.get("https://api.ipify.org").send(),
+    )
+    .await
+    {
+        if let Ok(raw) = resp.text().await {
+            let trimmed = raw.trim().to_string();
+            if trimmed.parse::<IpAddr>().is_ok() {
+                return (Some(trimmed), None, Some(sw2.elapsed().as_millis().max(1) as i32));
+            }
+        }
+    }
+
+    (None, None, None)
+}
+
+async fn probe_http_head_via_local_proxy(
+    http: &Client,
+    label: &str,
+    url: &str,
+) -> (String, bool, i32, bool) {
+    let sw = Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(4), http.head(url).send()).await;
+    match res {
+        Ok(Ok(resp)) => {
+            let ms = sw.elapsed().as_millis().max(1) as i32;
+            let status = resp.status().as_u16();
+            let has_cf_mit = resp
+                .headers()
+                .get_all("cf-mitigated")
+                .iter()
+                .any(|v| v.to_str().unwrap_or("").to_lowercase().contains("challenge"));
+            let is_cf_server = resp
+                .headers()
+                .get(SERVER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.to_lowercase().contains("cloudflare"));
+            let challenged = has_cf_mit || (is_cf_server && (status == 403 || status == 503));
+            if challenged {
+                (label.to_string(), false, ms, true)
+            } else {
+                (label.to_string(), true, ms, false)
+            }
+        }
+        _ => (label.to_string(), false, 0, false),
+    }
+}
+
+pub fn parse_cf_trace(body: &str) -> (Option<String>, Option<String>) {
+    let mut ip = None;
+    let mut loc = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("ip=") {
+            let clean = v.trim();
+            if !clean.is_empty() {
+                ip = Some(clean.to_string());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("loc=") {
+            let clean = v.trim();
+            if !clean.is_empty() {
+                loc = Some(clean.to_string());
+            }
+        }
+    }
+    (ip, loc)
+}
+
+async fn read_bounded_text<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    max_bytes: usize,
+) -> String {
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    let mut buf = vec![0u8; 4096];
+    while out.len() < max_bytes {
+        let to_read = buf.len().min(max_bytes - out.len());
+        match stream.read(&mut buf[..to_read]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn build_summary(any_ok: bool, loc: Option<&str>, node: Option<&ProxyNode>) -> String {
+    if any_ok {
+        return match loc.filter(|s| !s.is_empty()) {
+            Some(l) => format!("出口地区 {l} · 物理直出已验证"),
+            None => "物理直出连通".to_string(),
+        };
+    }
+    if let Some(n) = node {
+        if n.protocol == ProxyProtocol::SOCKS5 && matches!(n.port, 80 | 8080 | 3128) {
+            return format!(
+                "连接失败（端口 :{} 若为 HTTP 代理请改选 HTTP 协议）",
+                n.port
+            );
+        }
+    }
+    "连接失败 / 超时".to_string()
+}

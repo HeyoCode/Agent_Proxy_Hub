@@ -1,0 +1,440 @@
+use aph_core::*;
+use aph_net::*;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use std::collections::HashMap;
+use std::io::{Cursor, Write};
+use std::sync::Arc;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let mut ext_sni = Vec::new();
+    let list_len = (1 + 2 + sni_bytes.len()) as u16;
+    ext_sni.extend_from_slice(&0x0000u16.to_be_bytes());
+    ext_sni.extend_from_slice(&(2 + list_len).to_be_bytes());
+    ext_sni.extend_from_slice(&list_len.to_be_bytes());
+    ext_sni.push(0x00);
+    ext_sni.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    ext_sni.extend_from_slice(sni_bytes);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+    body.extend_from_slice(&[0x11; 32]); // Random
+    body.push(0x00); // Session ID len
+    body.extend_from_slice(&2u16.to_be_bytes());
+    body.extend_from_slice(&[0x13, 0x01]); // Cipher suite
+    body.push(0x01);
+    body.push(0x00); // Compression
+    body.extend_from_slice(&(ext_sni.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext_sni);
+
+    let mut handshake = Vec::new();
+    handshake.push(0x01); // ClientHello
+    let hs_len = body.len() as u32;
+    handshake.push(((hs_len >> 16) & 0xFF) as u8);
+    handshake.push(((hs_len >> 8) & 0xFF) as u8);
+    handshake.push((hs_len & 0xFF) as u8);
+    handshake.extend_from_slice(&body);
+
+    let mut record = Vec::new();
+    record.push(0x16); // Handshake
+    record.extend_from_slice(&[0x03, 0x01]);
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(&handshake);
+    record
+}
+
+#[test]
+fn sni_and_fake_ip_validation() {
+    assert!(is_fake_ip("198.18.0.1"));
+    assert!(is_fake_ip("198.19.255.254"));
+    assert!(!is_fake_ip("198.20.0.1"));
+    assert!(!is_fake_ip("8.8.8.8"));
+
+    let hello = build_tls_client_hello("api.openai.com");
+    assert_eq!(try_extract_sni(&hello).as_deref(), Some("api.openai.com"));
+
+    // 注入控制字符的 SNI 必须被拒绝
+    let evil = build_tls_client_hello("evil.com\r\nHost: bad");
+    assert!(try_extract_sni(&evil).is_none());
+}
+
+#[test]
+fn loopback_security_guard_blocks_rebinding_and_cswsh() {
+    assert!(LoopbackSecurityGuard::is_allowed_request(
+        Some("127.0.0.1:17880"),
+        "GET",
+        Some("http://127.0.0.1:17880"),
+        true
+    ));
+    assert!(LoopbackSecurityGuard::is_allowed_request(
+        Some("[::1]:17880"),
+        "POST",
+        Some("tauri://localhost"),
+        true
+    ));
+    assert!(!LoopbackSecurityGuard::is_allowed_request(
+        None,
+        "GET",
+        None,
+        true
+    ));
+    assert!(!LoopbackSecurityGuard::is_allowed_request(
+        Some("[::1]evil.com"),
+        "GET",
+        None,
+        true
+    ));
+    assert!(!LoopbackSecurityGuard::is_allowed_request(
+        Some("127.0.0.1:17880"),
+        "GET",
+        Some("https://evil.example.com"),
+        true
+    ));
+    assert!(!LoopbackSecurityGuard::is_allowed_request(
+        Some("127.0.0.1:17880"),
+        "POST",
+        Some("null"),
+        true
+    ));
+    assert!(!LoopbackSecurityGuard::is_allowed_request(
+        Some("127.0.0.1:17880"),
+        "GET",
+        Some("file://127.0.0.1/index.html"),
+        true
+    ));
+}
+
+#[test]
+fn dns_wire_query_validation() {
+    let (q, tx) = build_dns_query("api.anthropic.com", 1).unwrap();
+    assert_eq!(u16::from_be_bytes([q[0], q[1]]), tx);
+    // 超长标签 > 63 字节必须拒绝
+    let too_long = format!("{}.com", "a".repeat(64));
+    assert!(build_dns_query(&too_long, 1).is_err());
+}
+
+#[tokio::test]
+async fn trojan_sha224_and_shadowsocks_aead_roundtrip_and_truncation() {
+    // FIPS 180-4 SHA-224("abc") 标准向量
+    assert_eq!(
+        compute_sha224_hex("abc"),
+        "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+    );
+    let hdr = build_trojan_connect_header("secret", "api.openai.com", 443).unwrap();
+    assert!(hdr.starts_with(compute_sha224_hex("secret").as_bytes()));
+    assert!(hdr.ends_with(b"\r\n"));
+
+    // 三种 AEAD 算法全双工大块往返测试
+    for method in ["aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305"] {
+        let (a, b) = tokio::io::duplex(65536);
+        let mut client = ShadowsocksAeadStream::new(a, method, "p@ssword-123").unwrap();
+        let mut server = ShadowsocksAeadStream::new(b, method, "p@ssword-123").unwrap();
+
+        let payload: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
+        let payload_clone = payload.clone();
+
+        let writer = tokio::spawn(async move {
+            client.write_all(&payload_clone).await.unwrap();
+            client.flush().await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(received, payload, "AEAD 往返不匹配: {method}");
+    }
+
+    // 载荷中途截断必须报错（不得静默返回 0）
+    let mut wire = Vec::new();
+    {
+        let mut w = ShadowsocksAeadStream::new(&mut wire, "aes-256-gcm", "pw").unwrap();
+        w.write_all(b"hello world secret data").await.unwrap();
+        w.flush().await.unwrap();
+    }
+    let truncated = &wire[..wire.len() - 5];
+    let mut r = ShadowsocksAeadStream::new(Cursor::new(truncated), "aes-256-gcm", "pw").unwrap();
+    let mut out = Vec::new();
+    let err = r.read_to_end(&mut out).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn importer_parses_uris_folded_base64_and_clash_yaml_with_alpn() {
+    let uri_block = "\
+trojan://pass123@hk.example.com:443?sni=hk.cdn.com&allowInsecure=1#香港Trojan
+vless://11111111-2222-3333-4444-555555555555@us.example.com:443?security=reality&pbk=PUBKEY&sid=1234&fp=chrome&alpn=h2,http/1.1#美西Reality
+hy2://hy2pw@jp.example.com:8443?sni=jp.cdn.com&alpn=h3#日本HY2
+tuic://22222222-3333-4444-5555-666666666666:tuicpw@sg.example.com:443?alpn=h3#新加坡TUIC
+";
+    // 折叠多行 Base64（每 32 字符换行）
+    let b64 = B64.encode(uri_block);
+    let folded: String = b64
+        .as_bytes()
+        .chunks(32)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let res = ProxyNodeImporter::parse(&folded, ProxyProtocol::SOCKS5, "测试池", None);
+    assert_eq!(res.valid_count, 4);
+    assert_eq!(res.error_count, 0);
+    let trojan = res.items[0].node.as_ref().unwrap();
+    assert!(trojan.allow_insecure);
+    assert!(!trojan.insecure_approved, "新导入 allowInsecure 节点默认未批准");
+
+    // Clash YAML 多行列表 alpn 对 vless / hysteria2 / tuic 的完整透传
+    let clash_yaml = r#"
+proxies:
+  - name: "HY2-JP"
+    type: hysteria2
+    server: jp.example.com
+    port: 443
+    password: secret
+    alpn:
+      - h3
+      - h2
+  - name: "TUIC-SG"
+    type: tuic
+    server: sg.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: pw
+    alpn: [h3]
+  - name: "VLESS-WS"
+    type: vless
+    server: us.example.com
+    port: 443
+    uuid: 22222222-3333-4444-5555-666666666666
+    tls: true
+    network: ws
+    alpn:
+      - http/1.1
+    ws-opts:
+      path: /ws?ed=2048
+      headers:
+        Host: cdn.example.com
+"#;
+    let yaml_res = ProxyNodeImporter::parse(clash_yaml, ProxyProtocol::SOCKS5, "Clash池", None);
+    assert_eq!(yaml_res.valid_count, 3);
+    let hy2 = yaml_res.items[0].node.as_ref().unwrap();
+    assert_eq!(
+        hy2.extra.as_ref().unwrap().get("alpn").map(String::as_str),
+        Some("h3,h2")
+    );
+    let tuic = yaml_res.items[1].node.as_ref().unwrap();
+    assert_eq!(
+        tuic.extra.as_ref().unwrap().get("alpn").map(String::as_str),
+        Some("h3")
+    );
+    let vless = yaml_res.items[2].node.as_ref().unwrap();
+    assert_eq!(
+        vless.extra.as_ref().unwrap().get("alpn").map(String::as_str),
+        Some("http/1.1")
+    );
+}
+
+#[test]
+fn subscription_sync_locks_drifted_node_used_by_instance() {
+    let mut doc = create_default_document();
+    let mut sub = SubscriptionSource {
+        id: "sub_1".to_string(),
+        name: "主订阅".to_string(),
+        group: "专线".to_string(),
+        url: "https://example.com/sub".to_string(),
+        ..SubscriptionSource::default()
+    };
+
+    let n1 = ProxyNode {
+        id: "node-a".to_string(),
+        name: "美西01".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        host: "1.2.3.4".to_string(),
+        port: 1080,
+        password: Some("old-pw".to_string()),
+        source_subscription_id: Some("sub_1".to_string()),
+        ..ProxyNode::default()
+    };
+    doc.nodes.push(n1);
+    doc.instances.push(ManagedAppInstance {
+        id: "inst-1".to_string(),
+        base_seat_id: "cursor".to_string(),
+        name: "工作号".to_string(),
+        bound_node_id: "node-a".to_string(),
+        local_port: 17950,
+        ..ManagedAppInstance::default()
+    });
+
+    // 订阅刷新后密码变更 -> 应锁定旧节点并标记 cursor 席位漂移
+    let updated_n1 = ProxyNode {
+        id: "node-new".to_string(),
+        name: "美西01".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        host: "1.2.3.4".to_string(),
+        port: 1080,
+        password: Some("new-pw".to_string()),
+        ..ProxyNode::default()
+    };
+    let diff = SubscriptionSyncEngine::merge_parsed_nodes(&mut doc, &mut sub, vec![updated_n1]);
+    assert_eq!(diff.drift_count, 1);
+    assert_eq!(diff.added_count, 1);
+
+    let locked = doc.nodes.iter().find(|n| n.id == "node-a").unwrap();
+    assert!(locked.name.contains("[快照锁定]"));
+    assert!(locked.source_subscription_id.is_none());
+
+    let cursor_seat = doc.seats.iter().find(|s| s.id == "cursor").unwrap();
+    assert!(cursor_seat.has_node_drift);
+}
+
+#[test]
+fn sidecar_schema_and_zip_slip_guard() {
+    assert!(is_modern_singbox_version(Some("1.14.0")));
+    assert!(is_modern_singbox_version(Some("1.12.0")));
+    assert!(!is_modern_singbox_version(Some("1.11.9")));
+
+    let mut extra = HashMap::new();
+    extra.insert("publickey".to_string(), "PUB123".to_string());
+    extra.insert("address".to_string(), "10.0.0.2/32".to_string());
+    let wg = ProxyNode {
+        id: "wg1".to_string(),
+        name: "WG节点".to_string(),
+        protocol: ProxyProtocol::WIREGUARD,
+        host: "wg.example.com".to_string(),
+        port: 51820,
+        password: Some("PRIV123".to_string()),
+        extra: Some(extra),
+        ..ProxyNode::default()
+    };
+
+    let (json_112, ports) = build_bridge_config_json(
+        &[wg.clone()],
+        Some("Ethernet"),
+        &IsolationSettings::default(),
+        18020,
+        None,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(ports.get("wg1"), Some(&18020));
+    let v: serde_json::Value = serde_json::from_str(&json_112).unwrap();
+    assert!(v.get("endpoints").is_some(), "1.12+ WireGuard 应置于 endpoints");
+    assert_eq!(v["dns"]["servers"][0]["type"], "udp");
+
+    // 构造恶意 Zip-Slip 压缩包，必须被严格拒绝
+    let dir = TempDir::new().unwrap();
+    let bad_zip = dir.path().join("evil.zip");
+    {
+        let f = std::fs::File::create(&bad_zip).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("../escape/sing-box.exe", opts).unwrap();
+        zw.write_all(b"evil").unwrap();
+        zw.finish().unwrap();
+    }
+    let err = extract_from_zip_safe(&bad_zip, &dir.path().join("sing-box.exe"), None).unwrap_err();
+    assert!(err.contains("Zip-Slip"));
+}
+
+#[tokio::test]
+async fn mixed_proxy_server_loopback_forwarding_and_killswitch() {
+    // 启动一个本地模拟目标回显服务器
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let nic = Arc::new(PhysicalNicManager::new(None));
+    let dns = Arc::new(CleanDnsResolver::new(Arc::clone(&nic)));
+    let connector = Arc::new(UpstreamConnector::new(nic, dns, None));
+    let proxy = MixedProxyServer::new(connector);
+
+    let direct_node = ProxyNode {
+        id: "direct-phy".to_string(),
+        name: "直出".to_string(),
+        protocol: ProxyProtocol::DIRECT_PHYSICAL,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let dead_node = ProxyNode {
+        id: "dead-node".to_string(),
+        name: "失效节点".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        host: "127.0.0.1".to_string(),
+        port: 1, // 不可达端口触发 KillSwitch
+        enabled: true,
+        ..ProxyNode::default()
+    };
+
+    let seat_ok = AppSeat {
+        id: "seat-ok".to_string(),
+        name: "正常席位".to_string(),
+        local_port: 0, // 动态分配空闲端口
+        bound_node_id: Some("direct-phy".to_string()),
+        enabled: true,
+        kill_switch_enabled: true,
+        ..AppSeat::default()
+    };
+    let seat_ks = AppSeat {
+        id: "seat-ks".to_string(),
+        name: "熔断席位".to_string(),
+        local_port: 0,
+        bound_node_id: Some("dead-node".to_string()),
+        enabled: true,
+        kill_switch_enabled: true,
+        allow_same_group_failover: false,
+        ..AppSeat::default()
+    };
+
+    proxy.update_topology(
+        &[seat_ok, seat_ks],
+        &[direct_node, dead_node],
+        &IsolationSettings::default(),
+    );
+
+    let ok_port = proxy.get_bound_port("seat-ok").unwrap() as u16;
+    let ks_port = proxy.get_bound_port("seat-ks").unwrap() as u16;
+
+    // 1. 通过 HTTP CONNECT 经由 seat-ok 访问本地回显服务
+    let mut conn = TcpStream::connect(("127.0.0.1", ok_port)).await.unwrap();
+    conn.write_all(format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut resp = [0u8; 64];
+    let n = conn.read(&mut resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp[..n]).contains("200 Connection Established"));
+
+    conn.write_all(b"PING-RUST-PROXY").await.unwrap();
+    let mut echo = [0u8; 64];
+    let en = conn.read(&mut echo).await.unwrap();
+    assert_eq!(&echo[..en], b"PING-RUST-PROXY");
+
+    // 2. 通过 seat-ks 访问应触发 Fail-Close 熔断并返回 502
+    let mut ks_conn = TcpStream::connect(("127.0.0.1", ks_port)).await.unwrap();
+    ks_conn
+        .write_all(format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut ks_resp = [0u8; 128];
+    let kn = ks_conn.read(&mut ks_resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&ks_resp[..kn]).contains("502 Bad Gateway"));
+
+    let snaps = proxy.get_traffic_snapshots();
+    let ks_snap = snaps.iter().find(|s| s.seat_id == "seat-ks").unwrap();
+    assert!(ks_snap.kill_switch_blocked_count >= 1);
+
+    proxy.shutdown();
+}

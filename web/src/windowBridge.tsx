@@ -28,6 +28,9 @@ export interface NativeBridgePayload {
 
 declare global {
   interface Window {
+    __TAURI_INTERNALS__?: {
+      invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
     chrome?: {
       webview?: {
         postMessage: (msg: unknown) => void;
@@ -46,10 +49,41 @@ declare global {
 }
 
 export function isDesktopShell(): boolean {
-  return Boolean(window.chrome?.webview || window.webkit?.messageHandlers?.windowControl);
+  return Boolean(
+    window.__TAURI_INTERNALS__ ||
+      window.chrome?.webview ||
+      window.webkit?.messageHandlers?.windowControl
+  );
 }
 
+const TAURI_RESIZE_DIR: Record<WindowEdge, string> = {
+  n: 'North',
+  s: 'South',
+  w: 'West',
+  e: 'East',
+  nw: 'NorthWest',
+  ne: 'NorthEast',
+  sw: 'SouthWest',
+  se: 'SouthEast'
+};
+
 export function sendWindowCommand(payload: NativeBridgePayload): void {
+  if (window.__TAURI_INTERNALS__?.invoke) {
+    if (payload.type === 'window:resize' && payload.edge) {
+      void window.__TAURI_INTERNALS__
+        .invoke('plugin:window|start_resize_dragging', { value: TAURI_RESIZE_DIR[payload.edge] })
+        .catch(err => {
+          console.warn('[windowBridge] start_resize_dragging failed:', err);
+        });
+      return;
+    }
+    void window.__TAURI_INTERNALS__
+      .invoke('desktop_bridge_command', { payload })
+      .catch(err => {
+        console.warn('[windowBridge] desktop_bridge_command failed:', payload.type, err);
+      });
+    return;
+  }
   if (window.chrome?.webview) {
     window.chrome.webview.postMessage(payload);
     return;
@@ -119,13 +153,13 @@ function subscribeHostMessage(onPayload: (data: Record<string, unknown>) => void
   };
 
   const webview = window.chrome?.webview;
-  if (webview?.addEventListener) {
+  if (!window.__TAURI_INTERNALS__ && webview?.addEventListener) {
     const handler = (ev: { data: unknown }) => dispatch(ev.data);
     webview.addEventListener('message', handler);
     return () => webview.removeEventListener?.('message', handler);
   }
 
-  // macOS WKWebView 或浏览器上下文回退监听 window message 事件
+  // Tauri v2、macOS WKWebView 或浏览器上下文监听 window message 事件
   const winHandler = (ev: MessageEvent) => dispatch(ev.data);
   window.addEventListener('message', winHandler);
   return () => window.removeEventListener('message', winHandler);

@@ -1,0 +1,239 @@
+use aph_core::*;
+use aph_net::*;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[test]
+fn purity_dual_isp_residential_scores_s_grade() {
+    let signals = PurityRawSignals {
+        exit_ip: "73.120.45.10".to_string(),
+        asn: Some("AS7922".to_string()),
+        asn_org: Some("Comcast Cable Communications".to_string()),
+        asn_type_raw: Some("isp".to_string()),
+        company_type_raw: Some("isp".to_string()),
+        country_code: Some("US".to_string()),
+        asn_country_code: Some("US".to_string()),
+        exit_timezone: Some("America/Los_Angeles".to_string()),
+        ptr_record: Some("c-73-120-45-10.hsd1.ca.comcast.net".to_string()),
+        data_sources: vec!["ipapi.is".to_string(), "AliDNS PTR".to_string()],
+        ai_reachability: vec![
+            "Claude 120ms".to_string(),
+            "ChatGPT 140ms".to_string(),
+            "AGY 95ms".to_string(),
+        ],
+        ..PurityRawSignals::default()
+    };
+
+    let report = NodePurityAnalyzer::compute_purity_report(&signals, None);
+    assert_eq!(report.score, 100);
+    assert_eq!(report.grade, "S");
+    assert_eq!(report.asn_type, "dual_isp");
+    assert!(report.is_dual_isp);
+    assert_eq!(report.ptr_category, "residential");
+    assert_eq!(report.confidence, "high");
+}
+
+#[test]
+fn purity_datacenter_veto_and_tor_cf_cap_and_low_confidence() {
+    // 1. 机房一票否决 + 多源放大
+    let dc = PurityRawSignals {
+        exit_ip: "45.77.10.2".to_string(),
+        asn: Some("AS20473".to_string()),
+        asn_org: Some("The Constant Company (Vultr)".to_string()),
+        is_datacenter: true,
+        is_proxy: true,
+        ipqs_fraud_score: Some(85),
+        ptr_record: Some("45.77.10.2.vultrusercontent.com".to_string()),
+        data_sources: vec!["proxycheck.io".to_string(), "IPQS".to_string()],
+        ..PurityRawSignals::default()
+    };
+    let dc_rep = NodePurityAnalyzer::compute_purity_report(&dc, None);
+    assert_eq!(dc_rep.asn_type, "hosting");
+    assert!(dc_rep.multi_source_amplified);
+    assert!(dc_rep.score < 40);
+    assert_eq!(dc_rep.grade, "C");
+
+    // 2. CF 拦截盾强制封顶 <= 38
+    let cf = PurityRawSignals {
+        exit_ip: "73.120.45.10".to_string(),
+        asn_type_raw: Some("isp".to_string()),
+        company_type_raw: Some("isp".to_string()),
+        ai_reachability: vec!["ChatGPT CF盾".to_string()],
+        data_sources: vec!["ipapi.is".to_string()],
+        ..PurityRawSignals::default()
+    };
+    let cf_rep = NodePurityAnalyzer::compute_purity_report(&cf, None);
+    assert!(cf_rep.cloudflare_challenged);
+    assert!(cf_rep.score <= 38);
+    assert_eq!(cf_rep.grade, "C");
+
+    // 3. 情报不足低置信度封顶 <= 58
+    let low = PurityRawSignals {
+        exit_ip: "1.2.3.4".to_string(),
+        ai_reachability: vec![
+            "Claude 80ms".to_string(),
+            "ChatGPT 90ms".to_string(),
+            "AGY 70ms".to_string(),
+        ],
+        ..PurityRawSignals::default()
+    };
+    let low_rep = NodePurityAnalyzer::compute_purity_report(&low, None);
+    assert_eq!(low_rep.confidence, "low");
+    assert!(low_rep.score <= 58);
+}
+
+#[test]
+fn purity_private_cgnat_ula_ipv4_mapped_filtering() {
+    assert!(!NodePurityAnalyzer::is_valid_public_exit_ip(Some("100.64.12.3"))); // CGNAT
+    assert!(!NodePurityAnalyzer::is_valid_public_exit_ip(Some("fd12:3456::1"))); // ULA
+    assert!(!NodePurityAnalyzer::is_valid_public_exit_ip(Some("::ffff:127.0.0.1")));
+    assert!(!NodePurityAnalyzer::is_valid_public_exit_ip(Some("::ffff:10.0.0.1")));
+    assert!(!NodePurityAnalyzer::is_valid_public_exit_ip(Some("198.18.0.5"))); // Fake-IP
+    assert!(NodePurityAnalyzer::is_valid_public_exit_ip(Some("73.120.45.10")));
+    assert!(NodePurityAnalyzer::is_valid_public_exit_ip(Some("2606:4700:4700::1111")));
+}
+
+#[test]
+fn evaluate_seat_risks_detects_shared_ip_and_recommends_clean_node() {
+    let bad_node = ProxyNode {
+        id: "n-bad".to_string(),
+        name: "机房节点".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        status: "online".to_string(),
+        exit_ip: "45.77.10.2".to_string(),
+        purity: Some(NodePurityReport {
+            score: 30,
+            grade: "C".to_string(),
+            grade_label: "高危污染".to_string(),
+            asn_type: "hosting".to_string(),
+            exit_timezone: Some("America/Los_Angeles".to_string()),
+            ..NodePurityReport::default()
+        }),
+        ..ProxyNode::default()
+    };
+    let clean_node = ProxyNode {
+        id: "n-clean".to_string(),
+        name: "美西家宽".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        status: "online".to_string(),
+        latency_ms: Some(90),
+        exit_ip: "73.120.45.10".to_string(),
+        purity: Some(NodePurityReport {
+            score: 94,
+            grade: "S".to_string(),
+            grade_label: "原生纯净".to_string(),
+            asn_type: "dual_isp".to_string(),
+            ..NodePurityReport::default()
+        }),
+        ..ProxyNode::default()
+    };
+
+    let s1 = AppSeat {
+        id: "claude".to_string(),
+        name: "Claude".to_string(),
+        enabled: true,
+        bound_node_id: Some("n-bad".to_string()),
+        ..AppSeat::default()
+    };
+    let s2 = AppSeat {
+        id: "chatgpt".to_string(),
+        name: "ChatGPT".to_string(),
+        enabled: true,
+        bound_node_id: Some("n-bad".to_string()),
+        ..AppSeat::default()
+    };
+
+    let alerts = NodePurityAnalyzer::evaluate_seat_risks(
+        &[s1, s2],
+        &[],
+        &[bad_node, clean_node],
+        Some(8.0), // UTC+8
+    );
+    assert_eq!(alerts.len(), 2);
+    let claude_alert = alerts.iter().find(|a| a.seat_id == "claude").unwrap();
+    assert_eq!(claude_alert.level, "critical");
+    assert_eq!(claude_alert.shared_exit_ip_seats, vec!["ChatGPT".to_string()]);
+    assert!(claude_alert.timezone_mismatch_hint.is_some());
+    assert_eq!(claude_alert.recommended_node_id.as_deref(), Some("n-clean"));
+    assert_eq!(claude_alert.recommended_node_score, Some(94));
+}
+
+#[tokio::test]
+async fn health_checker_guards_and_local_seat_verification() {
+    // 启动一个本地模拟 trace HTTP 服务
+    let mock_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_http.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = mock_http.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let body = "ip=73.120.45.10\nloc=US\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let nic = Arc::new(PhysicalNicManager::new(None));
+    let dns = Arc::new(CleanDnsResolver::new(Arc::clone(&nic)));
+    let connector = Arc::new(UpstreamConnector::new(nic, dns, None));
+    let proxy = MixedProxyServer::new(Arc::clone(&connector));
+    let checker = NodeHealthChecker::new(connector);
+
+    // 1. 未批准 allowInsecure 节点拒绝验真
+    let mut insecure_node = ProxyNode {
+        id: "insec".to_string(),
+        name: "未批准节点".to_string(),
+        allow_insecure: true,
+        insecure_approved: false,
+        ..ProxyNode::default()
+    };
+    let checked = checker
+        .verify_node(&mut insecure_node, &IsolationSettings::default())
+        .await;
+    assert_eq!(checked.status, "unverified");
+    assert_eq!(checked.ai_reachability, vec!["待批准风险".to_string()]);
+
+    // 2. 通过本地席位端口全链路验真模拟目标
+    let direct_node = ProxyNode {
+        id: "direct-phy".to_string(),
+        name: "物理直出".to_string(),
+        protocol: ProxyProtocol::DIRECT_PHYSICAL,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let seat = AppSeat {
+        id: "claude".to_string(),
+        name: "Claude".to_string(),
+        local_port: 0,
+        bound_node_id: Some("direct-phy".to_string()),
+        enabled: true,
+        ..AppSeat::default()
+    };
+    proxy.update_topology(&[seat], &[direct_node.clone()], &IsolationSettings::default());
+    let bound_port = proxy.get_bound_port("claude").unwrap();
+
+    let custom = vec![(
+        "MockTrace".to_string(),
+        format!("http://127.0.0.1:{mock_port}/cdn-cgi/trace"),
+    )];
+    let verify_res = checker
+        .verify_via_local_seat(
+            "claude",
+            bound_port,
+            Some(direct_node),
+            &IsolationSettings::default(),
+            Some(&custom),
+            None,
+        )
+        .await;
+    assert!(verify_res.ok, "验真应通过: {}", verify_res.message);
+    assert_eq!(verify_res.exit_ip, "73.120.45.10");
+
+    proxy.shutdown();
+}

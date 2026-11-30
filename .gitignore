@@ -7,6 +7,11 @@
 *.userprefs
 TestResults/
 
+# Rust / Cargo / Tauri 构建产物
+/target/
+src-tauri/target/
+src-tauri/gen/
+
 # Node / Vite 前端依赖与编译输出
 **/node_modules/
 src/AgentProxyHub.Host/wwwroot/

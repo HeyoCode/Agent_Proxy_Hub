@@ -1,0 +1,66 @@
+name: Release Rust v2 Preview (Tauri + Rust)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (without v prefix)'
+        required: true
+        default: '2.0.0-alpha.1'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Frontend Dependencies
+        run: pnpm --dir web install --frozen-lockfile
+      - name: Run Rust Workspace Tests
+        run: cargo test --workspace
+      - name: Build Windows Installer (Inno Setup 6)
+        shell: pwsh
+        run: ./installer/windows/build-installer-rust.ps1 -Version "${{ github.event.inputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-rust-v2
+          path: |
+            dist/AgentProxyHub-Setup-v*.exe
+            dist/SHA256SUMS.rust.txt
+
+  build-macos-rust:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Install Frontend Dependencies
+        run: pnpm --dir web install --frozen-lockfile
+      - name: Run Rust Workspace Tests
+        run: cargo test --workspace
+      - name: Build macOS DMG
+        run: |
+          chmod +x installer/macos/build-dmg-rust.sh
+          ./installer/macos/build-dmg-rust.sh aarch64-apple-darwin "${{ github.event.inputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-rust-v2
+          path: |
+            dist/*.dmg
+            dist/*.sha256

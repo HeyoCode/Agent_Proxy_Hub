@@ -1,0 +1,18 @@
+[package]
+name = "aph-telemetry"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aph-core.workspace = true
+aph-net.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

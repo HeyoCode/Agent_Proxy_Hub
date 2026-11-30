@@ -1,0 +1,21 @@
+[package]
+name = "agent-proxy-hub"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "AgentProxyHub"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+aph-core.workspace = true
+aph-host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tauri.workspace = true
+tauri-plugin-single-instance.workspace = true
+url.workspace = true

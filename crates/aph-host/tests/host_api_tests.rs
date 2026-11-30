@@ -1,0 +1,146 @@
+//! `aph-host` 端到端集成测试：在隔离临时目录 + 动态端口 `0` 上拉起完整 Axum 控制面，
+//! 验证探活、环回安全守卫（DNS Rebinding / CSRF 拦截）、节点/席位/偏好/统计/维护 API 全链路。
+
+use aph_host::{start_hub_server, HubHostOptions};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+#[tokio::test]
+async fn host_rest_api_and_security_guard_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let opts = HubHostOptions {
+        custom_hub_dir: Some(tmp.path().join(".agent-proxy-hub")),
+        custom_user_home: Some(tmp.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(18999), // 预览隔离模式：绝不监听业务席位端口、绝不修改本机配置
+        override_bind_port: Some(0), // 分配动态空闲端口
+    };
+
+    let srv = start_hub_server(opts).await.expect("启动嵌入式测试控制面失败");
+    let base = srv.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. /api/health
+    let health: Value = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["version"], aph_core::ProjectMetadata::VERSION);
+
+    // 2. 环回安全守卫：拦截跨站 Origin 写请求（返回 403）
+    let csrf_resp = client
+        .post(format!("{base}/api/seats/toggle-all"))
+        .header("Origin", "https://evil.example.com")
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status().as_u16(), 403);
+
+    // 允许 Tauri 原生 Origin
+    let tauri_resp = client
+        .get(format!("{base}/api/overview"))
+        .header("Origin", "http://tauri.localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tauri_resp.status().as_u16(), 200);
+    let overview: Value = tauri_resp.json().await.unwrap();
+    assert_eq!(overview["seats"].as_array().unwrap().len(), 22);
+
+    // 3. 手动添加节点并确认响应密码脱敏
+    let added: Value = client
+        .post(format!("{base}/api/nodes/manual"))
+        .json(&json!({
+            "protocol": "SOCKS5",
+            "name": "Test-US-01",
+            "group": "测试组",
+            "host": "203.0.113.10",
+            "port": 1080,
+            "username": "alice",
+            "password": "super-secret-password"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let node_id = added["id"].as_str().unwrap().to_string();
+    assert_eq!(added["password"], Value::Null);
+    assert_eq!(added["hasCredential"], true);
+
+    // 4. 绑定节点到席位
+    let updated_seat: Value = client
+        .put(format!("{base}/api/seats/claude"))
+        .json(&json!({ "boundNodeId": node_id, "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_seat["boundNodeId"], node_id);
+    assert_eq!(updated_seat["enabled"], true);
+
+    // 5. 换号归零统计起点 + 清除
+    let reset_resp: Value = client
+        .post(format!("{base}/api/stats/quota-reset-since/claude"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(reset_resp["resetSince"].is_string());
+
+    let clear_resp: Value = client
+        .post(format!("{base}/api/stats/quota-reset-since/claude?clear=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(clear_resp["resetSince"].is_null());
+
+    // 6. 统计大盘 + 维护统计
+    let dash: Value = client
+        .get(format!("{base}/api/stats/dashboard?range=today"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dash["range"], "today");
+    assert_eq!(dash["activityHeatmap"].as_array().unwrap().len(), 365);
+
+    let maint: Value = client
+        .get(format!("{base}/api/maintenance/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(maint["hubDir"].is_string());
+
+    // 7. 删除节点
+    let del: Value = client
+        .delete(format!("{base}/api/nodes/{node_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del["removed"], 1);
+
+    srv.shutdown();
+}
