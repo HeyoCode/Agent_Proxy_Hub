@@ -467,6 +467,10 @@ async fn desktop_bridge_command(
     Ok(())
 }
 
+fn build_tauri_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let verify_port = parse_verify_port_arg(&args);
@@ -646,7 +650,7 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .run(build_tauri_context())
         .expect("启动 Agent Proxy Hub Tauri 桌面容器失败");
 }
 
@@ -657,7 +661,7 @@ mod tests {
 
     #[test]
     fn remote_loopback_origins_authorize_bridge_and_resize_commands() {
-        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let mut ctx = build_tauri_context();
         let authority = ctx.runtime_authority_mut();
 
         let cases = [
