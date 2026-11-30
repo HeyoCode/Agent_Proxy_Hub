@@ -292,7 +292,7 @@ export const TrayQuickPanel: React.FC = () => {
           <button
             type="button"
             className="tray-link-btn version-btn"
-            title={`查看 GitHub 仓库 (v${project?.version ?? '2.0.0-alpha.1'})`}
+            title={`查看 GitHub 仓库 (v${project?.version ?? '2.0.0'})`}
             onClick={() => {
               sendWindowCommand({
                 type: 'window:openUrl',
@@ -302,7 +302,7 @@ export const TrayQuickPanel: React.FC = () => {
             }}
           >
             <GitHubIcon size={11} />
-            <span>v{project?.version ?? '2.0.0-alpha.1'}</span>
+            <span>v{project?.version ?? '2.0.0'}</span>
           </button>
           <span className="tray-footer-sep">·</span>
           <button

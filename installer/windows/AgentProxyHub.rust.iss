@@ -2,7 +2,7 @@
 ; 保留与 v0.8.x 相同的 AppId，确保老用户可一键原地无痛覆盖升级，无需安装 .NET Runtime
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0-alpha.1"
+  #define AppVersion "2.0.0"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\..\dist\publish-rust-win-x64"

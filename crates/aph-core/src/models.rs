@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.0.0-alpha.1";
+    pub const VERSION: &'static str = "2.0.0";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";

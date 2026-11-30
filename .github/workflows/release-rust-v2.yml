@@ -9,7 +9,7 @@ on:
       version:
         description: 'Release version (without v prefix)'
         required: true
-        default: '2.0.0-alpha.1'
+        default: '2.0.0'
 
 permissions:
   contents: write
@@ -132,11 +132,26 @@ jobs:
             fi
           } > release_notes.md
           cat release_notes.md
+      - name: Merge Unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          rm -f artifacts/SHA256SUMS.txt
+          if [ -f artifacts/windows-rust-v2/SHA256SUMS.rust.txt ]; then
+            sed 's/^\xEF\xBB\xBF//' artifacts/windows-rust-v2/SHA256SUMS.rust.txt | tr -d '\r' >> artifacts/SHA256SUMS.txt
+          fi
+          for f in artifacts/macos-rust-v2/*.sha256; do
+            if [ -f "$f" ]; then
+              awk '{ hash=$1; sub(/^.*\//, "", $2); print hash "  " $2 }' "$f" >> artifacts/SHA256SUMS.txt
+            fi
+          done
+          cat artifacts/SHA256SUMS.txt
       - name: Publish GitHub Release Assets
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           body_path: release_notes.md
           files: |
-            artifacts/windows-rust-v2/*
-            artifacts/macos-rust-v2/*
+            artifacts/windows-rust-v2/*.exe
+            artifacts/macos-rust-v2/*.dmg
+            artifacts/macos-rust-v2/*.sha256
+            artifacts/SHA256SUMS.txt

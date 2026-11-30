@@ -2,6 +2,23 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.0.0] - 2026-11-30
+
+### 🚀 Tauri v2 + Rust 原生架构正式版（零 .NET 依赖，极致轻快低耗）
+- **全线 Rust 引擎重写与极致体积缩减**：
+  - 后端、代理内核、应用接管、本地会话遥测与 CLI 全面迁移至 6 个模块化 Rust crate（`aph-core` / `aph-net` / `aph-apps` / `aph-telemetry` / `aph-host` / `aph-cli`）搭配 **Tauri v2** 跨平台桌面容器（`src-tauri`）。
+  - **零 .NET 运行时依赖**：Windows 安装向导缩减至 **~5.6 MB**，macOS Apple Silicon DMG 缩减至 **~7.0 MB**。
+  - **100% 向下兼容 v0.8.x 数据与密文**：无缝继承 `~/.agent-proxy-hub/state.json` 与 Windows DPAPI / AES-256-GCM 凭证库（`DPV1` 二进制兼容），保留原 Inno Setup `AppId`，支持旧版直接原地覆盖升级与一键自动更新。
+- **深度 CPU 与内存压降优化**：
+  - 前端右侧雷达脉冲改为纯 GPU `transform` + `opacity` 合成动画，移除叠加 `backdrop-filter: blur` 高斯模糊重采样与无限 SVG 虚线重绘，大幅降低 WebView2 GPU / 渲染进程待机 CPU 占用。
+  - Rust 进程巡检改用 `ProcessRefreshKind::nothing()` 极速快照替代全量 `OpenProcess` 扫描；遥测 5 秒增量扫描改为无文件变更零克隆快路径并移除冗余全量副本。
+  - 顶栏内存展示升级为 `核心内存`（悬停同步展示 Rust 核心进程与含 WebView2 进程树总计内存）；关闭悬浮窗立即回收渲染进程，隐藏托盘快捷面板 45 秒空闲后自动销毁释放约 30 MB 内存。
+- **桌面交互与视觉完善**：
+  - 完善 Tauri v2 环回源 ACL 权限与 WebView2 异步建窗逻辑，无边框主窗口控制按钮、置顶迷你悬浮监控卡与系统托盘右键快捷面板（多显示器工作区自动锚定）全线稳定可用。
+  - 托盘快捷面板补齐深色主题同步适配并修复底栏长版本号折行问题；全套 **35 项 Rust 自动化测试**全部通过。
+
+---
+
 ## [v0.8.9] - 2026-11-30
 
 ### 🛡️ 全线安全审计修复、核心网络加固与前后端体验优化
