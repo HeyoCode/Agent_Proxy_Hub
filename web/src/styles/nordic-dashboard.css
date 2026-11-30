@@ -331,13 +331,16 @@ textarea:focus-visible {
 
 @keyframes radarRipple {
   0% {
-    box-shadow: 0 0 0 0 rgba(242, 121, 115, 0.45), 0 0 14px rgba(242, 121, 115, 0.55);
+    transform: scale(1);
+    opacity: 0.6;
   }
   70% {
-    box-shadow: 0 0 0 10px rgba(242, 121, 115, 0), 0 0 18px rgba(242, 121, 115, 0.72);
+    transform: scale(2.25);
+    opacity: 0;
   }
   100% {
-    box-shadow: 0 0 0 0 rgba(242, 121, 115, 0), 0 0 14px rgba(242, 121, 115, 0.55);
+    transform: scale(2.25);
+    opacity: 0;
   }
 }
 
@@ -916,9 +919,8 @@ html[data-theme="dark"] .nordic-slider {
 
 .ctrl-wire-active {
   stroke: var(--accent-indigo);
-  stroke-opacity: 0.45;
+  stroke-opacity: 0.52;
   stroke-dasharray: 4 5;
-  animation: lineFlow 1.4s linear infinite;
 }
 
 /* 底部 4 列圆弧仪表卡片 */
@@ -1267,7 +1269,17 @@ html[data-theme="dark"] .nordic-slider {
 }
 .radar-node-dot.active {
   background: #F27973;
-  animation: radarRipple 2.4s ease-out infinite;
+  box-shadow: 0 0 14px rgba(242, 121, 115, 0.58);
+}
+.radar-node-dot.active::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 2px solid rgba(242, 121, 115, 0.65);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: radarRipple 2.6s ease-out infinite;
 }
 
 .radar-floating-card {
@@ -1277,7 +1289,6 @@ html[data-theme="dark"] .nordic-slider {
   bottom: 14px;
   background: var(--insp-radar-card-bg);
   border: 1px solid var(--insp-radar-card-border);
-  backdrop-filter: blur(8px);
   border-radius: 11px;
   padding: 10px 12px;
   box-shadow: var(--insp-radar-card-shadow);
@@ -2267,6 +2278,7 @@ html[data-tray="1"] #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding-top: 8px;
   border-top: 1px solid rgba(25, 35, 74, 0.065);
 }
@@ -2274,18 +2286,21 @@ html[data-tray="1"] #root {
 .tray-footer-left {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .tray-footer-sep {
   color: #CBD5E1;
   font-size: 11px;
+  flex-shrink: 0;
 }
 
 .tray-link-btn {
   border: none;
   background: transparent;
-  padding: 2px 4px;
+  padding: 2px 3px;
   border-radius: 6px;
   font-family: var(--font-sans);
   font-size: 11px;
@@ -2294,8 +2309,22 @@ html[data-tray="1"] #root {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
+}
+.tray-link-btn.version-btn {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+}
+.tray-link-btn.version-btn svg {
+  flex-shrink: 0;
+}
+.tray-link-btn.version-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .tray-link-btn:hover:not(:disabled) {
   background: #F1F4F9;
@@ -2320,6 +2349,131 @@ html[data-tray="1"] #root {
   box-shadow: 0 8px 20px rgba(10, 14, 30, 0.25);
   white-space: nowrap;
   pointer-events: none;
+}
+
+/* 托盘快捷面板深色主题同步适配（跟随主界面 data-theme="dark"） */
+html[data-tray="1"][data-theme="dark"],
+html[data-tray="1"][data-theme="dark"] body,
+html[data-tray="1"][data-theme="dark"] #root {
+  background: var(--bg-topbar);
+  color: var(--text-primary);
+}
+
+html[data-theme="dark"] .tray-panel-shell {
+  background: var(--bg-topbar);
+}
+
+html[data-theme="dark"] .tray-title-text {
+  color: var(--text-primary);
+}
+
+html[data-theme="dark"] .tray-mode-badge {
+  color: var(--accent-emerald-text);
+  background: var(--accent-emerald-soft);
+  border-color: rgba(52, 211, 153, 0.28);
+}
+
+html[data-theme="dark"] .tray-nic-row,
+html[data-theme="dark"] .tray-footer-bar {
+  border-top-color: var(--divider);
+}
+
+html[data-theme="dark"] .tray-nic-left {
+  color: var(--text-secondary);
+}
+html[data-theme="dark"] .tray-nic-left strong {
+  color: var(--text-primary);
+}
+html[data-theme="dark"] .tray-nic-right {
+  color: var(--accent-amber-text);
+}
+
+html[data-theme="dark"] .tray-seat-item {
+  background: var(--bg-card);
+  border-color: var(--divider);
+}
+html[data-theme="dark"] .tray-seat-item:hover {
+  background: var(--bg-card-hover);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+html[data-theme="dark"] .tray-seat-name {
+  color: var(--text-primary);
+}
+html[data-theme="dark"] .tray-seat-sub {
+  color: var(--text-muted);
+}
+
+html[data-theme="dark"] .tray-takeover-chip {
+  border-color: rgba(108, 120, 255, 0.32);
+  background: var(--accent-indigo-soft);
+  color: #A5B4FC;
+}
+html[data-theme="dark"] .tray-takeover-chip:hover:not(:disabled) {
+  background: rgba(108, 120, 255, 0.28);
+}
+html[data-theme="dark"] .tray-takeover-chip.taken {
+  border-color: rgba(52, 211, 153, 0.34);
+  background: var(--accent-emerald-soft);
+  color: var(--accent-emerald-text);
+}
+
+html[data-theme="dark"] .tray-green-slider {
+  background: var(--switch-off);
+}
+
+html[data-theme="dark"] .tray-btn-secondary {
+  border-color: var(--divider);
+  background: var(--bg-card);
+  color: var(--text-primary);
+}
+html[data-theme="dark"] .tray-btn-secondary:hover {
+  background: var(--bg-subtle);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+html[data-theme="dark"] .tray-btn-secondary.is-copied {
+  background: var(--accent-emerald-soft);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: var(--accent-emerald-text);
+}
+
+html[data-theme="dark"] .tray-btn-console {
+  border-color: rgba(108, 120, 255, 0.34);
+  background: var(--accent-indigo-soft);
+  color: #C7D2FE;
+}
+html[data-theme="dark"] .tray-btn-console:hover {
+  background: rgba(108, 120, 255, 0.28);
+}
+
+html[data-theme="dark"] .tray-btn-dark {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+html[data-theme="dark"] .tray-btn-dark:hover {
+  background: var(--bg-subtle-hover);
+}
+
+html[data-theme="dark"] .tray-footer-sep {
+  color: rgba(255, 255, 255, 0.2);
+}
+
+html[data-theme="dark"] .tray-link-btn {
+  color: var(--text-secondary);
+}
+html[data-theme="dark"] .tray-link-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+html[data-theme="dark"] .tray-link-btn.danger:hover:not(:disabled) {
+  background: var(--accent-coral-soft);
+  color: var(--accent-coral-text);
+}
+
+html[data-theme="dark"] .tray-inline-note {
+  background: #0F1426;
+  border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 /* v0.5.0 新增：365 天活跃热力图 & 审计列表 & 告警徽标 */

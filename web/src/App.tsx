@@ -585,8 +585,15 @@ export const App: React.FC = () => {
                 {overview?.isolation.enableIpv6 ? '已开启' : '已关闭'}
               </span>
             </span>
-            <span className="top-metric-item">
-              <span className="top-metric-label">内存:</span>
+            <span
+              className="top-metric-item"
+              title={
+                overview?.totalMemoryMb
+                  ? `Rust 核心服务: ${overview.memoryMb} MB\n含 WebView2 界面进程树 (${overview.processTreeCount ?? 1} 个进程) 合计: ${overview.totalMemoryMb} MB`
+                  : `Rust 核心服务内存: ${overview?.memoryMb ?? '—'} MB`
+              }
+            >
+              <span className="top-metric-label">核心内存:</span>
               <span className="top-metric-val num">{overview?.memoryMb ?? '—'} MB</span>
             </span>
             {overview?.quotaSummary && (

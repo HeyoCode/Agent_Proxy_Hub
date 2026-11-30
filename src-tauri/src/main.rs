@@ -9,7 +9,7 @@
 use aph_core::ProjectMetadata;
 use aph_host::{open_url_in_default_browser, start_hub_server, HubHostOptions, RunningHubServer};
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -20,7 +20,7 @@ use tauri::{
 };
 use url::Url;
 
-const TRAY_WIDTH: f64 = 352.0;
+const TRAY_WIDTH: f64 = 376.0;
 const TRAY_DEFAULT_HEIGHT: f64 = 520.0;
 const MINI_WIDTH: f64 = 328.0;
 const MINI_DEFAULT_HEIGHT: f64 = 250.0;
@@ -32,6 +32,7 @@ struct DesktopRuntimeState {
     last_mini_move: Mutex<Option<(Instant, i32, i32)>>,
     last_tray_shown_at: Mutex<Option<Instant>>,
     last_tray_anchor: Mutex<Option<PhysicalPosition<f64>>>,
+    tray_hide_gen: AtomicU64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +78,22 @@ fn hide_tray_window(app: &AppHandle) {
     if let Some(tray) = app.get_webview_window("tray") {
         let _ = tray.hide();
         post_host_message(&tray, r#"{"type":"tray:hidden"}"#);
+    }
+    // 隐藏超过 45 秒未再次唤起时自动销毁托盘 WebView2 窗口，释放约 30 MB 空闲渲染进程内存
+    if let Some(rt) = app.try_state::<Arc<DesktopRuntimeState>>() {
+        let hide_seq = rt.tray_hide_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let app_handle = app.clone();
+        let rt_clone = Arc::clone(&rt);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            if rt_clone.tray_hide_gen.load(Ordering::SeqCst) == hide_seq {
+                if let Some(tray) = app_handle.get_webview_window("tray") {
+                    if !tray.is_visible().unwrap_or(false) {
+                        let _ = tray.destroy();
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -219,6 +236,8 @@ fn toggle_tray_at_cursor(app: &AppHandle, click_pos: Option<PhysicalPosition<f64
     }
 
     if let Some(rt) = app.try_state::<Arc<DesktopRuntimeState>>() {
+        // 取消之前的延迟销毁计时器
+        rt.tray_hide_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = rt.last_tray_shown_at.lock() {
             *g = Some(Instant::now());
         }
@@ -342,11 +361,11 @@ fn toggle_mini_card(app: &AppHandle, force_visible: Option<bool>) {
             .unwrap_or(true)
     });
 
-    // 若目标为隐藏且窗口尚未创建，绝不空建 WebView2 进程浪费内存
+    // 若目标为隐藏，直接销毁悬浮窗 WebView2 进程释放 ~30 MB 内存；再次开启时异步秒建
     if !target_show {
         if let Some(mini) = existing {
             let _ = mini.hide();
-            post_host_message(&mini, r#"{"type":"mini:hidden"}"#);
+            let _ = mini.destroy();
         }
     } else if let Some(mini) = existing.or_else(|| ensure_mini_window(app)) {
         let _ = mini.show();
@@ -505,6 +524,7 @@ fn main() {
                 last_mini_move: Mutex::new(None),
                 last_tray_shown_at: Mutex::new(None),
                 last_tray_anchor: Mutex::new(None),
+                tray_hide_gen: AtomicU64::new(0),
             });
             app.manage(Arc::clone(&runtime));
 

@@ -49,7 +49,7 @@ struct ScannerInner {
     file_cache: HashMap<String, CachedFileResult>,
     conversation_file_map: HashMap<String, PathBuf>,
     latest_rate_limits: HashMap<String, CodexRateLimitSnapshot>,
-    cached_ordered: Option<Vec<UsageLogEntry>>,
+    last_entry_count: i32,
     last_file_count: i32,
     last_disk_cache_save: Option<Instant>,
 }
@@ -99,7 +99,7 @@ impl SessionLogScanner {
                 file_cache,
                 conversation_file_map: HashMap::new(),
                 latest_rate_limits: HashMap::new(),
-                cached_ordered: None,
+                last_entry_count: -1,
                 last_file_count: -1,
                 last_disk_cache_save: None,
             }),
@@ -140,12 +140,19 @@ impl SessionLogScanner {
     }
 
     pub fn scan_incremental(&self) -> (Vec<UsageLogEntry>, SyncStatsResult) {
-        let (entries, info, _) = self.scan_incremental_with_change_flag();
+        let (entries, info, _) = self.scan_incremental_inner(true);
         (entries, info)
     }
 
-    /// 高频增量扫描（支持 5 秒自动轮询）
+    /// 高频增量扫描（支持 5 秒自动轮询；无变更时零克隆直接返回空 Vec，外层保留已加载数据）
     pub fn scan_incremental_with_change_flag(&self) -> (Vec<UsageLogEntry>, SyncStatsResult, bool) {
+        self.scan_incremental_inner(false)
+    }
+
+    fn scan_incremental_inner(
+        &self,
+        always_return_entries: bool,
+    ) -> (Vec<UsageLogEntry>, SyncStatsResult, bool) {
         let started = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -207,11 +214,10 @@ impl SessionLogScanner {
 
         let mut scanned_files = candidates.len() as i32;
         let mut reparsed_count = 0i32;
-        let mut all_entries: Vec<UsageLogEntry> = Vec::new();
-        let mut seen_entry_ids: HashSet<String> = HashSet::new();
+        let mut active_primary_keys: Vec<(String, PathBuf)> = Vec::with_capacity(candidates.len());
         let mut covered_agy_conv_tags: HashSet<String> = HashSet::new();
-        let mut rate_limit_map: HashMap<String, CodexRateLimitSnapshot> = HashMap::new();
 
+        // 阶段 1：仅对比 mtime + length 指纹，只解析变更文件，绝不深拷贝未变更文件的全量记录
         for (file, kind) in candidates {
             let key = normalize_key(&file);
             let Ok(meta) = fs::metadata(&file) else {
@@ -223,12 +229,11 @@ impl SessionLogScanner {
             }
             let write_nanos = system_time_to_nanos(meta.modified().ok());
 
-            let (items, rl) = if let Some(cached) = inner.file_cache.get(&key)
-                && cached.last_write_nanos == write_nanos
-                && cached.length == len
-            {
-                (cached.entries.clone(), cached.latest_rate_limit.clone())
-            } else {
+            let cache_hit = inner
+                .file_cache
+                .get(&key)
+                .is_some_and(|c| c.last_write_nanos == write_nanos && c.length == len);
+            if !cache_hit {
                 let (parsed, parsed_rl) = match kind {
                     SourceKind::AgyDesktop => (Self::parse_antigravity_transcript(&file), None),
                     SourceKind::AgyCli => (Self::parse_antigravity_cli_transcript(&file), None),
@@ -238,58 +243,31 @@ impl SessionLogScanner {
                     }
                 };
                 inner.file_cache.insert(
-                    key,
+                    key.clone(),
                     CachedFileResult {
                         last_write_nanos: write_nanos,
                         length: len,
-                        entries: parsed.clone(),
-                        latest_rate_limit: parsed_rl.clone(),
+                        entries: parsed,
+                        latest_rate_limit: parsed_rl,
                     },
                 );
                 reparsed_count += 1;
-                (parsed, parsed_rl)
-            };
-
-            if let Some(rl_snap) = rl {
-                let rk = rl_snap.seat_key.to_ascii_lowercase();
-                let replace = rate_limit_map
-                    .get(&rk)
-                    .is_none_or(|e| rl_snap.timestamp >= e.timestamp);
-                if replace {
-                    rate_limit_map.insert(rk, rl_snap);
-                }
             }
 
-            for item in items {
-                if let Some(ref cid) = item.conversation_id {
-                    if !cid.trim().is_empty() {
+            if let Some(cached) = inner.file_cache.get(&key) {
+                for item in &cached.entries {
+                    if let Some(ref cid) = item.conversation_id {
                         if cid.len() > 4 && cid[..4].eq_ignore_ascii_case("agy:") {
                             covered_agy_conv_tags.insert(cid[4..].to_ascii_lowercase());
                         }
-                        let cid_key = cid.to_ascii_lowercase();
-                        let new_path_str = file.to_string_lossy().to_ascii_lowercase();
-                        let prefer_existing = inner
-                            .conversation_file_map
-                            .get(&cid_key)
-                            .is_some_and(|existing| {
-                                existing
-                                    .to_string_lossy()
-                                    .to_ascii_lowercase()
-                                    .contains(".system_generated")
-                                    && !new_path_str.contains(".system_generated")
-                            });
-                        if !prefer_existing {
-                            inner.conversation_file_map.insert(cid_key, file.clone());
-                        }
                     }
                 }
-                if seen_entry_ids.insert(item.id.clone()) {
-                    all_entries.push(item);
-                }
             }
+            active_primary_keys.push((key, file));
         }
 
         // 第二波补充源：零锁只读扫描 ~/.gemini/antigravity/conversations/*.db（仅补齐无 transcript.jsonl 的对话与 Swarm 子代理）
+        let mut active_db_keys: Vec<(String, PathBuf)> = Vec::new();
         if self.antigravity_conversations_dir.is_dir() {
             let mut ws_map: Option<HashMap<String, String>> = None;
             let mut swarm_worker_ids: Option<HashSet<String>> = None;
@@ -314,12 +292,11 @@ impl SessionLogScanner {
                     continue;
                 }
 
-                let db_entries = if let Some(cached) = inner.file_cache.get(&db_key)
-                    && cached.last_write_nanos == wal_write
-                    && cached.length == wal_len
-                {
-                    cached.entries.clone()
-                } else {
+                let cache_hit = inner
+                    .file_cache
+                    .get(&db_key)
+                    .is_some_and(|c| c.last_write_nanos == wal_write && c.length == wal_len);
+                if !cache_hit {
                     let ws = ws_map.get_or_insert_with(|| {
                         AntigravityNativeTelemetryReader::read_workspace_summary_map(
                             &self.antigravity_root_dir,
@@ -340,35 +317,20 @@ impl SessionLogScanner {
                         }
                     }
                     inner.file_cache.insert(
-                        db_key,
+                        db_key.clone(),
                         CachedFileResult {
                             last_write_nanos: wal_write,
                             length: wal_len,
-                            entries: parsed.clone(),
+                            entries: parsed,
                             latest_rate_limit: None,
                         },
                     );
                     reparsed_count += 1;
-                    parsed
-                };
-
-                for item in db_entries {
-                    if let Some(ref cid) = item.conversation_id {
-                        if !cid.trim().is_empty() {
-                            inner
-                                .conversation_file_map
-                                .entry(cid.to_ascii_lowercase())
-                                .or_insert_with(|| db_file.clone());
-                        }
-                    }
-                    if seen_entry_ids.insert(item.id.clone()) {
-                        all_entries.push(item);
-                    }
                 }
+
+                active_db_keys.push((db_key, db_file));
             }
         }
-
-        inner.latest_rate_limits = rate_limit_map;
 
         let before_cache_len = inner.file_cache.len();
         inner.file_cache.retain(|k, _| seen_files.contains(k));
@@ -387,27 +349,102 @@ impl SessionLogScanner {
             }
         }
 
-        let changed = inner.cached_ordered.is_none()
+        let changed = inner.last_entry_count < 0
             || reparsed_count > 0
             || removed_any
             || scanned_files != inner.last_file_count;
 
-        let ordered = if !changed {
-            inner.cached_ordered.clone().unwrap_or_default()
-        } else {
-            all_entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-            inner.cached_ordered = Some(all_entries.clone());
-            inner.last_file_count = scanned_files;
-            all_entries
-        };
+        // 零克隆快路径：无任何文件增删改时直接返回空 Vec，避免每 5 秒全量深拷贝与排序
+        if !changed && !always_return_entries {
+            let info = SyncStatsResult {
+                synced_at: Utc::now().fixed_offset(),
+                scanned_files,
+                parsed_entries: inner.last_entry_count.max(0),
+                elapsed_ms: started.elapsed().as_millis() as i64,
+            };
+            return (Vec::new(), info, false);
+        }
+
+        // 阶段 2：仅在发生变更（或调用方显式要求全量记录）时合并去重并排序
+        let mut all_entries: Vec<UsageLogEntry> = Vec::new();
+        let mut seen_entry_ids: HashSet<String> = HashSet::new();
+        let mut rate_limit_map: HashMap<String, CodexRateLimitSnapshot> = HashMap::new();
+        let mut conv_map_updates: Vec<(String, PathBuf, bool)> = Vec::new();
+
+        for (key, file) in active_primary_keys {
+            let Some(cached) = inner.file_cache.get(&key) else {
+                continue;
+            };
+            if let Some(ref rl_snap) = cached.latest_rate_limit {
+                let rk = rl_snap.seat_key.to_ascii_lowercase();
+                let replace = rate_limit_map
+                    .get(&rk)
+                    .is_none_or(|e| rl_snap.timestamp >= e.timestamp);
+                if replace {
+                    rate_limit_map.insert(rk, rl_snap.clone());
+                }
+            }
+            for item in &cached.entries {
+                if let Some(ref cid) = item.conversation_id {
+                    if !cid.trim().is_empty() {
+                        conv_map_updates.push((cid.to_ascii_lowercase(), file.clone(), true));
+                    }
+                }
+                if seen_entry_ids.insert(item.id.clone()) {
+                    all_entries.push(item.clone());
+                }
+            }
+        }
+
+        for (db_key, db_file) in active_db_keys {
+            let Some(cached) = inner.file_cache.get(&db_key) else {
+                continue;
+            };
+            for item in &cached.entries {
+                if let Some(ref cid) = item.conversation_id {
+                    if !cid.trim().is_empty() {
+                        conv_map_updates.push((cid.to_ascii_lowercase(), db_file.clone(), false));
+                    }
+                }
+                if seen_entry_ids.insert(item.id.clone()) {
+                    all_entries.push(item.clone());
+                }
+            }
+        }
+
+        for (cid_key, file, is_primary) in conv_map_updates {
+            if is_primary {
+                let new_path_str = file.to_string_lossy().to_ascii_lowercase();
+                let prefer_existing = inner
+                    .conversation_file_map
+                    .get(&cid_key)
+                    .is_some_and(|existing| {
+                        existing
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(".system_generated")
+                            && !new_path_str.contains(".system_generated")
+                    });
+                if !prefer_existing {
+                    inner.conversation_file_map.insert(cid_key, file);
+                }
+            } else {
+                inner.conversation_file_map.entry(cid_key).or_insert(file);
+            }
+        }
+
+        inner.latest_rate_limits = rate_limit_map;
+        all_entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        inner.last_file_count = scanned_files;
+        inner.last_entry_count = all_entries.len() as i32;
 
         let info = SyncStatsResult {
             synced_at: Utc::now().fixed_offset(),
             scanned_files,
-            parsed_entries: ordered.len() as i32,
+            parsed_entries: all_entries.len() as i32,
             elapsed_ms: started.elapsed().as_millis() as i64,
         };
-        (ordered, info, changed)
+        (all_entries, info, changed)
     }
 
     pub fn parse_antigravity_cli_transcript(file_path: &Path) -> Vec<UsageLogEntry> {

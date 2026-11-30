@@ -337,6 +337,8 @@ export interface OverviewResponse {
   os: 'win' | 'mac';
   arch: string;
   memoryMb: number;
+  totalMemoryMb?: number;
+  processTreeCount?: number;
   lockedNic?: NetworkAdapterInfo | null;
   hasDetectedTunnel: boolean;
   excludedVirtualNics: NetworkAdapterInfo[];

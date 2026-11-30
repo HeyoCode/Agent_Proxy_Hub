@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::jsonc::{
     is_empty_json_object, parse_jsonc, try_patch_object_in_place, try_restore_properties_in_place,
@@ -117,6 +117,8 @@ static PROC_SNAPSHOT_CACHE: Lazy<Mutex<(Instant, HashSet<String>)>> = Lazy::new(
         HashSet::new(),
     ))
 });
+
+static PROC_SYS_POOL: Lazy<Mutex<System>> = Lazy::new(|| Mutex::new(System::new()));
 
 static SAFE_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[^a-zA-Z0-9_-]").unwrap());
 static MANAGED_BLOCK_RE: Lazy<Regex> = Lazy::new(|| {
@@ -320,7 +322,11 @@ impl AppProxyTakeoverService {
         let mut killed = 0usize;
 
         let mut sys = System::new();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
         for (pid, proc_info) in sys.processes() {
             if pid.as_u32() == current_pid {
                 continue;
@@ -1967,23 +1973,45 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
         let Ok(mut guard) = PROC_SNAPSHOT_CACHE.lock() else {
             return false;
         };
-        if guard.0.elapsed() > Duration::from_secs(3) {
-            let mut sys = System::new();
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+        if guard.0.elapsed() > Duration::from_secs(5) {
             let mut fresh = HashSet::new();
-            for proc_info in sys.processes().values() {
-                let raw_name = proc_info.name().to_string_lossy();
-                let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
-                if stem.is_empty() {
-                    continue;
-                }
-                if stem.eq_ignore_ascii_case("codex") {
-                    let exe_path = proc_info.exe().map(|p| p.to_string_lossy().to_string());
-                    if is_bundled_desktop_codex_path(exe_path.as_deref()) {
+            if let Ok(mut sys) = PROC_SYS_POOL.lock() {
+                // 仅轻量枚举进程名，严禁触发 ProcessRefreshKind::everything() 全量 OpenProcess
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::nothing(),
+                );
+                let mut codex_pids = Vec::new();
+                for (pid, proc_info) in sys.processes() {
+                    let raw_name = proc_info.name().to_string_lossy();
+                    let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
+                    if stem.is_empty() {
                         continue;
                     }
+                    if stem.eq_ignore_ascii_case("codex") {
+                        codex_pids.push(*pid);
+                        continue;
+                    }
+                    fresh.insert(stem.to_lowercase());
                 }
-                fresh.insert(stem.to_lowercase());
+                if !codex_pids.is_empty() {
+                    sys.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&codex_pids),
+                        false,
+                        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+                    );
+                    for pid in codex_pids {
+                        if let Some(proc_info) = sys.process(pid) {
+                            let exe_path =
+                                proc_info.exe().map(|p| p.to_string_lossy().to_string());
+                            if !is_bundled_desktop_codex_path(exe_path.as_deref()) {
+                                fresh.insert("codex".to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             guard.0 = Instant::now();
             guard.1 = fresh;

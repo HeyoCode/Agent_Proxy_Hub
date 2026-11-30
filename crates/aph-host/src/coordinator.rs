@@ -18,12 +18,12 @@ use aph_telemetry::{
 };
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -510,11 +510,15 @@ impl HubCoordinator {
             None,
         );
 
+        let mem = sample_process_memory_snapshot();
+
         json!({
             "project": ProjectMetadata::to_dto(),
             "os": if cfg!(target_os = "macos") { "mac" } else { "win" },
             "arch": std::env::consts::ARCH,
-            "memoryMb": current_process_memory_mb(),
+            "memoryMb": mem.core_mb,
+            "totalMemoryMb": mem.tree_mb,
+            "processTreeCount": mem.tree_count,
             "lockedNic": locked_nic,
             "hasDetectedTunnel": self.nic_manager.has_detected_clash_or_tunnel(),
             "excludedVirtualNics": excluded_virtuals,
@@ -738,10 +742,106 @@ pub fn build_cli_snippets(
     map
 }
 
-fn current_process_memory_mb() -> f64 {
-    let mut sys = System::new();
+#[derive(Debug, Clone, Copy)]
+struct MemorySnapshot {
+    core_mb: f64,
+    tree_mb: f64,
+    tree_count: usize,
+}
+
+struct ProcessMemorySampler {
+    sys: System,
+    last_core_at: Option<Instant>,
+    last_tree_at: Option<Instant>,
+    cached: MemorySnapshot,
+}
+
+fn sample_process_memory_snapshot() -> MemorySnapshot {
+    static SAMPLER: OnceLock<Mutex<ProcessMemorySampler>> = OnceLock::new();
+    let mutex = SAMPLER.get_or_init(|| {
+        Mutex::new(ProcessMemorySampler {
+            sys: System::new(),
+            last_core_at: None,
+            last_tree_at: None,
+            cached: MemorySnapshot {
+                core_mb: 0.0,
+                tree_mb: 0.0,
+                tree_count: 1,
+            },
+        })
+    });
+
+    let Ok(mut state) = mutex.lock() else {
+        return MemorySnapshot {
+            core_mb: 0.0,
+            tree_mb: 0.0,
+            tree_count: 1,
+        };
+    };
+
     let pid = Pid::from_u32(std::process::id());
-    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-    let bytes = sys.process(pid).map(|p| p.memory()).unwrap_or(0);
-    ((bytes as f64 / 1024.0 / 1024.0) * 10.0).round() / 10.0
+    let need_tree = state
+        .last_tree_at
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(6));
+    let need_core = need_tree
+        || state
+            .last_core_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200));
+
+    if need_tree {
+        // 每 6 秒以最轻量 ProcessRefreshKind::nothing().with_memory() 采样整棵进程树（含 WebView2 子进程）
+        state.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        let mut children_map: HashMap<Pid, Vec<Pid>> = HashMap::new();
+        for (p, info) in state.sys.processes() {
+            if let Some(parent) = info.parent() {
+                children_map.entry(parent).or_default().push(*p);
+            }
+        }
+        let mut visited: HashSet<Pid> = HashSet::new();
+        let mut queue: VecDeque<Pid> = VecDeque::new();
+        queue.push_back(pid);
+        visited.insert(pid);
+        let mut total_bytes: u64 = 0;
+        let mut core_bytes: u64 = 0;
+        while let Some(cur) = queue.pop_front() {
+            if let Some(proc_info) = state.sys.process(cur) {
+                let m = proc_info.memory();
+                total_bytes = total_bytes.saturating_add(m);
+                if cur == pid {
+                    core_bytes = m;
+                }
+            }
+            if let Some(kids) = children_map.get(&cur) {
+                for &k in kids {
+                    if visited.insert(k) {
+                        queue.push_back(k);
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        state.last_tree_at = Some(now);
+        state.last_core_at = Some(now);
+        state.cached = MemorySnapshot {
+            core_mb: ((core_bytes as f64 / 1024.0 / 1024.0) * 10.0).round() / 10.0,
+            tree_mb: ((total_bytes as f64 / 1024.0 / 1024.0) * 10.0).round() / 10.0,
+            tree_count: visited.len().max(1),
+        };
+    } else if need_core {
+        // 高频期仅刷新自身单个 PID 内存，零全表扫描
+        state.sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            false,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        let core_bytes = state.sys.process(pid).map(|p| p.memory()).unwrap_or(0);
+        state.cached.core_mb = ((core_bytes as f64 / 1024.0 / 1024.0) * 10.0).round() / 10.0;
+        state.last_core_at = Some(Instant::now());
+    }
+
+    state.cached
 }

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppSeat, OverviewResponse, api, formatBytes, formatRate } from '../api';
 import { loadPrivacyMode, maskEndpoint, maskIp } from '../privacy';
+import { applyResolvedTheme, loadThemePreference, resolveTheme } from '../theme';
 import { isDesktopShell, sendWindowCommand, subscribeTrayVisibility } from '../windowBridge';
 import { CheckTinyIcon, GitHubIcon, RefreshSpinIcon } from './Icons';
 
@@ -44,6 +45,7 @@ export const TrayQuickPanel: React.FC = () => {
     const unsub = subscribeTrayVisibility(nextVisible => {
       setVisible(nextVisible);
       setPrivacyMode(loadPrivacyMode());
+      applyResolvedTheme(resolveTheme(loadThemePreference()));
       if (nextVisible) void reload();
     });
     const onStorage = (e: StorageEvent) => {
@@ -289,7 +291,8 @@ export const TrayQuickPanel: React.FC = () => {
           <span className="tray-footer-sep">·</span>
           <button
             type="button"
-            className="tray-link-btn"
+            className="tray-link-btn version-btn"
+            title={`查看 GitHub 仓库 (v${project?.version ?? '2.0.0-alpha.1'})`}
             onClick={() => {
               sendWindowCommand({
                 type: 'window:openUrl',
@@ -299,7 +302,7 @@ export const TrayQuickPanel: React.FC = () => {
             }}
           >
             <GitHubIcon size={11} />
-            <span>v{project?.version ?? '0.8.9'}</span>
+            <span>v{project?.version ?? '2.0.0-alpha.1'}</span>
           </button>
           <span className="tray-footer-sep">·</span>
           <button
