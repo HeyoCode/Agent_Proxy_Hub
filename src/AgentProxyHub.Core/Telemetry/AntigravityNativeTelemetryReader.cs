@@ -230,7 +230,12 @@ public static class AntigravityNativeTelemetryReader
             catch { }
         }
         if (s.StartsWith("file:///", StringComparison.OrdinalIgnoreCase))
-            s = Uri.UnescapeDataString(s[8..]);
+        {
+            if (Uri.TryCreate(s, UriKind.Absolute, out var fileUri))
+                s = fileUri.LocalPath;
+            else
+                s = Uri.UnescapeDataString(OperatingSystem.IsWindows() ? s[8..] : s[7..]);
+        }
         return s.Trim();
     }
 
@@ -433,9 +438,19 @@ public static class AntigravityNativeTelemetryReader
         public static int OpenReadOnly(string path, out IntPtr db)
         {
             int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX;
-            return OperatingSystem.IsWindows()
+            int rc = OperatingSystem.IsWindows()
                 ? Win.sqlite3_open_v2(path, out db, flags, null)
                 : Unix.sqlite3_open_v2(path, out db, flags, null);
+            if (rc == SQLITE_OK && db != IntPtr.Zero)
+            {
+                try
+                {
+                    if (OperatingSystem.IsWindows()) Win.sqlite3_busy_timeout(db, 1500);
+                    else Unix.sqlite3_busy_timeout(db, 1500);
+                }
+                catch { }
+            }
+            return rc;
         }
 
         public static void Close(IntPtr db)
@@ -500,10 +515,11 @@ public static class AntigravityNativeTelemetryReader
 
         private static byte[]? ReadBlob(IntPtr stmt, int col)
         {
-            int len = OperatingSystem.IsWindows() ? Win.sqlite3_column_bytes(stmt, col) : Unix.sqlite3_column_bytes(stmt, col);
-            if (len <= 0 || len > 16 * 1024 * 1024) return null;
+            // 按 SQLite C API 规范，先取 sqlite3_column_blob 再取 sqlite3_column_bytes
             IntPtr ptr = OperatingSystem.IsWindows() ? Win.sqlite3_column_blob(stmt, col) : Unix.sqlite3_column_blob(stmt, col);
             if (ptr == IntPtr.Zero) return null;
+            int len = OperatingSystem.IsWindows() ? Win.sqlite3_column_bytes(stmt, col) : Unix.sqlite3_column_bytes(stmt, col);
+            if (len <= 0 || len > 16 * 1024 * 1024) return null;
             byte[] buf = new byte[len];
             Marshal.Copy(ptr, buf, 0, len);
             return buf;
@@ -518,23 +534,25 @@ public static class AntigravityNativeTelemetryReader
         private static class Win
         {
             private const string Dll = "winsqlite3.dll";
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern int sqlite3_open_v2([MarshalAs(UnmanagedType.LPUTF8Str)] string filename, out IntPtr ppDb, int flags, [MarshalAs(UnmanagedType.LPUTF8Str)] string? zVfs);
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
+            public static extern int sqlite3_busy_timeout(IntPtr db, int ms);
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern int sqlite3_close_v2(IntPtr db);
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern int sqlite3_prepare_v2(IntPtr db, [MarshalAs(UnmanagedType.LPUTF8Str)] string zSql, int nByte, out IntPtr ppStmt, IntPtr pzTail);
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern int sqlite3_step(IntPtr stmt);
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern int sqlite3_finalize(IntPtr stmt);
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern long sqlite3_column_int64(IntPtr stmt, int iCol);
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern IntPtr sqlite3_column_blob(IntPtr stmt, int iCol);
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern IntPtr sqlite3_column_text(IntPtr stmt, int iCol);
-            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
             public static extern int sqlite3_column_bytes(IntPtr stmt, int iCol);
         }
 
@@ -543,6 +561,8 @@ public static class AntigravityNativeTelemetryReader
             private const string Dll = "sqlite3";
             [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
             public static extern int sqlite3_open_v2([MarshalAs(UnmanagedType.LPUTF8Str)] string filename, out IntPtr ppDb, int flags, [MarshalAs(UnmanagedType.LPUTF8Str)] string? zVfs);
+            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            public static extern int sqlite3_busy_timeout(IntPtr db, int ms);
             [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
             public static extern int sqlite3_close_v2(IntPtr db);
             [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]

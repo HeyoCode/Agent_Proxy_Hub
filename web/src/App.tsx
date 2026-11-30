@@ -17,7 +17,7 @@ import {
   UsageNavIcon
 } from './components/Icons';
 import { SegmentedTabs } from './components/SegmentedTabs';
-import { loadPrivacyMode, savePrivacyMode } from './privacy';
+import { loadPrivacyMode, maskIp, savePrivacyMode } from './privacy';
 import {
   ResolvedTheme,
   ThemePreference,
@@ -46,7 +46,7 @@ type TabKey = 'overview' | 'usage' | 'nodes' | 'apps' | 'isolation';
 
 const FALLBACK_PROJECT = {
   name: 'Agent Proxy Hub',
-  version: '0.8.8',
+  version: '0.8.9',
   repoOwner: 'HeyoCode',
   repoName: 'Agent_Proxy_Hub',
   repoSlug: 'HeyoCode/Agent_Proxy_Hub',
@@ -127,9 +127,19 @@ export const App: React.FC = () => {
     return subscribeMaximizedState(setMaximized);
   }, []);
 
+  const toastTimerRef = useRef<number | null>(null);
+  const dismissedUpdateVerRef = useRef(dismissedUpdateVer);
+  dismissedUpdateVerRef.current = dismissedUpdateVer;
+
   const toast = useCallback((msg: string) => {
     setToastMsg(msg);
-    window.setTimeout(() => setToastMsg(prev => (prev === msg ? null : prev)), 2600);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMsg(null);
+      toastTimerRef.current = null;
+    }, 2600);
   }, []);
 
   const reloadOverview = useCallback(async () => {
@@ -236,7 +246,7 @@ export const App: React.FC = () => {
     const t = window.setTimeout(() => {
       void api.checkUpdate(false).then(res => {
         setUpdateInfo(res);
-        if (res.hasUpdate && res.latestVersion !== dismissedUpdateVer) {
+        if (res.hasUpdate && res.latestVersion !== dismissedUpdateVerRef.current) {
           toast(`发现新版本 v${res.latestVersion}，点击顶栏「升级」即可一键更新`);
         }
       }).catch(() => {});
@@ -245,11 +255,12 @@ export const App: React.FC = () => {
       window.clearTimeout(vj);
       window.clearTimeout(t);
     };
-  }, [dismissedUpdateVer, toast]);
+  }, [toast]);
+
+  const isUpgrading = upgradeProgress?.state === 'downloading' || upgradeProgress?.state === 'verifying';
 
   useEffect(() => {
-    if (!upgradeProgress || (upgradeProgress.state !== 'downloading' && upgradeProgress.state !== 'verifying'))
-      return;
+    if (!isUpgrading) return;
     const timer = window.setInterval(() => {
       void api.getUpgradeStatus().then(st => {
         setUpgradeProgress(st);
@@ -263,7 +274,7 @@ export const App: React.FC = () => {
       }).catch(() => {});
     }, 600);
     return () => window.clearInterval(timer);
-  }, [upgradeProgress, toast]);
+  }, [isUpgrading, toast]);
 
   async function handleStartOneClickUpgrade() {
     if (startingUpgrade) return;
@@ -315,8 +326,15 @@ export const App: React.FC = () => {
         setOverview(prev => (prev ? { ...prev, trafficSnapshots: ov.trafficSnapshots } : ov));
         return;
       }
+      // 推送完整 WS 帧时同步递增 HTTP 序号，防止滞后在途 getOverview 响应覆盖更新的 WS 快照
+      overviewSeqRef.current += 1;
       setOverview(ov);
-    }, setWsConnected);
+    }, connected => {
+      setWsConnected(connected);
+      if (!connected) {
+        lastWsRevRef.current = -1;
+      }
+    });
     return () => unsubWs();
   }, [reloadOverview]);
 
@@ -338,9 +356,20 @@ export const App: React.FC = () => {
     }
   }, [overview, selectedSeatId]);
 
+  const hasAnyModalOpen = Boolean(versionJump || showRepoModal || showLogsModal || showManual || showBatch);
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key === 'Escape') {
+        if (versionJump) { setVersionJump(null); return; }
+        if (showRepoModal) { setShowRepoModal(false); return; }
+        if (showLogsModal) { setShowLogsModal(false); return; }
+        if (showManual || showBatch) { setShowManual(false); setShowBatch(false); return; }
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || hasAnyModalOpen) return;
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') return;
       const map: Record<string, TabKey> = {
         '1': 'overview',
         '2': 'usage',
@@ -355,7 +384,7 @@ export const App: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [hasAnyModalOpen, versionJump, showRepoModal, showLogsModal, showManual, showBatch]);
 
   const project = overview?.project ?? FALLBACK_PROJECT;
 
@@ -384,7 +413,7 @@ export const App: React.FC = () => {
   }
 
   const lockedNicLabel = overview?.lockedNic
-    ? `${overview.lockedNic.name} (${overview.lockedNic.iPv4Address ?? '在线'})`
+    ? `${overview.lockedNic.name} (${overview.lockedNic.iPv4Address ? maskIp(overview.lockedNic.iPv4Address, privacyMode) : '在线'})`
     : '扫描中';
   const activeSeatsCount = overview?.seats.filter(s => s.enabled).length ?? 0;
   const totalSeatsCount = overview?.seats.length ?? 4;
@@ -645,7 +674,7 @@ export const App: React.FC = () => {
                   onToast={toast}
                 />
               )}
-              {tab === 'isolation' && <IsolationView onReloadOverview={reloadOverview} onToast={toast} />}
+              {tab === 'isolation' && <IsolationView privacyMode={privacyMode} onReloadOverview={reloadOverview} onToast={toast} />}
             </div>
           )}
         </main>

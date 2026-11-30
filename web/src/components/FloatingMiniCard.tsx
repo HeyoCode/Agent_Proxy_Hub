@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, OverviewResponse, connectOverviewStream, formatBytes, formatRate } from '../api';
-import { isDesktopShell, subscribeMiniVisibility } from '../windowBridge';
+import { NativeBridgePayload, isDesktopShell, sendWindowCommand, subscribeMiniVisibility } from '../windowBridge';
 import { BrandLogoIcon, SeatBrandIcon, WinCloseIcon } from './Icons';
 
 export const FloatingMiniCard: React.FC = () => {
@@ -62,8 +62,20 @@ export const FloatingMiniCard: React.FC = () => {
   const rxSec = snaps.reduce((acc, s) => acc + (s.bytesRxPerSec ?? 0), 0);
   const activeConns = snaps.reduce((acc, s) => acc + (s.activeConnections ?? 0), 0);
 
-  const postMini = (msg: Record<string, unknown>) => {
-    window.chrome?.webview?.postMessage(msg);
+  const postMini = (msg: NativeBridgePayload) => {
+    if (isDesktopShell()) {
+      sendWindowCommand(msg);
+      return;
+    }
+    if (msg.type === 'mini:openMain') {
+      if (window.opener && !window.opener.closed) {
+        window.opener.focus();
+      } else {
+        window.open('/', '_blank');
+      }
+    } else if (msg.type === 'mini:close') {
+      window.close();
+    }
   };
 
   const handleToggleSeat = async (seatId: string, currentEnabled: boolean) => {

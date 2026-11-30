@@ -37,7 +37,7 @@ const PAGE_SIZE_OPTIONS = [
   { value: '50', label: '每页 50 条' }
 ];
 
-export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }) => {
+export const UsageStatsView: React.FC<Props> = React.memo(({ privacyMode = false, onToast }) => {
   const urlRange = new URLSearchParams(window.location.search).get('range');
   const [range, setRange] = useState<string>(
     urlRange && ['today', '24h', '7d', '30d', 'all'].includes(urlRange) ? urlRange : 'today'
@@ -137,26 +137,44 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
     }
   }
 
+  const loadSeqRef = useRef(0);
+
   const loadAll = useCallback(async (targetPage: number, silent = false) => {
-    if (inFlightRef.current) return;
+    // 后台静默轮询若已有请求在途则跳过；用户主动切换筛选/翻页永不丢弃，并用序号防旧响应覆盖
+    if (silent && inFlightRef.current) return;
+    const seq = ++loadSeqRef.current;
     inFlightRef.current = true;
     try {
       const [dash, rules] = await Promise.all([
         api.getStatsDashboard({ range, appFilter, modelFilter, page: targetPage, pageSize }),
         api.getPricings()
       ]);
+      if (seq !== loadSeqRef.current) return;
       setData(dash);
       setPricings(rules);
       setLoadError(null);
     } catch (err) {
-      if (!silent) {
+      if (seq === loadSeqRef.current && !silent) {
         setLoadError(err instanceof Error ? err.message : '统计数据加载失败');
       }
     } finally {
-      inFlightRef.current = false;
-      setLoadingInitial(false);
+      if (seq === loadSeqRef.current) {
+        inFlightRef.current = false;
+        setLoadingInitial(false);
+      }
     }
   }, [range, appFilter, modelFilter, pageSize]);
+
+  useEffect(() => {
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (auditReport) setAuditReport(null);
+      else if (pricingDraft) setPricingDraft(null);
+      else if (quotaModalOpen) setQuotaModalOpen(false);
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [auditReport, pricingDraft, quotaModalOpen]);
 
   useEffect(() => {
     void loadAll(page);
@@ -1145,45 +1163,46 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
 
               <div className="soft-divider" />
 
-              {/* 第三层：Claude Code 官方 OAuth 实时配额开关 */}
+              {/* 第三层：官方 OAuth / 多平台只读实时配额开关 */}
               <div
                 style={{
                   display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 12,
+                  flexDirection: 'column',
+                  gap: 2,
                   background: 'var(--bg-subtle)',
                   padding: '10px 12px',
                   borderRadius: 10
                 }}
               >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
-                    Claude Code 官方 OAuth 实时配额（可选）
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
+                      Claude Code 官方 OAuth 实时配额（可选）
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                      只读本地 <code>~/.claude/.credentials.json</code>，强制经由 Claude 席位独立出口请求，最低 5m 缓存防 429
+                    </div>
                   </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                    只读本地 <code>~/.claude/.credentials.json</code>，强制经由 Claude 席位独立出口请求，最低 5m 缓存防 429
-                  </div>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-                  <input
-                    className="clean-input num"
-                    type="number"
-                    min="5"
-                    max="120"
-                    style={{ width: 64, height: 28, fontSize: 11.5 }}
-                    title="轮询冷却间隔（分钟，最低 5 分钟）"
-                    value={quotaDraft.claudeOAuthPollMinutes ?? 5}
-                    onChange={e => setQuotaDraft(d => ({ ...d, claudeOAuthPollMinutes: Math.max(5, Number(e.target.value) || 5) }))}
-                  />
-                  <label className="mini-tiny-switch" title="启用 Claude Code OAuth 实时配额">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                     <input
-                      type="checkbox"
-                      checked={Boolean(quotaDraft.enableClaudeOAuthQuota)}
-                      onChange={e => setQuotaDraft(d => ({ ...d, enableClaudeOAuthQuota: e.target.checked }))}
+                      className="clean-input num"
+                      type="number"
+                      min="5"
+                      max="120"
+                      style={{ width: 64, height: 28, fontSize: 11.5 }}
+                      title="轮询冷却间隔（分钟，最低 5 分钟）"
+                      value={quotaDraft.claudeOAuthPollMinutes ?? 5}
+                      onChange={e => setQuotaDraft(d => ({ ...d, claudeOAuthPollMinutes: Math.max(5, Number(e.target.value) || 5) }))}
                     />
-                    <span className="mini-tiny-slider" />
-                  </label>
+                    <label className="mini-tiny-switch" title="启用 Claude Code OAuth 实时配额">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(quotaDraft.enableClaudeOAuthQuota)}
+                        onChange={e => setQuotaDraft(d => ({ ...d, enableClaudeOAuthQuota: e.target.checked }))}
+                      />
+                      <span className="mini-tiny-slider" />
+                    </label>
+                  </div>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, paddingTop: 8, marginTop: 8, borderTop: '1px solid var(--divider)' }}>
                   <div>
@@ -1223,15 +1242,17 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
                 按席位定制计费、周重置锚点与外部配额 CLI 命令（JSON Provider）
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {(['agy', 'claude', 'codex', 'cursor'] as const).map(seatKey => {
-                  const labelMap: Record<string, string> = { agy: 'Antigravity', claude: 'Claude Code', codex: 'Codex CLI', cursor: 'Cursor' };
+                {(['agy', 'claude', 'chatgpt', 'cursor'] as const).map(seatKey => {
+                  const labelMap: Record<string, string> = { agy: 'Antigravity', claude: 'Claude Code', chatgpt: 'Codex / ChatGPT', cursor: 'Cursor' };
                   const cmdPlaceholderMap: Record<string, string> = {
                     agy: '外部配额命令（可选，如 agusage --json）',
                     claude: '外部配额命令（可选，如 codexbar --json）',
-                    codex: '外部配额命令（Codex 已原生解析日志，通常留空）',
+                    chatgpt: '外部配额命令（Codex 已原生解析日志，通常留空）',
                     cursor: '外部配额命令（可选，如 codexbar --json）'
                   };
-                  const cur: SeatQuotaRule = quotaDraft.seatRules[seatKey] ?? { billingMode: 'auto' };
+                  const cur: SeatQuotaRule = quotaDraft.seatRules[seatKey]
+                    ?? (seatKey === 'chatgpt' ? quotaDraft.seatRules['codex'] : undefined)
+                    ?? { billingMode: 'auto' };
                   const templateVal = (() => {
                     if (cur.billingMode === 'auto') return 'auto';
                     if (cur.billingMode === 'budget_usd') return 'daily_usd';
@@ -1241,10 +1262,15 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
                   })();
 
                   const setSeatRule = (patch: Partial<SeatQuotaRule>) => {
-                    setQuotaDraft(d => ({
-                      ...d,
-                      seatRules: { ...d.seatRules, [seatKey]: { ...cur, ...patch } }
-                    }));
+                    setQuotaDraft(d => {
+                      const prevRule: SeatQuotaRule = d.seatRules[seatKey]
+                        ?? (seatKey === 'chatgpt' ? d.seatRules['codex'] : undefined)
+                        ?? { billingMode: 'auto' };
+                      return {
+                        ...d,
+                        seatRules: { ...d.seatRules, [seatKey]: { ...prevRule, ...patch } }
+                      };
+                    });
                   };
 
                   return (
@@ -1267,7 +1293,7 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
                           value={templateVal}
                           onChange={e => {
                             const v = e.target.value;
-                            if (v === 'auto') setSeatRule({ billingMode: 'auto', primaryWindowMinutes: null, secondaryWindowMinutes: null });
+                            if (v === 'auto') setSeatRule({ billingMode: 'auto', primaryWindowMinutes: null, secondaryWindowMinutes: null, primaryLimit: null, dailyBudgetUsd: null });
                             else if (v === '5h_and_weekly') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 300, secondaryWindowMinutes: 10080 });
                             else if (v === 'weekly_only') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 10080, secondaryWindowMinutes: null });
                             else if (v === 'daily_only') setSeatRule({ billingMode: 'subscription_windows', primaryWindowMinutes: 1440, secondaryWindowMinutes: null });
@@ -1398,8 +1424,8 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
       )}
 
       {auditReport && (
-        <div className="modal-backdrop" onClick={() => setAuditReport(null)}>
-          <div className="modal-surface" style={{ width: 680, maxWidth: '94vw', maxHeight: '86vh', overflowY: 'auto' }} onClick={e => e.stopPropagation()}>
+        <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={() => setAuditReport(null)}>
+          <div className="modal-surface" style={{ width: 680, maxWidth: '94vw', maxHeight: '86vh', overflowY: 'auto', padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 14 }} onClick={e => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
                 <div className="card-title-sm">单会话上下文膨胀与工具调用审计</div>
@@ -1492,4 +1518,4 @@ export const UsageStatsView: React.FC<Props> = ({ privacyMode = false, onToast }
       )}
     </div>
   );
-};
+});

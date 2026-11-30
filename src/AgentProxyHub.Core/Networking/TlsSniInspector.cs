@@ -85,10 +85,15 @@ public static class TlsSniInspector
                     sniPos += 3;
                     if (sniPos + nameLen > sniEnd) break;
 
-                    if (nameType == 0x00 && nameLen > 0)
+                    if (nameType == 0x00 && nameLen > 0 && nameLen <= 255)
                     {
-                        serverName = Encoding.ASCII.GetString(data.Slice(sniPos, nameLen));
-                        return !string.IsNullOrWhiteSpace(serverName);
+                        string candidate = Encoding.ASCII.GetString(data.Slice(sniPos, nameLen));
+                        if (IsValidHostname(candidate))
+                        {
+                            serverName = candidate;
+                            return true;
+                        }
+                        return false;
                     }
                     sniPos += nameLen;
                 }
@@ -98,5 +103,24 @@ public static class TlsSniInspector
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// 校验 SNI / 目标主机名仅包含合法 ASCII 主机字符，彻底阻断 CRLF/控制字符/空白注入
+    /// </summary>
+    public static bool IsValidHostname(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host) || host.Length > 255)
+            return false;
+
+        foreach (char c in host)
+        {
+            bool ok = (c >= 'a' && c <= 'z')
+                      || (c >= 'A' && c <= 'Z')
+                      || (c >= '0' && c <= '9')
+                      || c is '.' or '-' or '_';
+            if (!ok) return false;
+        }
+        return true;
     }
 }

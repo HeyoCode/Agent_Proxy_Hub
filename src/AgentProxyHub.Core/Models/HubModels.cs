@@ -86,14 +86,19 @@ public sealed class ProxyNode
         $"{Protocol}|{Host.Trim().ToLowerInvariant()}|{Port}|{Username?.Trim() ?? string.Empty}|{Method?.Trim().ToLowerInvariant() ?? string.Empty}";
 
     /// <summary>
-    /// 节点核心配置不可变指纹摘要（含落地主机、端口、凭据与 TLS 参数，用于检测订阅刷新是否悄然更换了出口）
+    /// 节点核心配置不可变指纹摘要（含落地主机、端口、凭据、TLS 与 L2 扩展参数，用于检测订阅刷新是否悄然更换了出口或传输参数）
     /// </summary>
     [JsonIgnore]
     public string ConfigSnapshotHash
     {
         get
         {
-            string raw = $"{Protocol}|{Host.Trim().ToLowerInvariant()}|{Port}|{Username ?? ""}|{Password ?? ""}|{Method ?? ""}|{Sni ?? ""}|{AllowInsecure}";
+            string extraPart = Extra is { Count: > 0 }
+                ? string.Join("&", Extra
+                    .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                    .Select(kv => $"{kv.Key.ToLowerInvariant()}={kv.Value}"))
+                : string.Empty;
+            string raw = $"{Protocol}|{Host.Trim().ToLowerInvariant()}|{Port}|{Username ?? ""}|{Password ?? ""}|{Method ?? ""}|{Sni ?? ""}|{AllowInsecure}|{extraPart}";
             byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
             return Convert.ToHexString(hash.AsSpan(0, 8)).ToLowerInvariant();
         }
@@ -743,7 +748,7 @@ public sealed class SidecarEngineStatus
 public static class ProjectMetadata
 {
     public const string Name = "Agent Proxy Hub";
-    public const string Version = "0.8.8";
+    public const string Version = "0.8.9";
     public const string RepoOwner = "HeyoCode";
     public const string RepoName = "Agent_Proxy_Hub";
     public const string RepoSlug = "HeyoCode/Agent_Proxy_Hub";

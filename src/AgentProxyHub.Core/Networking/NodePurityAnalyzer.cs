@@ -73,8 +73,40 @@ public sealed class NodePurityAnalyzer
         "claude", "claude-desktop", "chatgpt", "chatgpt-desktop", "agy", "antigravity", "cursor", "codex"
     };
 
+    private const int MaxIntelCacheEntries = 512;
     private static readonly ConcurrentDictionary<string, (PurityRawSignals Snapshot, DateTimeOffset CachedAt)> IpIntelCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, (string? InfoType, DateTimeOffset CachedAt)> PeeringDbCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HttpClient SharedIntelHttp = CreateSharedIntelHttpClient();
+
+    private static HttpClient CreateSharedIntelHttpClient()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            UseProxy = false,
+            ConnectTimeout = TimeSpan.FromSeconds(5),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        };
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(7) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd($"AgentProxyHub/{ProjectMetadata.Version}");
+        return client;
+    }
+
+    private static void PruneIfNeeded<TValue>(ConcurrentDictionary<string, (TValue Val, DateTimeOffset CachedAt)> cache, TimeSpan maxAge)
+    {
+        if (cache.Count < MaxIntelCacheEntries) return;
+        var cutoff = DateTimeOffset.UtcNow - maxAge;
+        foreach (var kv in cache)
+        {
+            if (kv.Value.CachedAt < cutoff)
+                cache.TryRemove(kv.Key, out _);
+        }
+        if (cache.Count >= MaxIntelCacheEntries)
+        {
+            foreach (var kv in cache.OrderBy(x => x.Value.CachedAt).Take(cache.Count - MaxIntelCacheEntries + 64))
+                cache.TryRemove(kv.Key, out _);
+        }
+    }
 
     public static bool IsValidPublicExitIp(string? exitIp)
     {
@@ -116,13 +148,7 @@ public sealed class NodePurityAnalyzer
             return ComputePurityReport(signals);
         }
 
-        using var handler = new SocketsHttpHandler
-        {
-            UseProxy = false,
-            ConnectTimeout = TimeSpan.FromSeconds(5)
-        };
-        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(7) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd($"AgentProxyHub/{ProjectMetadata.Version}");
+        var http = SharedIntelHttp;
 
         // 阶段 1：并发请求零 Key 主源 proxycheck.io + 国内高速 AliDNS PTR + 可选商业增强源（ipapi.is Key / IPQS Key）
         var proxyCheckTask = FetchProxyCheckAsync(http, ip, ct);
@@ -148,12 +174,10 @@ public sealed class NodePurityAnalyzer
             gotPrimaryIntel = gotPrimaryIntel || gotIpApi;
         }
 
-        // 若主源均超时/不可用，则按序回退 ip-api.com（严格不假阳性）与 ipwho.is
+        // 若主源均超时/不可用，则回退 HTTPS-only 的 ipwho.is（禁止明文 HTTP 情报回退以防中途篡改）
         if (!gotPrimaryIntel)
         {
-            bool gotIpApiCom = await FetchIpApiComFallbackAsync(http, ip, signals, ct).ConfigureAwait(false);
-            if (!gotIpApiCom)
-                await FetchIpWhoIsFallbackAsync(http, ip, signals, ct).ConfigureAwait(false);
+            await FetchIpWhoIsFallbackAsync(http, ip, signals, ct).ConfigureAwait(false);
         }
 
         if (!string.IsNullOrWhiteSpace(ptrTask.Result.Ptr))
@@ -201,6 +225,8 @@ public sealed class NodePurityAnalyzer
 
         if (signals.DataSources.Count > 0)
         {
+            PruneIfNeeded(IpIntelCache, TimeSpan.FromMinutes(15));
+            PruneIfNeeded(PeeringDbCache, TimeSpan.FromHours(24));
             var snap = new PurityRawSignals { ExitIp = ip };
             CopyIntelFields(signals, snap);
             IpIntelCache[ip] = (snap, DateTimeOffset.UtcNow);
@@ -764,7 +790,7 @@ public sealed class NodePurityAnalyzer
 
         // 4. 维度 4：AI 平台实测与 Cloudflare 盾牌（15 分）
         int reachableCount = (s.AiReachability ?? []).Count(x =>
-            x.Contains("ms", StringComparison.OrdinalIgnoreCase) && !x.Contains("×"));
+            x.Contains("ms", StringComparison.OrdinalIgnoreCase) && !x.Contains('×') && !x.Contains('✕'));
         bool cfBlocked = s.CloudflareChallenged || DetectCloudflareChallengeFromReachability(s.AiReachability);
         int dim4Score;
         string dim4Detail;
@@ -913,7 +939,9 @@ public sealed class NodePurityAnalyzer
         IReadOnlyList<ProxyNode> nodes,
         TimeZoneInfo? localTzOverride = null)
     {
-        var nodeById = nodes.ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
+        var nodeById = nodes
+            .GroupBy(n => n.Id, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
         var allSeats = seats.ToList();
         foreach (var inst in instances)
         {
@@ -921,8 +949,8 @@ public sealed class NodePurityAnalyzer
             if (baseSeat != null) allSeats.Add(inst.ToVirtualSeat(baseSeat));
         }
 
-        // 统计同一公网 ExitIp 被哪些已启用席位共用
-        var exitIpToSeats = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        // 统计同一公网 ExitIp 被哪些已启用席位共用（按 SeatId 去重，避免同名多开席位被误滤）
+        var exitIpToSeats = new Dictionary<string, List<(string SeatId, string SeatName)>>(StringComparer.OrdinalIgnoreCase);
         foreach (var seat in allSeats.Where(s => s.Enabled))
         {
             if (string.IsNullOrWhiteSpace(seat.BoundNodeId) || !nodeById.TryGetValue(seat.BoundNodeId, out var bn))
@@ -932,10 +960,10 @@ public sealed class NodePurityAnalyzer
             if (!IPAddress.TryParse(ip, out var parsedIp) || IsPrivateOrLoopback(parsedIp)) continue;
             if (!exitIpToSeats.TryGetValue(ip, out var list))
             {
-                list = new List<string>();
+                list = new List<(string SeatId, string SeatName)>();
                 exitIpToSeats[ip] = list;
             }
-            list.Add(seat.Name);
+            list.Add((seat.Id, seat.Name));
         }
 
         // 挑选线路池中分数最高且在线的推荐纯净节点（>= 65 分）
@@ -990,7 +1018,11 @@ public sealed class NodePurityAnalyzer
 
             if (seat.Enabled && !string.IsNullOrWhiteSpace(bound.ExitIp) && exitIpToSeats.TryGetValue(bound.ExitIp.Trim(), out var coSeats) && coSeats.Count > 1)
             {
-                sharedSeats = coSeats.Where(n => !n.Equals(seat.Name, StringComparison.OrdinalIgnoreCase)).Distinct().ToList();
+                sharedSeats = coSeats
+                    .Where(x => !x.SeatId.Equals(seat.Id, StringComparison.OrdinalIgnoreCase))
+                    .Select(x => x.SeatName)
+                    .Distinct()
+                    .ToList();
                 if (sharedSeats.Count > 0)
                 {
                     if (level == "ok") level = "warn";
@@ -1056,17 +1088,24 @@ public sealed class NodePurityAnalyzer
 
     private static bool IsPrivateOrLoopback(IPAddress ip)
     {
+        if (ip.IsIPv4MappedToIPv6)
+            ip = ip.MapToIPv4();
         if (IPAddress.IsLoopback(ip)) return true;
         if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
         {
             byte[] b = ip.GetAddressBytes();
-            return b[0] == 10
+            return b[0] == 0
+                || b[0] == 10
+                || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) // CGNAT 100.64.0.0/10
                 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
                 || (b[0] == 192 && b[1] == 168)
                 || (b[0] == 198 && (b[1] == 18 || b[1] == 19))
                 || (b[0] == 169 && b[1] == 254);
         }
-        return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal;
+        byte[] b6 = ip.GetAddressBytes();
+        bool isUla = b6.Length == 16 && (b6[0] & 0xFE) == 0xFC; // fc00::/7 唯一本地地址
+        bool isUnspecified = ip.Equals(IPAddress.IPv6None);
+        return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || isUla || isUnspecified;
     }
 
     private static string? GetStr(JsonElement obj, string prop)

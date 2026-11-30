@@ -84,6 +84,9 @@ public sealed class UpstreamConnector
         if (!settings.EnableIpv6 && IsIpv6Literal(targetHost))
             throw new InvalidOperationException("IPv6 开关已关闭，已阻断 IPv6 目标连接");
 
+        if (node.AllowInsecure && !node.InsecureApproved)
+            throw new InvalidOperationException($"节点「{node.Name}」开启了跳过 TLS 证书校验且尚未人工批准，已拒绝连接");
+
         if (node.Protocol == ProxyProtocol.DIRECT_PHYSICAL)
         {
             return await ConnectDirectPhysicalAsync(targetHost, targetPort, settings, ct);
@@ -204,25 +207,41 @@ public sealed class UpstreamConnector
             case ProxyProtocol.HTTPS:
             {
                 var ssl = CreateClientSslStream(transport, node);
-                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                try
                 {
-                    TargetHost = string.IsNullOrWhiteSpace(node.Sni) ? node.Host : node.Sni
-                }, ct);
-                await HandshakeHttpConnectAsync(ssl, node, targetHost, targetPort, ct);
-                return ssl;
+                    await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = string.IsNullOrWhiteSpace(node.Sni) ? node.Host : node.Sni
+                    }, ct);
+                    await HandshakeHttpConnectAsync(ssl, node, targetHost, targetPort, ct);
+                    return ssl;
+                }
+                catch
+                {
+                    ssl.Dispose();
+                    throw;
+                }
             }
 
             case ProxyProtocol.TROJAN:
             {
                 var ssl = CreateClientSslStream(transport, node);
-                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                try
                 {
-                    TargetHost = string.IsNullOrWhiteSpace(node.Sni) ? node.Host : node.Sni
-                }, ct);
-                byte[] header = NativeCryptoProtocols.BuildTrojanConnectHeader(node.Password ?? string.Empty, targetHost, targetPort);
-                await ssl.WriteAsync(header, ct);
-                await ssl.FlushAsync(ct);
-                return ssl;
+                    await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = string.IsNullOrWhiteSpace(node.Sni) ? node.Host : node.Sni
+                    }, ct);
+                    byte[] header = NativeCryptoProtocols.BuildTrojanConnectHeader(node.Password ?? string.Empty, targetHost, targetPort);
+                    await ssl.WriteAsync(header, ct);
+                    await ssl.FlushAsync(ct);
+                    return ssl;
+                }
+                catch
+                {
+                    ssl.Dispose();
+                    throw;
+                }
             }
 
             case ProxyProtocol.SHADOWSOCKS:
@@ -231,10 +250,18 @@ public sealed class UpstreamConnector
                     transport,
                     string.IsNullOrWhiteSpace(node.Method) ? "aes-256-gcm" : node.Method,
                     node.Password ?? string.Empty);
-                byte[] addrHdr = NativeCryptoProtocols.EncodeSocksAddress(targetHost, targetPort);
-                await ssStream.WriteAsync(addrHdr, ct);
-                await ssStream.FlushAsync(ct);
-                return ssStream;
+                try
+                {
+                    byte[] addrHdr = NativeCryptoProtocols.EncodeSocksAddress(targetHost, targetPort);
+                    await ssStream.WriteAsync(addrHdr, ct);
+                    await ssStream.FlushAsync(ct);
+                    return ssStream;
+                }
+                catch
+                {
+                    ssStream.Dispose();
+                    throw;
+                }
             }
 
             default:
@@ -244,7 +271,7 @@ public sealed class UpstreamConnector
 
     private static SslStream CreateClientSslStream(Stream transport, ProxyNode node)
     {
-        if (node.AllowInsecure)
+        if (node.AllowInsecure && node.InsecureApproved)
         {
             return new SslStream(transport, leaveInnerStreamOpen: false, (_, _, _, _) => true);
         }
@@ -295,6 +322,8 @@ public sealed class UpstreamConnector
         {
             byte[] uBytes = Encoding.UTF8.GetBytes(node.Username ?? string.Empty);
             byte[] pBytes = Encoding.UTF8.GetBytes(node.Password ?? string.Empty);
+            if (uBytes.Length > 255 || pBytes.Length > 255)
+                throw new ArgumentException("上游 SOCKS5 用户名或密码超过 RFC1929 255 字节上限");
             byte[] authReq = new byte[3 + uBytes.Length + pBytes.Length];
             authReq[0] = 0x01;
             authReq[1] = (byte)uBytes.Length;
@@ -401,6 +430,12 @@ public sealed class UpstreamConnector
     private static async Task HandshakeHttpConnectAsync(Stream stream, ProxyNode node, string targetHost, int targetPort, CancellationToken ct)
     {
         string cleanTarget = targetHost.Trim().Trim('[', ']');
+        bool isValidIp = IPAddress.TryParse(cleanTarget, out _);
+        if (!isValidIp && !TlsSniInspector.IsValidHostname(cleanTarget))
+            throw new ArgumentException($"拒绝非法的上游 CONNECT 目标主机名（可能包含控制字符或注入）: {targetHost}");
+        if (targetPort is < 1 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(targetPort), "目标端口超出合法范围");
+
         string formattedHost = IsIpv6Literal(cleanTarget) ? $"[{cleanTarget}]" : cleanTarget;
         var sb = new StringBuilder();
         sb.Append($"CONNECT {formattedHost}:{targetPort} HTTP/1.1\r\n");
@@ -419,7 +454,11 @@ public sealed class UpstreamConnector
         string headerText = await ReadHttpHeaderAsync(stream, ct);
         int lineEnd = headerText.IndexOf('\n');
         string statusLine = lineEnd > 0 ? headerText[..lineEnd].Trim() : headerText.Trim();
-        if (!statusLine.Contains(" 200 ", StringComparison.Ordinal))
+        var statusParts = statusLine.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        bool is200 = statusParts.Length >= 2
+                     && statusParts[0].StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase)
+                     && statusParts[1] == "200";
+        if (!is200)
             throw new IOException($"上游 HTTP CONNECT 代理拒绝请求: {statusLine}");
     }
 
@@ -437,9 +476,10 @@ public sealed class UpstreamConnector
             else if ((match == 1 || match == 3) && buf[0] == '\n') match++;
             else match = buf[0] == '\r' ? 1 : 0;
 
-            if (match == 4) break;
+            if (match == 4)
+                return Encoding.ASCII.GetString(ms.ToArray());
         }
-        return Encoding.ASCII.GetString(ms.ToArray());
+        throw new InvalidDataException("上游 HTTP 代理响应头超过 16KB 上限或缺少结束标记");
     }
 
     public static async Task ReadExactAsync(Stream stream, byte[] buffer, CancellationToken ct)

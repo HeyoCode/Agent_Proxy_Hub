@@ -32,9 +32,13 @@ jobs:
         run: dotnet test tests/AgentProxyHub.Tests/AgentProxyHub.Tests.csproj -c Release
       - name: Build Windows Setup Installer (Inno Setup 6)
         shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $ver = "${{ github.event.inputs.version }}"
-          if (-not $ver) { $ver = "${{ github.ref_name }}".TrimStart('v') }
+          $ver = $env:INPUT_VERSION
+          if (-not $ver) { $ver = $env:REF_NAME.TrimStart('v') }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$') { throw "Invalid version format: $ver" }
           ./installer/windows/build-installer.ps1 -Version $ver
       - uses: actions/upload-artifact@v4
         with:
@@ -56,10 +60,15 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Run Core & Proxy Tests (macOS)
+        run: dotnet test tests/AgentProxyHub.Tests/AgentProxyHub.Tests.csproj -c Release
       - name: Build macOS Apple Silicon DMG
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          VER="${{ github.event.inputs.version }}"
+          VER="${INPUT_VERSION}"
           if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$ ]]; then echo "Invalid version: $VER" >&2; exit 1; fi
           chmod +x installer/macos/build-dmg.sh
           ./installer/macos/build-dmg.sh osx-arm64 "$VER"
       - uses: actions/upload-artifact@v4

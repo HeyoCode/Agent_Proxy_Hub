@@ -558,8 +558,8 @@ public sealed class UsageStatsService
         {
             var rawSeatToday = FilterEntriesForSeat(todayEntries, seat);
             var rawSeatWeek = FilterEntriesForSeat(weekEntries, seat);
-            rateLimits.TryGetValue(seat.Id, out var codexRl);
-            quotaCfg.SeatRules.TryGetValue(seat.Id, out var rule);
+            TryGetWithCodexAlias(rateLimits, seat.Id, out var codexRl);
+            TryGetWithCodexAlias(quotaCfg.SeatRules, seat.Id, out var rule);
             var snap = proxySnapshots.FirstOrDefault(s => s.SeatId.Equals(seat.Id, StringComparison.OrdinalIgnoreCase));
             var tk = takeovers?.FirstOrDefault(t => t.SeatId.Equals(seat.Id, StringComparison.OrdinalIgnoreCase));
 
@@ -604,7 +604,7 @@ public sealed class UsageStatsService
             DateTimeOffset? liveFetchedAt = null;
 
             LiveQuotaSnapshot? liveSnap = null;
-            if (liveQuotas != null && liveQuotas.TryGetValue(seat.Id, out var ls))
+            if (liveQuotas != null && TryGetWithCodexAlias(liveQuotas, seat.Id, out var ls) && ls != null)
             {
                 liveSnap = ls;
                 if (!string.IsNullOrWhiteSpace(ls.Error))
@@ -653,9 +653,11 @@ public sealed class UsageStatsService
             }
             else if (seat.Id.Equals("claude", StringComparison.OrdinalIgnoreCase))
             {
-                // Claude Code：自动追踪当前 5 小时滚动会话块（纯用量，不塞美元噪音）
+                // Claude Code：自动追踪当前 5 小时滚动会话块（纯用量，不塞美元噪音），并严格遵守换号归零起点
                 sourceKind = "local_estimate";
                 var blockCutoff = now.AddHours(-5);
+                if (resetSince.HasValue && resetSince.Value > blockCutoff)
+                    blockCutoff = resetSince.Value;
                 var blockEntries = FilterEntriesForSeat(snapshot, seat)
                     .Where(e => e.Timestamp.ToOffset(now.Offset) >= blockCutoff)
                     .ToList();
@@ -925,6 +927,22 @@ public sealed class UsageStatsService
             .ToList();
     }
 
+    private static bool TryGetWithCodexAlias<T>(IReadOnlyDictionary<string, T> dict, string seatId, out T? value)
+    {
+        if (dict.TryGetValue(seatId, out value))
+            return true;
+        if (seatId.Equals("chatgpt", StringComparison.OrdinalIgnoreCase))
+            return dict.TryGetValue("codex", out value);
+        if (seatId.Equals("codex", StringComparison.OrdinalIgnoreCase))
+            return dict.TryGetValue("chatgpt", out value);
+        if (seatId.StartsWith("chatgpt:inst:", StringComparison.OrdinalIgnoreCase))
+            return dict.TryGetValue("codex:inst:" + seatId["chatgpt:inst:".Length..], out value);
+        if (seatId.StartsWith("codex:inst:", StringComparison.OrdinalIgnoreCase))
+            return dict.TryGetValue("chatgpt:inst:" + seatId["codex:inst:".Length..], out value);
+        value = default;
+        return false;
+    }
+
     private static List<UsageLogEntry> FilterEntriesForSeat(List<UsageLogEntry> entries, AppSeat seat)
     {
         if (seat.IsInstance)
@@ -1026,6 +1044,9 @@ public sealed class UsageStatsService
                 start = now.AddMinutes(-windowMins);
                 resetAt = null;
             }
+
+            if (rule.ResetSince.HasValue && rule.ResetSince.Value > start)
+                start = rule.ResetSince.Value;
 
             var list = FilterEntriesForSeat(allEntries, seat)
                 .Where(e => e.Timestamp.ToOffset(now.Offset) >= start)

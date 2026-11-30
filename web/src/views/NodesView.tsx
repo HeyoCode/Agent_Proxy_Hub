@@ -87,7 +87,18 @@ export const NodesView: React.FC<Props> = ({
   const verifyAbortRef = useRef<AbortController | null>(null);
   const singleVerifyAbortsRef = useRef<Record<string, AbortController>>({});
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
+  const [importingBatch, setImportingBatch] = useState(false);
   const [checkingPurityAll, setCheckingPurityAll] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      verifyAbortRef.current?.abort();
+      for (const ctrl of Object.values(singleVerifyAbortsRef.current)) {
+        ctrl.abort();
+      }
+      singleVerifyAbortsRef.current = {};
+    };
+  }, []);
   const [purityCheckingId, setPurityCheckingId] = useState<string | null>(null);
   const [purityModalNode, setPurityModalNode] = useState<ProxyNode | null>(null);
 
@@ -292,9 +303,13 @@ export const NodesView: React.FC<Props> = ({
   }
 
   async function handleApproveInsecure(node: ProxyNode) {
-    await api.approveNodeInsecure(node.id);
-    await onReload();
-    onToast(`已批准节点「${node.name}」跳过 TLS 证书校验`);
+    try {
+      await api.approveNodeInsecure(node.id);
+      await onReload();
+      onToast(`已批准节点「${node.name}」跳过 TLS 证书校验`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '批准节点失败');
+    }
   }
 
   async function handleQuickRefreshSavedSub() {
@@ -352,25 +367,33 @@ export const NodesView: React.FC<Props> = ({
   );
 
   async function handleImportBatch() {
-    if (importMode === 'subscription' && saveSubToBackend && subUrl.trim()) {
-      const res = await api.upsertSubscription({
-        name: subName.trim() || undefined,
-        url: subUrl.trim(),
-        group: batchGroup || '订阅导入池',
-        proxyUrl: subProxy.trim() || undefined,
-        autoRefreshHours: subAutoHours
-      });
+    if (importingBatch) return;
+    setImportingBatch(true);
+    try {
+      if (importMode === 'subscription' && saveSubToBackend && subUrl.trim()) {
+        const res = await api.upsertSubscription({
+          name: subName.trim() || undefined,
+          url: subUrl.trim(),
+          group: batchGroup || '订阅导入池',
+          proxyUrl: subProxy.trim() || undefined,
+          autoRefreshHours: subAutoHours
+        });
+        onCloseModals();
+        await onReload();
+        const d = res.diff;
+        onToast(`已托管订阅「${res.subscription.name}」：新增 ${d.addedCount} 条，当前池内 ${d.totalInSubscription} 条`);
+        return;
+      }
+
+      const res = await api.importBatch(batchText, batchProto, batchGroup);
       onCloseModals();
       await onReload();
-      const d = res.diff;
-      onToast(`已托管订阅「${res.subscription.name}」：新增 ${d.addedCount} 条，当前池内 ${d.totalInSubscription} 条`);
-      return;
+      onToast(`导入完成：新增 ${res.addedCount} 条，重复跳过 ${res.duplicateCount} 条，异常 ${res.errorCount} 条`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '批量导入失败');
+    } finally {
+      setImportingBatch(false);
     }
-
-    const res = await api.importBatch(batchText, batchProto, batchGroup);
-    onCloseModals();
-    await onReload();
-    onToast(`导入完成：新增 ${res.addedCount} 条，重复跳过 ${res.duplicateCount} 条，异常 ${res.errorCount} 条`);
   }
 
   async function handleVerifyOne(id: string) {
@@ -722,7 +745,7 @@ export const NodesView: React.FC<Props> = ({
                 const endpointSubText = n.method
                   ? `算法：${n.method}`
                   : (n.sni
-                    ? `SNI：${n.sni}`
+                    ? `SNI：${maskGeneric(n.sni, privacyMode)}`
                     : (n.username ? `认证：${maskGeneric(n.username, privacyMode)}` : (n.hasCredential ? '凭据已 AES-GCM 加密' : '无认证')));
                 const maskedExitIp = maskIp(n.exitIp, privacyMode);
 
@@ -755,7 +778,7 @@ export const NodesView: React.FC<Props> = ({
                       </div>
                     </td>
                     <td>
-                      <div className="mono cell-ellipsis" style={{ fontSize: 11.5, maxWidth: 184 }} title={`${n.host}:${n.port}`}>
+                      <div className="mono cell-ellipsis" style={{ fontSize: 11.5, maxWidth: 184 }} title={endpointText}>
                         {endpointText}
                       </div>
                       <div className="num cell-ellipsis" style={{ fontSize: 10.5, color: 'var(--text-muted)', maxWidth: 184 }} title={endpointSubText}>
@@ -1454,14 +1477,14 @@ export const NodesView: React.FC<Props> = ({
                           <div className="import-row-text">
                             <div
                               className="import-row-title"
-                              title={it.valid && it.node ? it.node.name : it.rawLine}
+                              title={it.valid && it.node ? it.node.name : (privacyMode ? '已打码原始内容' : it.rawLine)}
                             >
-                              {it.valid && it.node ? it.node.name : it.rawLine}
+                              {it.valid && it.node ? it.node.name : (privacyMode ? maskGeneric(it.rawLine, true) : it.rawLine)}
                             </div>
                             <div
                               className="import-row-sub num"
                               style={{ color: it.valid ? 'var(--text-secondary)' : (it.isDuplicate ? 'var(--text-muted)' : 'var(--accent-coral-text)') }}
-                              title={it.valid && it.node ? `${it.node.host}:${it.node.port}` : (it.errorReason ?? '')}
+                              title={it.valid && it.node ? maskEndpoint(it.node.host, it.node.port, privacyMode) : (it.errorReason ?? '')}
                             >
                               {it.valid && it.node
                                 ? `${maskEndpoint(it.node.host, it.node.port, privacyMode)} · ${formatCompactCred(it.node)}`

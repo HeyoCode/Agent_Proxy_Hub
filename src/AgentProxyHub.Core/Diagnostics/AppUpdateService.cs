@@ -246,8 +246,8 @@ public sealed class AppUpdateService
         {
             try
             {
-                using var http = CreateHttpClient(attemptProxy, TimeSpan.FromMinutes(4));
-                using var resp = await http.GetAsync(report.DownloadUrl!, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                using var http = CreateHttpClient(attemptProxy, TimeSpan.FromMinutes(4), allowAutoRedirect: false);
+                using var resp = await GetWithTrustedRedirectsAsync(http, report.DownloadUrl!, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
 
                 long total = resp.Content.Headers.ContentLength ?? report.AssetSizeBytes ?? 0;
@@ -262,11 +262,11 @@ public sealed class AppUpdateService
                         : $"正在经由本地独立通道下载 {safeName}...";
                 });
 
+                long received = 0;
                 await using (var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
                 await using (var fs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
                 {
                     byte[] buffer = new byte[81920];
-                    long received = 0;
                     int read;
                     while ((read = await netStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
                     {
@@ -284,6 +284,11 @@ public sealed class AppUpdateService
                     }
                 }
 
+                if (total > 0 && received != total)
+                {
+                    throw new IOException($"安装包下载不完整（已接收 {received} / 预期 {total} 字节）");
+                }
+
                 usedProxy = attemptProxy;
                 downloaded = true;
                 break;
@@ -298,42 +303,54 @@ public sealed class AppUpdateService
         if (!downloaded)
             throw lastDownloadErr ?? new InvalidOperationException("下载安装包失败，请检查网络连接");
 
-        // 校验 SHA-256（若 Release 附带 SHA256SUMS.txt）
-        bool shaVerified = false;
-        if (!string.IsNullOrWhiteSpace(report.Sha256SumsUrl) && IsTrustedGitHubDownloadUrl(report.Sha256SumsUrl))
+        // 严格 Fail-Closed SHA-256 完整性校验：缺失清单、拉取失败或哈希不匹配一律丢弃并拒绝执行
+        if (string.IsNullOrWhiteSpace(report.Sha256SumsUrl) || !IsTrustedGitHubDownloadUrl(report.Sha256SumsUrl))
         {
-            SetProgress(p =>
-            {
-                p.State = "verifying";
-                p.Percent = 95;
-                p.Message = "正在校验安装包 SHA-256 完整性...";
-            });
-
-            string? expectedHash = null;
-            try
-            {
-                using var http = CreateHttpClient(usedProxy, TimeSpan.FromSeconds(12));
-                string sumsText = await http.GetStringAsync(report.Sha256SumsUrl, ct).ConfigureAwait(false);
-                expectedHash = ParseExpectedSha256(sumsText, safeName);
-            }
-            catch { }
-
-            if (!string.IsNullOrWhiteSpace(expectedHash))
-            {
-                string actualHash = await ComputeFileSha256Async(partPath, ct).ConfigureAwait(false);
-                if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                {
-                    try { File.Delete(partPath); } catch { }
-                    throw new InvalidOperationException($"安装包 SHA-256 校验失败（预期 {expectedHash[..12]}…，实际 {actualHash[..12]}…），已自动丢弃");
-                }
-                shaVerified = true;
-            }
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+            throw new InvalidOperationException("该 Release 缺少受信任的 SHA256SUMS.txt 校验清单，已拒绝执行未校验安装包，请前往 GitHub 发布页手动核验下载。");
         }
+
+        SetProgress(p =>
+        {
+            p.State = "verifying";
+            p.Percent = 95;
+            p.Message = "正在校验安装包 SHA-256 完整性...";
+        });
+
+        string? expectedHash;
+        try
+        {
+            using var http = CreateHttpClient(usedProxy, TimeSpan.FromSeconds(15), allowAutoRedirect: false);
+            using var sumResp = await GetWithTrustedRedirectsAsync(http, report.Sha256SumsUrl, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+            sumResp.EnsureSuccessStatusCode();
+            string sumsText = await sumResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            expectedHash = ParseExpectedSha256(sumsText, safeName);
+        }
+        catch (Exception ex)
+        {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+            throw new InvalidOperationException($"无法拉取 SHA256SUMS.txt 完成完整性校验（{ex.Message}），已丢弃临时安装包。");
+        }
+
+        if (string.IsNullOrWhiteSpace(expectedHash))
+        {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+            throw new InvalidOperationException($"SHA256SUMS.txt 中未找到 {safeName} 的校验条目，已拒绝执行未校验安装包。");
+        }
+
+        string actualHash = await ComputeFileSha256Async(partPath, ct).ConfigureAwait(false);
+        if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+        {
+            try { File.Delete(partPath); } catch { }
+            throw new InvalidOperationException($"安装包 SHA-256 校验失败（预期 {expectedHash[..12]}…，实际 {actualHash[..12]}…），已自动丢弃");
+        }
+
+        const bool shaVerified = true;
 
         if (File.Exists(finalPath)) File.Delete(finalPath);
         File.Move(partPath, finalPath);
 
-        HubEventLogger.Default.Info("UPDATE", $"已下载 v{report.LatestVersion} 安装包至 {finalPath}（SHA-256 校验：{(shaVerified ? "通过" : "跳过")}）");
+        HubEventLogger.Default.Info("UPDATE", $"已下载 v{report.LatestVersion} 安装包至 {finalPath}（SHA-256 校验：通过）");
 
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && safeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
         {
@@ -350,7 +367,9 @@ public sealed class AppUpdateService
         }
         else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
         {
-            Process.Start(new ProcessStartInfo { FileName = "open", Arguments = $"\"{finalPath}\"", UseShellExecute = false });
+            var macPsi = new ProcessStartInfo { FileName = "open", UseShellExecute = false };
+            macPsi.ArgumentList.Add(finalPath);
+            Process.Start(macPsi);
             SetProgress(p =>
             {
                 p.State = "ready_manual";
@@ -446,7 +465,11 @@ public sealed class AppUpdateService
             DownloadUrl = selected?.DownloadUrl,
             AssetSizeBytes = selected?.SizeBytes,
             Sha256SumsUrl = shaSumsUrl,
-            CanOneClickUpgrade = hasUpdate && selected != null && IsTrustedGitHubDownloadUrl(selected.DownloadUrl)
+            CanOneClickUpgrade = hasUpdate
+                                 && selected != null
+                                 && IsTrustedGitHubDownloadUrl(selected.DownloadUrl)
+                                 && !string.IsNullOrWhiteSpace(shaSumsUrl)
+                                 && IsTrustedGitHubDownloadUrl(shaSumsUrl)
         };
     }
 
@@ -513,9 +536,42 @@ public sealed class AppUpdateService
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
-    private static HttpClient CreateHttpClient(string? proxyUrl, TimeSpan timeout)
+    private static async Task<HttpResponseMessage> GetWithTrustedRedirectsAsync(
+        HttpClient http,
+        string initialUrl,
+        HttpCompletionOption completionOption,
+        CancellationToken ct)
     {
-        var handler = new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(6) };
+        string currentUrl = initialUrl;
+        for (int hop = 0; hop < 5; hop++)
+        {
+            if (!IsTrustedGitHubDownloadUrl(currentUrl))
+                throw new InvalidOperationException($"安全拦截：下载重定向目标不在受信任域名白名单内 ({currentUrl})");
+
+            var resp = await http.GetAsync(currentUrl, completionOption, ct).ConfigureAwait(false);
+            int code = (int)resp.StatusCode;
+            if (code is 301 or 302 or 303 or 307 or 308)
+            {
+                Uri? location = resp.Headers.Location;
+                resp.Dispose();
+                if (location == null)
+                    throw new InvalidOperationException("下载跳转缺少 Location 响应头");
+                Uri resolved = location.IsAbsoluteUri ? location : new Uri(new Uri(currentUrl), location);
+                currentUrl = resolved.ToString();
+                continue;
+            }
+            return resp;
+        }
+        throw new InvalidOperationException("下载重定向次数过多，已中止");
+    }
+
+    private static HttpClient CreateHttpClient(string? proxyUrl, TimeSpan timeout, bool allowAutoRedirect = true)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(6),
+            AllowAutoRedirect = allowAutoRedirect
+        };
         if (!string.IsNullOrWhiteSpace(proxyUrl))
         {
             handler.Proxy = new WebProxy(proxyUrl.Trim());

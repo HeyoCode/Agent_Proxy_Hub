@@ -50,6 +50,7 @@ internal static class Program
         // 桌面壳立即创建窗口，跨平台核心代理与本地 API 在后台线程并行初始化与端口绑定，消除启动阻塞黑屏
         Microsoft.AspNetCore.Builder.WebApplication? webApp = null;
         var hostReadyGate = new ManualResetEventSlim(false);
+        Exception? hostStartupError = null;
         _ = Task.Run(() =>
         {
             try
@@ -59,14 +60,27 @@ internal static class Program
                 hostReadyGate.Set();
                 built.Run();
             }
-            catch
+            catch (Exception ex)
             {
+                hostStartupError = ex;
+                AgentProxyHub.Core.Diagnostics.HubEventLogger.Default.Error("SYSTEM", $"本地网关内核启动失败：{ex.Message}");
                 hostReadyGate.Set();
             }
         });
 
         int apiPort = ResolveConfiguredApiPort(hostArgs);
         var mainForm = new MainForm($"http://127.0.0.1:{apiPort}/", startMinimized);
+        mainForm.Shown += (_, _) =>
+        {
+            if (hostStartupError != null)
+            {
+                MessageBox.Show(
+                    $"本地代理网关启动失败（端口 :{apiPort} 可能被占用或配置文件锁定）：\n{hostStartupError.Message}",
+                    "Agent Proxy Hub",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
+        };
         _activateWaitHandle = ThreadPool.RegisterWaitForSingleObject(
             _activateSignal,
             (_, _) =>

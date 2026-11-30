@@ -101,10 +101,15 @@ export const RightInspector: React.FC<Props> = ({
 
   useEffect(() => {
     if (!seat?.id) return;
+    let active = true;
     void api.getSeatConnections(seat.id, 12).then(res => {
+      if (!active) return;
       setRecentConns(res.connections ?? []);
       setLastCountryCheck(res.countryHistory?.[0] ?? null);
     }).catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [seat?.id, snap?.totalConnections]);
 
   const selectableNodes = useMemo(() => nodes.filter(n => !n.isInfoEntry), [nodes]);
@@ -135,23 +140,27 @@ export const RightInspector: React.FC<Props> = ({
       base.push({
         value: n.id,
         label: n.name,
-        sublabel: `${n.protocol} · ${n.host}:${n.port}`,
+        sublabel: `${n.protocol} · ${maskEndpoint(n.host, n.port, privacyMode)}`,
         tag: n.requiresSidecarEngine ? 'L2' : 'L1',
         dotColor: n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8')
       });
     }
     return base;
-  }, [selectableNodes, seat?.boundNodeId]);
+  }, [selectableNodes, seat?.boundNodeId, privacyMode]);
 
   async function handleBindRelay(relayNodeId: string) {
     if (!seat) return;
-    await api.updateSeat(seat.id, { relayNodeId });
-    await onReload();
-    if (!relayNodeId) {
-      onToast(`${seat.name} 已恢复直连落地（取消前置中转）`);
-    } else {
-      const target = nodes.find(n => n.id === relayNodeId);
-      onToast(`${seat.name} 已开启双跳链式加速：${target?.name ?? relayNodeId} → 落地线路`);
+    try {
+      await api.updateSeat(seat.id, { relayNodeId });
+      await onReload();
+      if (!relayNodeId) {
+        onToast(`${seat.name} 已恢复直连落地（取消前置中转）`);
+      } else {
+        const target = nodes.find(n => n.id === relayNodeId);
+        onToast(`${seat.name} 已开启双跳链式加速：${target?.name ?? relayNodeId} → 落地线路`);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '设置前置中转失败');
     }
   }
 
@@ -169,13 +178,13 @@ export const RightInspector: React.FC<Props> = ({
       base.push({
         value: n.id,
         label: n.name,
-        sublabel: `${n.protocol} · ${n.host}:${n.port}`,
+        sublabel: `${n.protocol} · ${maskEndpoint(n.host, n.port, privacyMode)}`,
         tag: n.requiresSidecarEngine ? 'L2' : 'L1',
         dotColor: n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8')
       });
     }
     return base;
-  }, [selectableNodes, seat?.boundNodeId]);
+  }, [selectableNodes, seat?.boundNodeId, privacyMode]);
 
   async function handleBindFallback(fallbackNodeId: string) {
     if (!seat) return;
@@ -195,9 +204,13 @@ export const RightInspector: React.FC<Props> = ({
 
   async function handleToggleSeat(enabled: boolean) {
     if (!seat) return;
-    await api.updateSeat(seat.id, { enabled });
-    await onReload();
-    onToast(`${seat.name} 已${enabled ? '启用独立端口' : '暂停监听'}`);
+    try {
+      await api.updateSeat(seat.id, { enabled });
+      await onReload();
+      onToast(`${seat.name} 已${enabled ? '启用独立端口' : '暂停监听'}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换席位状态失败');
+    }
   }
 
   async function handleBindNode(nodeId: string) {
@@ -214,18 +227,27 @@ export const RightInspector: React.FC<Props> = ({
 
   async function handleExpectedCountryChange(code: string) {
     if (!seat) return;
-    await api.updateSeat(seat.id, { expectedCountryCode: code });
-    await onReload();
-    onToast(code ? `${seat.name} 已启用出口国家硬门禁：仅允许 ${code}` : `${seat.name} 已取消出口国家限制`);
+    try {
+      await api.updateSeat(seat.id, { expectedCountryCode: code });
+      await onReload();
+      onToast(code ? `${seat.name} 已启用出口国家硬门禁：仅允许 ${code}` : `${seat.name} 已取消出口国家限制`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新出口国家门禁失败');
+    }
   }
 
   async function handleCheckCountryNow() {
     if (!seat || checkingCountry) return;
+    const targetSeatId = seat.id;
     setCheckingCountry(true);
     try {
-      const res = await api.checkSeatCountry(seat.id);
-      setLastCountryCheck(res.check);
+      const res = await api.checkSeatCountry(targetSeatId);
+      if (selectedSeatId === targetSeatId) {
+        setLastCountryCheck(res.check);
+      }
       onToast(res.check.reason);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '出口国家检测失败');
     } finally {
       setCheckingCountry(false);
     }
@@ -233,16 +255,24 @@ export const RightInspector: React.FC<Props> = ({
 
   async function handleAckDrift() {
     if (!seat) return;
-    await api.updateSeat(seat.id, { acknowledgeDrift: true });
-    await onReload();
-    onToast(`${seat.name} 已确认锁定当前快照线路`);
+    try {
+      await api.updateSeat(seat.id, { acknowledgeDrift: true });
+      await onReload();
+      onToast(`${seat.name} 已确认锁定当前快照线路`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '确认快照线路失败');
+    }
   }
 
   async function handleToggleKillSwitch(killSwitchEnabled: boolean) {
     if (!seat) return;
-    await api.updateSeat(seat.id, { killSwitchEnabled });
-    await onReload();
-    onToast(`${seat.name} 防串 IP 熔断锁已${killSwitchEnabled ? '开启' : '关闭'}`);
+    try {
+      await api.updateSeat(seat.id, { killSwitchEnabled });
+      await onReload();
+      onToast(`${seat.name} 防串 IP 熔断锁已${killSwitchEnabled ? '开启' : '关闭'}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新熔断锁失败');
+    }
   }
 
   const togglingTakeover = Boolean(seat && togglingSeatId === seat.id);

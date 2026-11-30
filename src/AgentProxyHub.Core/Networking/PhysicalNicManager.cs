@@ -211,15 +211,23 @@ public sealed class PhysicalNicManager : IDisposable
             NoDelay = true
         };
 
-        ConfigureKeepAlive(socket);
-
-        if (targetIpHint != null && IPAddress.IsLoopback(targetIpHint))
+        try
         {
+            ConfigureKeepAlive(socket);
+
+            if (targetIpHint != null && IPAddress.IsLoopback(targetIpHint))
+            {
+                return socket;
+            }
+
+            BindSocketToPhysicalNic(socket, family);
             return socket;
         }
-
-        BindSocketToPhysicalNic(socket, family);
-        return socket;
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -228,19 +236,42 @@ public sealed class PhysicalNicManager : IDisposable
     public Socket CreateBoundUdpSocket(AddressFamily family = AddressFamily.InterNetwork)
     {
         var socket = new Socket(family, SocketType.Dgram, ProtocolType.Udp);
-        BindSocketToPhysicalNic(socket, family);
-        return socket;
+        try
+        {
+            BindSocketToPhysicalNic(socket, family);
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     private void BindSocketToPhysicalNic(Socket socket, AddressFamily family, bool allowRefreshRetry = true)
     {
         var nic = GetLockedAdapter();
-        if (nic == null) return;
+        if (nic == null)
+        {
+            // 先尝试热刷新一次物理网卡列表，若仍无可用物理网卡则严格 Fail-Close 阻断，防止流量回退至 Clash / 系统默认路由
+            if (allowRefreshRetry)
+            {
+                Refresh(_preferredNicId);
+                nic = GetLockedAdapter();
+            }
+            if (nic == null)
+            {
+                throw new InvalidOperationException("未检测到可锁定的物理出口网卡，已执行 Fail-Close 阻断以防流量落入系统默认路由/虚拟隧道");
+            }
+        }
 
         try
         {
-            if (family == AddressFamily.InterNetwork && nic.InterfaceIndex > 0)
+            if (family == AddressFamily.InterNetwork)
             {
+                if (nic.InterfaceIndex <= 0)
+                    throw new InvalidOperationException($"物理网卡「{nic.Name}」缺少有效 IPv4 接口索引，已阻断未绑定的直出流量");
+
                 if (OperatingSystem.IsWindows())
                 {
                     if (!string.IsNullOrEmpty(nic.IPv4Address) && IPAddress.TryParse(nic.IPv4Address, out var localIp))
@@ -248,18 +279,27 @@ public sealed class PhysicalNicManager : IDisposable
                         socket.Bind(new IPEndPoint(localIp, 0));
                     }
 
-                    // Windows IP_UNICAST_IF 要求网络字节序接口索引
+                    // Windows IP_UNICAST_IF 要求网络字节序接口索引，必须核对返回值确保生效
                     int netOrderIndex = IPAddress.HostToNetworkOrder(nic.InterfaceIndex);
-                    setsockopt(socket.Handle, IpProtoIp, WinIpUnicastIf, ref netOrderIndex, sizeof(int));
+                    if (setsockopt(socket.Handle, IpProtoIp, WinIpUnicastIf, ref netOrderIndex, sizeof(int)) != 0)
+                    {
+                        throw new SocketException(Marshal.GetLastWin32Error());
+                    }
                 }
                 else if (OperatingSystem.IsMacOS())
                 {
                     uint idx = (uint)nic.InterfaceIndex;
-                    mac_setsockopt((int)socket.Handle, IpProtoIp, MacIpBoundIf, ref idx, sizeof(uint));
+                    if (mac_setsockopt((int)socket.Handle, IpProtoIp, MacIpBoundIf, ref idx, sizeof(uint)) != 0)
+                    {
+                        throw new SocketException(Marshal.GetLastPInvokeError());
+                    }
                 }
             }
-            else if (family == AddressFamily.InterNetworkV6 && nic.IPv6InterfaceIndex > 0)
+            else if (family == AddressFamily.InterNetworkV6)
             {
+                if (nic.IPv6InterfaceIndex <= 0)
+                    throw new InvalidOperationException($"物理网卡「{nic.Name}」缺少有效 IPv6 接口索引，已阻断未绑定的 IPv6 流量");
+
                 if (OperatingSystem.IsWindows())
                 {
                     if (!string.IsNullOrEmpty(nic.IPv6Address) && IPAddress.TryParse(nic.IPv6Address, out var localIp6))
@@ -269,28 +309,30 @@ public sealed class PhysicalNicManager : IDisposable
 
                     // Windows IPV6_UNICAST_IF 要求主机字节序接口索引
                     int hostOrderV6Idx = nic.IPv6InterfaceIndex;
-                    setsockopt(socket.Handle, IpProtoIpv6, WinIpv6UnicastIf, ref hostOrderV6Idx, sizeof(int));
+                    if (setsockopt(socket.Handle, IpProtoIpv6, WinIpv6UnicastIf, ref hostOrderV6Idx, sizeof(int)) != 0)
+                    {
+                        throw new SocketException(Marshal.GetLastWin32Error());
+                    }
                 }
                 else if (OperatingSystem.IsMacOS())
                 {
                     uint idx6 = (uint)nic.IPv6InterfaceIndex;
-                    mac_setsockopt((int)socket.Handle, IpProtoIpv6, MacIpv6BoundIf, ref idx6, sizeof(uint));
+                    if (mac_setsockopt((int)socket.Handle, IpProtoIpv6, MacIpv6BoundIf, ref idx6, sizeof(uint)) != 0)
+                    {
+                        throw new SocketException(Marshal.GetLastPInvokeError());
+                    }
                 }
+            }
+            else
+            {
+                throw new NotSupportedException($"不支持的地址族绑定: {family}");
             }
         }
         catch (SocketException ex) when (allowRefreshRetry && ex.SocketErrorCode == SocketError.AddressNotAvailable)
         {
-            // 网络切换导致旧源 IP 失效：自动重扫当前物理网卡并重试绑定一次
-            try
-            {
-                Refresh(_preferredNicId);
-                BindSocketToPhysicalNic(socket, family, allowRefreshRetry: false);
-            }
-            catch { }
-        }
-        catch
-        {
-            // 在受限沙盒或接口瞬态变化时优雅降级，由调用方连接与熔断逻辑兜底
+            // 网络切换导致旧源 IP 失效：自动重扫当前物理网卡并重试绑定一次；二次仍失败则向上抛出 Fail-Close
+            Refresh(_preferredNicId);
+            BindSocketToPhysicalNic(socket, family, allowRefreshRetry: false);
         }
     }
 

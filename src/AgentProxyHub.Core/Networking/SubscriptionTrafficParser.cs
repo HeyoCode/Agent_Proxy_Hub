@@ -212,10 +212,29 @@ public static partial class SubscriptionTrafficParser
     /// </summary>
     public static void ApplyTrafficHints(SubscriptionSource sub, ParsedTrafficHint headerHint, ParsedTrafficHint nodeHint)
     {
-        sub.UploadBytes = headerHint.UploadBytes ?? sub.UploadBytes;
-        sub.DownloadBytes = headerHint.DownloadBytes ?? nodeHint.DownloadBytes ?? sub.DownloadBytes;
-        sub.TotalBytes = headerHint.TotalBytes ?? nodeHint.TotalBytes ?? sub.TotalBytes;
-        sub.RemainingBytes = headerHint.RemainingBytes ?? nodeHint.RemainingBytes ?? sub.RemainingBytes;
+        bool hasFreshHeaderTraffic = headerHint.UploadBytes.HasValue
+                                     || headerHint.DownloadBytes.HasValue
+                                     || headerHint.TotalBytes.HasValue
+                                     || headerHint.RemainingBytes.HasValue;
+        bool hasFreshNodeTraffic = nodeHint.DownloadBytes.HasValue
+                                   || nodeHint.TotalBytes.HasValue
+                                   || nodeHint.RemainingBytes.HasValue;
+
+        if (hasFreshHeaderTraffic)
+        {
+            sub.UploadBytes = headerHint.UploadBytes;
+            sub.DownloadBytes = headerHint.DownloadBytes ?? nodeHint.DownloadBytes;
+            sub.TotalBytes = headerHint.TotalBytes ?? nodeHint.TotalBytes;
+            sub.RemainingBytes = headerHint.RemainingBytes ?? nodeHint.RemainingBytes;
+        }
+        else if (hasFreshNodeTraffic)
+        {
+            sub.UploadBytes = null;
+            sub.DownloadBytes = nodeHint.DownloadBytes;
+            sub.TotalBytes = nodeHint.TotalBytes;
+            sub.RemainingBytes = nodeHint.RemainingBytes;
+        }
+
         sub.ExpireAt = headerHint.ExpireAt ?? nodeHint.ExpireAt ?? sub.ExpireAt;
         sub.ResetInDays = nodeHint.ResetInDays ?? sub.ResetInDays;
         sub.InfoEntryCount = nodeHint.InfoEntryCount;
@@ -378,7 +397,9 @@ public static partial class SubscriptionTrafficParser
     private static bool TryParseSizeToBytes(string numStr, string unitStr, out long bytes)
     {
         bytes = 0;
-        if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double val) || val < 0)
+        if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double val)
+            || !double.IsFinite(val)
+            || val < 0)
             return false;
 
         double factor = unitStr.Trim().ToUpperInvariant() switch
@@ -390,7 +411,11 @@ public static partial class SubscriptionTrafficParser
             _ => 1.0
         };
 
-        bytes = (long)Math.Round(val * factor);
+        double raw = Math.Round(val * factor);
+        if (!double.IsFinite(raw) || raw < 0 || raw >= long.MaxValue)
+            return false;
+
+        bytes = (long)raw;
         return true;
     }
 }

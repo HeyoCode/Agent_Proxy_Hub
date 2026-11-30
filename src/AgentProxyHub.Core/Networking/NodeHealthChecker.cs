@@ -255,21 +255,27 @@ public sealed class NodeHealthChecker
             if (exitRes.Ok && exitRes.ElapsedMs > 0) latencies.Add(exitRes.ElapsedMs);
 
             bool anyOk = claudeRes.Ok || gptRes.Ok || agyRes.Ok || !string.IsNullOrEmpty(exitRes.Ip);
-            node.Status = anyOk ? "online" : "offline";
-            node.LatencyMs = latencies.Count > 0 ? Math.Max(1, latencies.Min()) : null;
-            node.ExitIp = exitRes.Ip ?? (anyOk ? node.Host : "—");
-            node.IspSummary = BuildSummary(anyOk, exitRes.Loc, node);
-            node.AiReachability = anyOk ? aiChecks : new List<string> { "连接超时" };
-            node.LastCheckedAt = DateTimeOffset.UtcNow;
+            lock (node)
+            {
+                node.Status = anyOk ? "online" : "offline";
+                node.LatencyMs = latencies.Count > 0 ? Math.Max(1, latencies.Min()) : null;
+                node.ExitIp = exitRes.Ip ?? (anyOk ? node.Host : "—");
+                node.IspSummary = BuildSummary(anyOk, exitRes.Loc, node);
+                node.AiReachability = anyOk ? aiChecks : new List<string> { "连接超时" };
+                node.LastCheckedAt = DateTimeOffset.UtcNow;
+            }
         }
         catch
         {
-            node.Status = "offline";
-            node.LatencyMs = null;
-            node.ExitIp = "—";
-            node.IspSummary = BuildSummary(false, null, node);
-            node.AiReachability = new List<string> { "连接超时" };
-            node.LastCheckedAt = DateTimeOffset.UtcNow;
+            lock (node)
+            {
+                node.Status = "offline";
+                node.LatencyMs = null;
+                node.ExitIp = "—";
+                node.IspSummary = BuildSummary(false, null, node);
+                node.AiReachability = new List<string> { "连接超时" };
+                node.LastCheckedAt = DateTimeOffset.UtcNow;
+            }
         }
 
         return node;
@@ -435,7 +441,11 @@ public sealed class NodeHealthChecker
 
                 foreach (var res in new[] { claudeTask.Result, gptTask.Result, agyTask.Result })
                 {
-                    if (res.Ok)
+                    if (res.Challenged)
+                    {
+                        aiChecks.Add($"{res.Label} CF盾");
+                    }
+                    else if (res.Ok)
                     {
                         latencies.Add(res.ElapsedMs);
                         aiChecks.Add($"{res.Label} {res.ElapsedMs}ms");
@@ -524,8 +534,7 @@ public sealed class NodeHealthChecker
             await ssl.WriteAsync(req, cts.Token);
             await ssl.FlushAsync(cts.Token);
 
-            using var reader = new StreamReader(ssl, Encoding.UTF8);
-            string body = await reader.ReadToEndAsync(cts.Token);
+            string body = await ReadBoundedTextAsync(ssl, 32768, cts.Token);
             sw.Stop();
 
             string? ip = null;
@@ -554,6 +563,9 @@ public sealed class NodeHealthChecker
         IsolationSettings settings,
         CancellationToken ct)
     {
+        if (node.AllowInsecure && !node.InsecureApproved)
+            return (false, null, null, 0);
+
         // 主探测：Cloudflare trace (5s 超时，兼容 1000-2000ms 高延迟中转线路)
         var cf = await ProbeCloudflareTraceAsync(node, settings, ct);
         if (!string.IsNullOrEmpty(cf.Ip))
@@ -585,8 +597,7 @@ public sealed class NodeHealthChecker
             await ssl.WriteAsync(req, cts.Token);
             await ssl.FlushAsync(cts.Token);
 
-            using var reader = new StreamReader(ssl, Encoding.UTF8);
-            string body = await reader.ReadToEndAsync(cts.Token);
+            string body = await ReadBoundedTextAsync(ssl, 32768, cts.Token);
             sw.Stop();
 
             string? ip = null;
@@ -622,8 +633,7 @@ public sealed class NodeHealthChecker
             await ssl.WriteAsync(req, cts.Token);
             await ssl.FlushAsync(cts.Token);
 
-            using var reader = new StreamReader(ssl, Encoding.UTF8);
-            string body = await reader.ReadToEndAsync(cts.Token);
+            string body = await ReadBoundedTextAsync(ssl, 16384, cts.Token);
             sw.Stop();
 
             int split = body.IndexOf("\r\n\r\n", StringComparison.Ordinal);
@@ -699,7 +709,21 @@ public sealed class NodeHealthChecker
         return (null, null, null);
     }
 
-    private static async Task<(string Label, bool Ok, int ElapsedMs)> ProbeHttpHeadViaLocalProxyAsync(
+    private static async Task<string> ReadBoundedTextAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        var ms = new MemoryStream(Math.Min(4096, maxBytes));
+        byte[] buf = new byte[4096];
+        while (ms.Length < maxBytes)
+        {
+            int toRead = (int)Math.Min(buf.Length, maxBytes - ms.Length);
+            int n = await stream.ReadAsync(buf.AsMemory(0, toRead), ct);
+            if (n <= 0) break;
+            ms.Write(buf, 0, n);
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    private static async Task<(string Label, bool Ok, int ElapsedMs, bool Challenged)> ProbeHttpHeadViaLocalProxyAsync(
         HttpClient http,
         string label,
         string url,
@@ -713,11 +737,20 @@ public sealed class NodeHealthChecker
             using var req = new HttpRequestMessage(HttpMethod.Head, url);
             using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
             sw.Stop();
-            return (label, true, Math.Max(1, (int)sw.ElapsedMilliseconds));
+
+            int status = (int)resp.StatusCode;
+            bool hasCfMitigated = resp.Headers.TryGetValues("cf-mitigated", out var cfMit)
+                                  && cfMit.Any(v => v.Contains("challenge", StringComparison.OrdinalIgnoreCase));
+            bool isCfServer = resp.Headers.Server.ToString().Contains("cloudflare", StringComparison.OrdinalIgnoreCase);
+            bool challenged = hasCfMitigated || (isCfServer && status is 403 or 503);
+            if (challenged)
+                return (label, false, Math.Max(1, (int)sw.ElapsedMilliseconds), true);
+
+            return (label, true, Math.Max(1, (int)sw.ElapsedMilliseconds), false);
         }
         catch
         {
-            return (label, false, 0);
+            return (label, false, 0, false);
         }
     }
 

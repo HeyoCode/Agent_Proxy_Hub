@@ -124,6 +124,10 @@ public sealed class MultiPlatformQuotaClient
                 return true;
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             SetSnap(seatId, new LiveQuotaSnapshot { SeatId = seatId, SourceKind = "oauth_api", FetchedAt = now, Error = $"Copilot 独立出口查询失败：{ex.Message}" });
@@ -176,6 +180,10 @@ public sealed class MultiPlatformQuotaClient
                 SetSnap(seatId, parsed);
                 return true;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -286,9 +294,9 @@ public sealed class MultiPlatformQuotaClient
             {
                 if (prop.Value.ValueKind != JsonValueKind.Object) continue;
                 if (!prop.Value.TryGetProperty("numRequests", out var reqEl) || reqEl.ValueKind != JsonValueKind.Number) continue;
-                long usedReq = reqEl.GetInt64();
-                long maxReq = prop.Value.TryGetProperty("maxRequestUsage", out var maxEl) && maxEl.ValueKind == JsonValueKind.Number
-                    ? maxEl.GetInt64()
+                double usedReq = reqEl.GetDouble();
+                double maxReq = prop.Value.TryGetProperty("maxRequestUsage", out var maxEl) && maxEl.ValueKind == JsonValueKind.Number
+                    ? maxEl.GetDouble()
                     : 0;
                 if (maxReq <= 0) continue;
 
@@ -452,17 +460,17 @@ public sealed class MultiPlatformQuotaClient
     private static class WinSql
     {
         private const string Dll = "winsqlite3.dll";
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
         public static extern int sqlite3_open_v2([MarshalAs(UnmanagedType.LPUTF8Str)] string filename, out IntPtr ppDb, int flags, [MarshalAs(UnmanagedType.LPUTF8Str)] string? zVfs);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
         public static extern int sqlite3_close_v2(IntPtr db);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
         public static extern int sqlite3_prepare_v2(IntPtr db, [MarshalAs(UnmanagedType.LPUTF8Str)] string zSql, int nByte, out IntPtr ppStmt, IntPtr pzTail);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
         public static extern int sqlite3_step(IntPtr stmt);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
         public static extern int sqlite3_finalize(IntPtr stmt);
-        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        [DllImport(Dll, CallingConvention = CallingConvention.Winapi)]
         public static extern IntPtr sqlite3_column_text(IntPtr stmt, int iCol);
     }
 

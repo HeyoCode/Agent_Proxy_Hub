@@ -127,12 +127,26 @@ public sealed class CredentialVault
                         return _cachedKey;
                     }
 
-                    // 已有密钥文件损坏或跨机 DPAPI 无法解封：先留存损坏备份再轮换，严禁静默丢失
+                    // 若为合法 DPV1 魔数的 DPAPI 密文且无法解封，可能是系统 DPAPI 瞬态故障或跨机迁移：
+                    // 重试一次后仍失败则严禁静默轮换覆盖（否则下次 Save 会永久清空全部历史节点凭据）
+                    if (IsDpapiBlob(raw))
+                    {
+                        Thread.Sleep(60);
+                        unwrapped = UnwrapKeyBytes(raw);
+                        if (unwrapped is { Length: KeySize })
+                        {
+                            _cachedKey = unwrapped;
+                            return _cachedKey;
+                        }
+                        throw new CryptographicException($"无法通过 DPAPI 解封已有主密钥 {_keyPath}，已拒绝自动轮换以保护历史密文。如确认跨机重置，请手动备份并移除该密钥文件。");
+                    }
+
+                    // 明确损坏的非 DPAPI 字节流：先留存损坏备份再轮换，严禁静默丢失
                     string backupPath = $"{_keyPath}.corrupt-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}.bak";
                     try
                     {
                         File.Copy(_keyPath, backupPath, overwrite: true);
-                        HubEventLogger.Default.Warn("GUARD", $"检测到凭据主密钥无法解封，已安全备份至 {Path.GetFileName(backupPath)} 后重新生成新密钥。");
+                        HubEventLogger.Default.Warn("GUARD", $"检测到凭据主密钥损坏，已安全备份至 {Path.GetFileName(backupPath)} 后重新生成新密钥。");
                     }
                     catch { }
                 }
@@ -143,24 +157,47 @@ public sealed class CredentialVault
             byte[] toStore = WrapKeyBytes(key);
             string tmpPath = _keyPath + ".tmp";
 
-            File.WriteAllBytes(tmpPath, toStore);
-            if (!OperatingSystem.IsWindows())
-            {
-                try
-                {
-                    File.SetUnixFileMode(tmpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                }
-                catch
-                {
-                    // 忽略不支持 UnixFileMode 的文件系统
-                }
-            }
-            File.Move(tmpPath, _keyPath, overwrite: true);
+            WritePrivateBytesAtomic(tmpPath, _keyPath, toStore);
 
             _cachedKey = key;
             return _cachedKey;
         }
     }
+
+    private static void WritePrivateBytesAtomic(string tmpPath, string finalPath, byte[] bytes)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            // 非 Windows 在首次创建句柄时即指定 0600，消除写入到 chmod 之间的权限竞态窗口
+            try
+            {
+                var opts = new FileStreamOptions
+                {
+                    Mode = FileMode.Create,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                };
+                using var fs = new FileStream(tmpPath, opts);
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            catch
+            {
+                File.WriteAllBytes(tmpPath, bytes);
+                try { File.SetUnixFileMode(tmpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+            }
+        }
+        else
+        {
+            File.WriteAllBytes(tmpPath, bytes);
+        }
+
+        File.Move(tmpPath, finalPath, overwrite: true);
+    }
+
+    private static bool IsDpapiBlob(byte[] raw) =>
+        raw.Length > 4 && raw[0] == (byte)'D' && raw[1] == (byte)'P' && raw[2] == (byte)'V' && raw[3] == (byte)'1';
 
     private bool TryReadKeyWithRetry(out byte[]? raw, out Exception? lastError)
     {
@@ -201,13 +238,15 @@ public sealed class CredentialVault
                 Buffer.BlockCopy(protectedBlob, 0, res, 4, protectedBlob.Length);
                 return res;
             }
+            // Windows 下 DPAPI 加密失败严禁静默降级为明文落盘
+            throw new CryptographicException("Windows DPAPI 封装主密钥失败，已拒绝明文落盘以保护本地凭据安全。");
         }
         return key;
     }
 
     private static byte[]? UnwrapKeyBytes(byte[] raw)
     {
-        if (raw.Length > 4 && raw[0] == (byte)'D' && raw[1] == (byte)'P' && raw[2] == (byte)'V' && raw[3] == (byte)'1')
+        if (IsDpapiBlob(raw))
         {
             if (!OperatingSystem.IsWindows()) return null;
             byte[] blob = raw[4..];

@@ -197,6 +197,7 @@ public sealed class AppProxyTakeoverService
 
         bool isMultiWindowIde = VsCodeIdeSpecs.ContainsKey(seat.Id) || seat.Id.Equals("zed", StringComparison.OrdinalIgnoreCase);
         bool isClaudeDesktop = seat.Id.Equals("claude-desktop", StringComparison.OrdinalIgnoreCase);
+        bool isClaudeCli = seat.Id.Equals("claude", StringComparison.OrdinalIgnoreCase);
         int currentPid = Environment.ProcessId;
         int killed = 0;
         foreach (string procName in procNames)
@@ -219,7 +220,7 @@ public sealed class AppProxyTakeoverService
                             if (p.Id == currentPid || p.HasExited)
                                 continue;
 
-                            // 防误杀同名 CLI 进程（如 claude-desktop 不误杀终端里运行的 Claude Code CLI）
+                            // 双向防误杀：claude-desktop 不误杀 CLI，claude CLI 也不误杀 Claude Desktop 桌面窗口
                             if (isClaudeDesktop)
                             {
                                 string? procPath = null;
@@ -234,6 +235,20 @@ public sealed class AppProxyTakeoverService
                                     continue;
                                 }
                                 if (p.MainWindowHandle == IntPtr.Zero && string.IsNullOrWhiteSpace(procPath))
+                                    continue;
+                            }
+                            else if (isClaudeCli)
+                            {
+                                string? procPath = null;
+                                try { procPath = p.MainModule?.FileName; } catch { }
+                                if (!string.IsNullOrWhiteSpace(procPath) &&
+                                    (procPath.Contains("AnthropicClaude", StringComparison.OrdinalIgnoreCase)
+                                     || procPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase)
+                                     || procPath.Contains("Claude.app", StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    continue;
+                                }
+                                if (p.MainWindowHandle != IntPtr.Zero)
                                     continue;
                             }
 
@@ -615,6 +630,7 @@ public sealed class AppProxyTakeoverService
                 _ => $"#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport HTTP_PROXY=\"{EscapeBashDoubleQuoted(http)}\"\nexport ALL_PROXY=\"{EscapeBashDoubleQuoted(socks)}\"\nexport NO_PROXY=\"{EscapeBashDoubleQuoted(noProxy)}\"\necho \"[Agent Proxy Hub] {EscapeBashDoubleQuoted(seat.Name)} 独立出口已就绪 ({EscapeBashDoubleQuoted(http)})\"\nexec \"{EscapeBashDoubleQuoted(cli)}\" \"$@\"\n"
             };
             File.WriteAllText(path, body, new UTF8Encoding(false));
+            EnsureUnixExecutable(path);
         }
         else
         {
@@ -1091,6 +1107,7 @@ public sealed class AppProxyTakeoverService
                 $"export NO_PROXY=\"{noProxy}\"\n" +
                 $"open -a Antigravity --args --proxy-server=\"{proxy}\" --proxy-bypass-list=\"<-loopback>;localhost;127.0.0.1;[::1]\"\n";
             File.WriteAllText(launcherPath, script, new UTF8Encoding(false));
+            EnsureUnixExecutable(launcherPath);
         }
         else
         {
@@ -1103,6 +1120,7 @@ public sealed class AppProxyTakeoverService
                 $"set NO_PROXY={noProxy}\r\n" +
                 $"start \"\" \"{exe}\" --proxy-server=\"{proxy}\" --proxy-bypass-list=\"<-loopback>;localhost;127.0.0.1;[::1]\"\r\n";
             File.WriteAllText(launcherPath, script, new UTF8Encoding(false));
+            EnsureUnixExecutable(launcherPath);
         }
 
         // 2. 若本机存在 Antigravity-Zh-Auto 启动器，幂等注入带 150ms 探活守卫的托管块
@@ -1181,6 +1199,7 @@ public sealed class AppProxyTakeoverService
                 "echo \"[Agent Proxy Hub] Codex 独立专线已挂载 -> $HTTPS_PROXY\"\n" +
                 "exec $SHELL -l\n";
             File.WriteAllText(path, content, new UTF8Encoding(false));
+            EnsureUnixExecutable(path);
         }
         else
         {
@@ -1408,7 +1427,21 @@ public sealed class AppProxyTakeoverService
             $"echo \"输入 {EscapeBashDoubleQuoted(cliHint)} 即可走专属出口通道。\"\n" +
             "exec $SHELL -l\n";
         File.WriteAllText(path, script, new UTF8Encoding(false));
+        EnsureUnixExecutable(path);
         return path;
+    }
+
+    private static void EnsureUnixExecutable(string path)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        try
+        {
+            File.SetUnixFileMode(path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        }
+        catch { }
     }
 
     private static string EscapePwshSingleQuoted(string input) =>

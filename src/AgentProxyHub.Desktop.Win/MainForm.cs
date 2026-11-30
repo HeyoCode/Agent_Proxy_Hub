@@ -121,7 +121,7 @@ public sealed class MainForm : Form
             using var subFont = new Font("Segoe UI", 10f, FontStyle.Regular);
             using var fgBrush = new SolidBrush(initFg);
             using var mutedBrush = new SolidBrush(initMuted);
-            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             float cx = _startupCover.Width / 2f;
             float cy = _startupCover.Height / 2f;
             g.DrawString($"{ProjectMetadata.Name} v{ProjectMetadata.Version}", titleFont, fgBrush, cx, cy - 14, sf);
@@ -302,6 +302,7 @@ public sealed class MainForm : Form
                 catch { }
             }
 
+            bool warmupScheduled = false;
             _webView.CoreWebView2.NavigationCompleted += (_, _) =>
             {
                 BeginInvoke(() =>
@@ -309,6 +310,10 @@ public sealed class MainForm : Form
                     DismissCover();
                     NotifyMaximizedState();
                 });
+
+                // 仅在首次导航完成时触发一次后台预热，防止刷新页面重复拉起偏好同步与预热任务
+                if (warmupScheduled) return;
+                warmupScheduled = true;
 
                 // 延迟到主界面首屏绘制完成之后再后台预热托盘面板与悬浮窗，避免与首屏抢占 CPU / GPU
                 _ = Task.Run(async () =>
@@ -508,14 +513,9 @@ public sealed class MainForm : Form
     {
         if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http")
         {
-            if (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
-            {
-                e.Handled = true;
-                string targetUrl = uri.AbsoluteUri.StartsWith(ProjectMetadata.RepoUrl, StringComparison.OrdinalIgnoreCase)
-                    ? uri.AbsoluteUri
-                    : ProjectMetadata.RepoUrl;
-                OpenUrlInBrowser(targetUrl);
-            }
+            // 所有合法 http/https 外部新窗口统一拦截并交由系统默认浏览器打开，避免弹出无边框 WebView2 空白子窗
+            e.Handled = true;
+            OpenUrlInBrowser(uri.AbsoluteUri);
         }
     }
 

@@ -138,8 +138,10 @@ export const OverviewView: React.FC<Props> = ({
 
   useEffect(() => {
     let active = true;
-    const pullStats = () => {
-      if (statsInFlightRef.current) return;
+    let seq = 0;
+    const pullStats = (silent: boolean) => {
+      if (silent && statsInFlightRef.current) return;
+      const mySeq = ++seq;
       statsInFlightRef.current = true;
       void api.getStatsDashboard({
         range: chartRange,
@@ -148,18 +150,20 @@ export const OverviewView: React.FC<Props> = ({
         page: 1,
         pageSize: 1
       }).then(res => {
-        if (active) {
+        if (active && mySeq === seq) {
           setStats(res);
         }
       }).catch(() => {}).finally(() => {
-        statsInFlightRef.current = false;
+        if (mySeq === seq) {
+          statsInFlightRef.current = false;
+        }
       });
     };
 
-    pullStats();
+    pullStats(false);
     setHoverIdx(null);
     const timer = window.setInterval(() => {
-      if (!document.hidden) pullStats();
+      if (!document.hidden) pullStats(true);
     }, 5000);
     return () => {
       active = false;
@@ -182,16 +186,22 @@ export const OverviewView: React.FC<Props> = ({
       await api.toggleAllSeats(next);
       await onReload();
       onToast(next ? '已开启全部 AI 席位独立端口' : '已暂停全部 AI 席位监听');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '批量切换席位失败');
     } finally {
       setTogglingAll(false);
     }
   }
 
   async function handleToggleSeat(seat: AppSeat) {
-    const next = !seat.enabled;
-    await api.updateSeat(seat.id, { enabled: next });
-    await onReload();
-    onToast(`${seat.name} 已${next ? '启用' : '暂停'}`);
+    try {
+      const next = !seat.enabled;
+      await api.updateSeat(seat.id, { enabled: next });
+      await onReload();
+      onToast(`${seat.name} 已${next ? '启用' : '暂停'}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换席位状态失败');
+    }
   }
 
   async function handleToggleIsolation(key: 'tlsSniRecoveryEnabled' | 'globalKillSwitch' | 'enableIpv6', label: string) {
@@ -201,6 +211,8 @@ export const OverviewView: React.FC<Props> = ({
       await api.updateIsolation({ [key]: next });
       await onReload();
       onToast(`${label}已${next ? '开启' : '关闭'}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : `更新${label}失败`);
     } finally {
       if (key === 'enableIpv6') setTogglingIpv6(false);
     }
@@ -773,7 +785,8 @@ export const OverviewView: React.FC<Props> = ({
                 e.dataTransfer.dropEffect = 'move';
                 if (dragOverSeatId !== seat.id) setDragOverSeatId(seat.id);
               }}
-              onDragLeave={() => {
+              onDragLeave={e => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
                 if (dragOverSeatId === seat.id) setDragOverSeatId(null);
               }}
               onDrop={e => {

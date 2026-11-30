@@ -25,10 +25,13 @@ public sealed class FloatingMiniForm : Form
     private readonly Action _showMainWindow;
     private readonly string _apiBaseUrl;
     private readonly WebView2 _webView;
+    private readonly System.Windows.Forms.Timer _posDebounceTimer;
     private bool _initialized;
     private bool _desiredVisible;
     private string? _pendingUrl;
     private int _logicalHeight = 136;
+    private int _pendingX;
+    private int _pendingY;
 
     [DllImport("user32.dll")]
     private static extern bool ReleaseCapture();
@@ -71,6 +74,15 @@ public sealed class FloatingMiniForm : Form
         };
         Controls.Add(_webView);
 
+        // 真正防抖：拖拽结束后延迟 400ms 仅写盘一次，避免每秒触发数十次 PUT /api/preferences 与 state.json 写盘风暴
+        _posDebounceTimer = new System.Windows.Forms.Timer { Interval = 400 };
+        _posDebounceTimer.Tick += (_, _) =>
+        {
+            _posDebounceTimer.Stop();
+            if (!Visible) return;
+            _ = PersistPreferenceAsync(new { miniCardX = _pendingX, miniCardY = _pendingY });
+        };
+
         Move += (_, _) => PersistPositionDebounced();
     }
 
@@ -98,16 +110,21 @@ public sealed class FloatingMiniForm : Form
     {
         _desiredVisible = true;
         if (!IsHandleCreated) _ = Handle;
-        Rectangle wa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1040);
+        Rectangle primaryWa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1040);
         int w = ScalePx(LogicalWidth);
         int h = ScalePx(_logicalHeight);
 
-        int x = savedX.HasValue
-            ? Math.Clamp(savedX.Value, wa.Left + 8, Math.Max(wa.Left + 8, wa.Right - w - 8))
-            : wa.Right - w - 20;
-        int y = savedY.HasValue
-            ? Math.Clamp(savedY.Value, wa.Top + 8, Math.Max(wa.Top + 8, wa.Bottom - h - 8))
-            : wa.Top + 20;
+        int x = primaryWa.Right - w - 20;
+        int y = primaryWa.Top + 20;
+        if (savedX.HasValue && savedY.HasValue)
+        {
+            // 支持多显示器（含副屏负坐标）：查找包含该坐标的屏幕工作区，仅在完全失联（拔掉副屏）时才回退主屏
+            var targetRect = new Rectangle(savedX.Value, savedY.Value, w, h);
+            var matchedScreen = Screen.AllScreens.FirstOrDefault(s => s.WorkingArea.IntersectsWith(targetRect));
+            Rectangle wa = matchedScreen?.WorkingArea ?? primaryWa;
+            x = Math.Clamp(savedX.Value, wa.Left + 8, Math.Max(wa.Left + 8, wa.Right - w - 8));
+            y = Math.Clamp(savedY.Value, wa.Top + 8, Math.Max(wa.Top + 8, wa.Bottom - h - 8));
+        }
 
         Bounds = new Rectangle(x, y, w, h);
         ApplyDwmStyle();
@@ -180,9 +197,10 @@ public sealed class FloatingMiniForm : Form
     private void PersistPositionDebounced()
     {
         if (!Visible) return;
-        int x = Left;
-        int y = Top;
-        _ = PersistPreferenceAsync(new { miniCardX = x, miniCardY = y });
+        _pendingX = Left;
+        _pendingY = Top;
+        _posDebounceTimer.Stop();
+        _posDebounceTimer.Start();
     }
 
     private async Task PersistPreferenceAsync(object body)
@@ -219,7 +237,12 @@ public sealed class FloatingMiniForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _webView.Dispose();
+        if (disposing)
+        {
+            _posDebounceTimer.Stop();
+            _posDebounceTimer.Dispose();
+            _webView.Dispose();
+        }
         base.Dispose(disposing);
     }
 }

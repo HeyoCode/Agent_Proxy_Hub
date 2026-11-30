@@ -29,10 +29,17 @@ public sealed class StorageMaintenanceService
 
     public StorageMaintenanceService(string? customUserHome = null)
     {
-        string home = string.IsNullOrWhiteSpace(customUserHome)
-            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-            : customUserHome;
-        _hubDir = Path.Combine(home, ".agent-proxy-hub");
+        if (!string.IsNullOrWhiteSpace(customUserHome))
+        {
+            _hubDir = Path.Combine(customUserHome, ".agent-proxy-hub");
+        }
+        else
+        {
+            string? envDir = Environment.GetEnvironmentVariable("AGENT_PROXY_HUB_HOME");
+            _hubDir = !string.IsNullOrWhiteSpace(envDir)
+                ? envDir.Trim()
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".agent-proxy-hub");
+        }
     }
 
     public StorageStatsDto GetStorageStats()
@@ -96,8 +103,11 @@ public sealed class StorageMaintenanceService
             };
         }
 
-        // 清理所有残留 .tmp / .import-tmp 临时文件
-        foreach (string tmp in Directory.EnumerateFiles(_hubDir, "*", SearchOption.AllDirectories))
+        // 清理残留 .tmp / .import-tmp 临时文件（严格跳过 profiles 用户数据目录与符号链接，绝不跟随 reparse point）
+        string profilesRoot = Path.GetFullPath(Path.Combine(_hubDir, "profiles"))
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var pathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (string tmp in EnumerateManagedFilesSafe(_hubDir, profilesRoot, pathCmp))
         {
             string name = Path.GetFileName(tmp);
             if (name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
@@ -159,6 +169,45 @@ public sealed class StorageMaintenanceService
             return "agy";
         }
         return seatKey;
+    }
+
+    private static IEnumerable<string> EnumerateManagedFilesSafe(string rootDir, string profilesRoot, StringComparison pathCmp)
+    {
+        var stack = new Stack<string>();
+        stack.Push(rootDir);
+        while (stack.Count > 0)
+        {
+            string current = stack.Pop();
+            string[] subDirs;
+            try { subDirs = Directory.GetDirectories(current); }
+            catch { continue; }
+
+            foreach (string sub in subDirs)
+            {
+                try
+                {
+                    if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0)
+                        continue;
+                    string fullSub = Path.GetFullPath(sub).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    if (fullSub.Equals(profilesRoot, pathCmp) || fullSub.StartsWith(profilesRoot, pathCmp))
+                        continue;
+                    stack.Push(sub);
+                }
+                catch { }
+            }
+
+            string[] files;
+            try { files = Directory.GetFiles(current); }
+            catch { continue; }
+
+            foreach (string file in files)
+            {
+                bool isLink = false;
+                try { isLink = (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0; }
+                catch { continue; }
+                if (!isLink) yield return file;
+            }
+        }
     }
 
     private static void TryDelete(string path, ref int removed, ref long freed)

@@ -66,11 +66,12 @@ public static class AphCliRunner
             ? customUrl.Trim()
             : $"http://127.0.0.1:{port}").TrimEnd('/');
 
-        bool ownsClient = httpClientOverride == null;
-        using var owned = ownsClient ? CreateDirectLoopbackClient() : null;
-        HttpClient http = httpClientOverride ?? owned!;
-
         string cmd = pos[0].ToLowerInvariant();
+        // 批量验真与纯净度体检在服务端最长可达 65s，CLI 需放宽超时防止误判超时中断
+        TimeSpan cmdTimeout = cmd is "verify" or "purity" ? TimeSpan.FromSeconds(90) : TimeSpan.FromSeconds(20);
+        bool ownsClient = httpClientOverride == null;
+        using var owned = ownsClient ? CreateDirectLoopbackClient(cmdTimeout) : null;
+        HttpClient http = httpClientOverride ?? owned!;
         try
         {
             switch (cmd)
@@ -344,7 +345,7 @@ public static class AphCliRunner
 
     public static string GetHelpText() =>
         """
-        Agent Proxy Hub CLI (aph) v0.8.8 — 本地网关自动化与脚本控制工具
+        Agent Proxy Hub CLI (aph) v0.8.9 — 本地网关自动化与脚本控制工具
         用法:
           aph status [--json] [--port 17880]
           aph seats [--json]

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Formats.Tar;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
@@ -30,7 +31,7 @@ public sealed class SingBoxSidecarManager : IDisposable
     private readonly object _syncLock = new();
     private readonly Dictionary<string, int> _nodeBridgePorts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ProxyNode> _topologyNodes = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, (ProxyNode Node, DateTimeOffset ExpiresAt)> _ephemeralNodes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (ProxyNode Node, DateTimeOffset ExpiresAt, int RefCount)> _ephemeralNodes = new(StringComparer.Ordinal);
     private readonly Queue<string> _recentLogs = new();
 
     private string? _customBinaryPath;
@@ -168,7 +169,9 @@ public sealed class SingBoxSidecarManager : IDisposable
             DateTimeOffset exp = DateTimeOffset.UtcNow.Add(ttl ?? TimeSpan.FromSeconds(90));
             foreach (var n in verifyL2Nodes.Where(x => x.RequiresSidecarEngine))
             {
-                _ephemeralNodes[n.Id] = (n, exp);
+                int nextRef = _ephemeralNodes.TryGetValue(n.Id, out var prev) ? prev.RefCount + 1 : 1;
+                DateTimeOffset mergedExp = prev.ExpiresAt > exp ? prev.ExpiresAt : exp;
+                _ephemeralNodes[n.Id] = (n, mergedExp, nextRef);
             }
             _boundInterfaceName = boundInterfaceName;
             _lastIsolation = iso;
@@ -189,7 +192,16 @@ public sealed class SingBoxSidecarManager : IDisposable
             }
             else
             {
-                foreach (string id in nodeIds) _ephemeralNodes.Remove(id);
+                foreach (string id in nodeIds)
+                {
+                    if (_ephemeralNodes.TryGetValue(id, out var cur))
+                    {
+                        if (cur.RefCount <= 1)
+                            _ephemeralNodes.Remove(id);
+                        else
+                            _ephemeralNodes[id] = (cur.Node, cur.ExpiresAt, cur.RefCount - 1);
+                    }
+                }
             }
             if (_topologyNodes.Count == 0 && _ephemeralNodes.Count == 0)
             {
@@ -319,6 +331,7 @@ public sealed class SingBoxSidecarManager : IDisposable
             {
                 string errText = GetRecentLogsText();
                 proc.Dispose();
+                TryDeleteConfigFile();
                 _lastError = $"sing-box 启动失败：{(string.IsNullOrWhiteSpace(errText) ? "配置或端口异常" : errText)}";
                 error = _lastError;
                 return false;
@@ -331,10 +344,21 @@ public sealed class SingBoxSidecarManager : IDisposable
         }
         catch (Exception ex)
         {
+            TryDeleteConfigFile();
             _lastError = $"启动 sing-box 异常：{ex.Message}";
             error = _lastError;
             return false;
         }
+    }
+
+    private void TryDeleteConfigFile()
+    {
+        try
+        {
+            if (File.Exists(_configPath))
+                File.Delete(_configPath);
+        }
+        catch { }
     }
 
     private void AppendSidecarLog(string? line)
@@ -403,19 +427,47 @@ public sealed class SingBoxSidecarManager : IDisposable
 
             string? downloadUrl = null;
             string? assetName = null;
+            string? expectedArchiveSha256 = null;
+            string? checksumsUrl = null;
             foreach (var asset in doc.RootElement.GetProperty("assets").EnumerateArray())
             {
                 string name = asset.GetProperty("name").GetString() ?? string.Empty;
+                string url = asset.GetProperty("browser_download_url").GetString() ?? string.Empty;
+                if (name.Contains("checksum", StringComparison.OrdinalIgnoreCase) || name.Contains("sha256", StringComparison.OrdinalIgnoreCase))
+                {
+                    checksumsUrl ??= url;
+                }
                 if (name.EndsWith(targetPattern, StringComparison.OrdinalIgnoreCase) && !name.Contains("legacy", StringComparison.OrdinalIgnoreCase))
                 {
-                    downloadUrl = asset.GetProperty("browser_download_url").GetString();
+                    downloadUrl = url;
                     assetName = name;
-                    break;
+                    if (asset.TryGetProperty("digest", out var digestEl))
+                    {
+                        string? rawDigest = digestEl.GetString();
+                        if (!string.IsNullOrWhiteSpace(rawDigest) && rawDigest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string hex = rawDigest["sha256:".Length..].Trim();
+                            if (hex.Length == 64) expectedArchiveSha256 = hex.ToLowerInvariant();
+                        }
+                    }
                 }
             }
 
             if (string.IsNullOrWhiteSpace(downloadUrl) || string.IsNullOrWhiteSpace(assetName))
                 return (false, $"未在 sing-box {tag} 发布列表找到匹配资产 ({targetPattern})", GetStatus());
+
+            if (!IsTrustedSingBoxDownloadUrl(downloadUrl))
+                return (false, "安全拦截：sing-box 下载地址不在受信任 GitHub 白名单内", GetStatus());
+
+            if (string.IsNullOrWhiteSpace(expectedArchiveSha256) && !string.IsNullOrWhiteSpace(checksumsUrl) && IsTrustedSingBoxDownloadUrl(checksumsUrl))
+            {
+                try
+                {
+                    string sumsText = await http.GetStringAsync(checksumsUrl, ct);
+                    expectedArchiveSha256 = AppUpdateService.ParseExpectedSha256(sumsText, assetName);
+                }
+                catch { }
+            }
 
             Directory.CreateDirectory(_binDir);
             string tmpArchive = Path.Combine(Path.GetTempPath(), $"aph-sb-{Guid.NewGuid():N}-{assetName}");
@@ -424,8 +476,18 @@ public sealed class SingBoxSidecarManager : IDisposable
                 using (var resp = await http.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, ct))
                 {
                     resp.EnsureSuccessStatusCode();
+                    long? expectedLen = resp.Content.Headers.ContentLength;
                     await using var fs = File.Create(tmpArchive);
                     await resp.Content.CopyToAsync(fs, ct);
+                    if (expectedLen is > 0 && fs.Length != expectedLen.Value)
+                        return (false, $"sing-box 压缩包下载不完整（{fs.Length}/{expectedLen.Value} 字节）", GetStatus());
+                }
+
+                if (!string.IsNullOrWhiteSpace(expectedArchiveSha256))
+                {
+                    string actualArchiveSha = ComputeFileSha256Safe(tmpArchive) ?? string.Empty;
+                    if (!actualArchiveSha.Equals(expectedArchiveSha256, StringComparison.OrdinalIgnoreCase))
+                        return (false, $"sing-box 压缩包 SHA-256 校验失败（预期 {expectedArchiveSha256[..12]}…，实际 {actualArchiveSha[..Math.Min(12, actualArchiveSha.Length)]}…）", GetStatus());
                 }
 
                 Directory.CreateDirectory(_binDir);
@@ -441,7 +503,8 @@ public sealed class SingBoxSidecarManager : IDisposable
                     _cachedSha256 = ComputeFileSha256Safe(targetBin);
                     _lastError = null;
                 }
-                return (true, $"已成功安装 sing-box {tag} 扩展内核（SHA-256: {_cachedSha256?[..12]}...）", GetStatus());
+                string verifyTag = string.IsNullOrWhiteSpace(expectedArchiveSha256) ? "未发布上游校验和" : "SHA-256 已验真";
+                return (true, $"已成功安装 sing-box {tag} 扩展内核（{verifyTag}，SHA-256: {_cachedSha256?[..12]}...）", GetStatus());
             }
             finally
             {
@@ -588,76 +651,91 @@ public sealed class SingBoxSidecarManager : IDisposable
             return (true, "OK");
         }
 
-        string extractDir = Path.Combine(Path.GetTempPath(), $"aph-sb-ext-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(extractDir);
-        string extractRootFull = Path.GetFullPath(extractDir) + Path.DirectorySeparatorChar;
-        try
+        // 使用纯托管 GZipStream + TarReader 流式提取目标常规文件，彻底杜绝 Tar-Slip、符号链接穿透与外部 tar 进程依赖
+        await using var archiveFs = File.OpenRead(archivePath);
+        await using var gzip = new GZipStream(archiveFs, CompressionMode.Decompress);
+        await using var tarReader = new TarReader(gzip);
+
+        bool extracted = false;
+        TarEntry? tarEntry;
+        while ((tarEntry = await tarReader.GetNextEntryAsync(copyData: false, ct)) != null)
         {
-            // 先列出归档条目校验是否存在目录穿越，再执行解压
-            var listPsi = new ProcessStartInfo("tar")
+            string entryName = tarEntry.Name ?? string.Empty;
+            if (Path.IsPathRooted(entryName)
+                || entryName.Contains("..", StringComparison.Ordinal)
+                || entryName.Contains('\\'))
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true
-            };
-            listPsi.ArgumentList.Add("-tzf");
-            listPsi.ArgumentList.Add(archivePath);
-            using (var listProc = Process.Start(listPsi))
+                return (false, $"检测到 tar.gz 压缩包存在非法路径条目: {entryName}");
+            }
+
+            if (tarEntry.EntryType is TarEntryType.SymbolicLink or TarEntryType.HardLink)
             {
-                if (listProc != null)
+                return (false, $"检测到 tar.gz 压缩包包含不安全链接条目 (Tar-Slip): {entryName}");
+            }
+
+            if (tarEntry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile))
+                continue;
+
+            string fileName = Path.GetFileName(entryName.TrimEnd('/'));
+            if (!extracted && (fileName.Equals("sing-box", StringComparison.OrdinalIgnoreCase)
+                               || fileName.Equals("sing-box.exe", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (tarEntry.DataStream == null) continue;
+                string tmpBin = targetBin + ".extracting";
+                try
                 {
-                    string listing = await listProc.StandardOutput.ReadToEndAsync(ct);
-                    await listProc.WaitForExitAsync(ct);
-                    foreach (string entry in listing.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+                    await using (var outFs = new FileStream(tmpBin, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true))
                     {
-                        string trimmedEntry = entry.TrimStart('.');
-                        if (Path.IsPathRooted(entry) || entry.Contains("..", StringComparison.Ordinal))
-                            return (false, $"检测到 tar.gz 压缩包存在非法路径条目: {entry}");
-                        string combinedFull = Path.GetFullPath(Path.Combine(extractDir, entry));
-                        if (!combinedFull.StartsWith(extractRootFull, StringComparison.OrdinalIgnoreCase) && !trimmedEntry.Equals("/", StringComparison.Ordinal))
-                            return (false, $"检测到 tar.gz 压缩包存在目录穿越条目: {entry}");
+                        await tarEntry.DataStream.CopyToAsync(outFs, ct);
                     }
+                    File.Move(tmpBin, targetBin, overwrite: true);
+                    extracted = true;
+                }
+                catch
+                {
+                    try { if (File.Exists(tmpBin)) File.Delete(tmpBin); } catch { }
+                    throw;
                 }
             }
-
-            var tarPsi = new ProcessStartInfo("tar")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            tarPsi.ArgumentList.Add("-xzf");
-            tarPsi.ArgumentList.Add(archivePath);
-            tarPsi.ArgumentList.Add("-C");
-            tarPsi.ArgumentList.Add(extractDir);
-            using var tar = Process.Start(tarPsi);
-            if (tar != null) await tar.WaitForExitAsync(ct);
-
-            string? found = Directory.EnumerateFiles(extractDir, "sing-box*", SearchOption.AllDirectories)
-                .FirstOrDefault(f =>
-                {
-                    var fi = new FileInfo(f);
-                    return (fi.Name is "sing-box" or "sing-box.exe") && fi.LinkTarget == null;
-                });
-            if (string.IsNullOrEmpty(found))
-                return (false, "tar.gz 解压后未找到合法的 sing-box 二进制文件");
-            File.Copy(found, targetBin, overwrite: true);
-            if (!OperatingSystem.IsWindows())
-            {
-                var chmodPsi = new ProcessStartInfo("chmod")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                chmodPsi.ArgumentList.Add("+x");
-                chmodPsi.ArgumentList.Add(targetBin);
-                Process.Start(chmodPsi)?.WaitForExit(2000);
-            }
-            return (true, "OK");
         }
-        finally
+
+        if (!extracted)
+            return (false, "tar.gz 解压后未找到合法的 sing-box 二进制文件");
+
+        if (!string.IsNullOrWhiteSpace(expectedBinarySha256))
         {
-            try { Directory.Delete(extractDir, true); } catch { }
+            string actual = ComputeFileSha256Safe(targetBin) ?? string.Empty;
+            if (!actual.Equals(expectedBinarySha256.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(targetBin); } catch { }
+                return (false, $"内核 SHA-256 校验未通过: {actual}");
+            }
         }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                File.SetUnixFileMode(targetBin,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            }
+            catch { }
+        }
+        return (true, "OK");
+    }
+
+    private static bool IsTrustedSingBoxDownloadUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+            return false;
+        if (!string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase))
+            return false;
+        string host = uri.Host.ToLowerInvariant();
+        if (host == "github.com")
+            return uri.AbsolutePath.StartsWith("/SagerNet/sing-box/", StringComparison.OrdinalIgnoreCase);
+        return host is "objects.githubusercontent.com" or "release-assets.githubusercontent.com" or "github-releases.githubusercontent.com";
     }
 
     /// <summary>
@@ -775,7 +853,10 @@ public sealed class SingBoxSidecarManager : IDisposable
             });
         }
 
-        outbounds.Add(new JsonObject { ["type"] = "direct", ["tag"] = "direct" });
+        var directOutbound = new JsonObject { ["type"] = "direct", ["tag"] = "direct" };
+        if (!string.IsNullOrWhiteSpace(boundInterfaceName))
+            directOutbound["bind_interface"] = boundInterfaceName;
+        outbounds.Add(directOutbound);
 
         JsonObject dnsServerObj;
         if (modernSchema)
@@ -932,7 +1013,7 @@ public sealed class SingBoxSidecarManager : IDisposable
                     {
                         ["enabled"] = true,
                         ["server_name"] = node.Sni ?? node.Host,
-                        ["insecure"] = node.AllowInsecure
+                        ["insecure"] = node.AllowInsecure && node.InsecureApproved
                     };
                     if (extra.TryGetValue("fp", out string? fp) && !string.IsNullOrWhiteSpace(fp))
                         tls["utls"] = new JsonObject { ["enabled"] = true, ["fingerprint"] = fp };
@@ -1019,7 +1100,7 @@ public sealed class SingBoxSidecarManager : IDisposable
                 {
                     ["enabled"] = true,
                     ["server_name"] = node.Sni ?? node.Host,
-                    ["insecure"] = node.AllowInsecure
+                    ["insecure"] = node.AllowInsecure && node.InsecureApproved
                 };
                 if (TryBuildAlpnArray(extra, out var hy2Alpn))
                     hy2Tls["alpn"] = hy2Alpn;
@@ -1035,7 +1116,7 @@ public sealed class SingBoxSidecarManager : IDisposable
                 {
                     ["enabled"] = true,
                     ["server_name"] = node.Sni ?? node.Host,
-                    ["insecure"] = node.AllowInsecure
+                    ["insecure"] = node.AllowInsecure && node.InsecureApproved
                 };
                 if (TryBuildAlpnArray(extra, out var tuicAlpn))
                     tuicTls["alpn"] = tuicAlpn;
@@ -1152,8 +1233,13 @@ public sealed class SingBoxSidecarManager : IDisposable
             };
             using var p = Process.Start(psi);
             if (p == null) return null;
-            string outStr = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(1500);
+            Task<string> readTask = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(1500))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+            string outStr = readTask.Wait(500) ? readTask.Result : string.Empty;
             string? firstLine = outStr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
             return firstLine?.Replace("sing-box version ", string.Empty, StringComparison.OrdinalIgnoreCase).Trim();
         }

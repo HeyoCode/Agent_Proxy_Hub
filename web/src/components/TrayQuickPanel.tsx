@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppSeat, OverviewResponse, api, formatBytes, formatRate } from '../api';
+import { loadPrivacyMode, maskEndpoint, maskIp } from '../privacy';
 import { isDesktopShell, sendWindowCommand, subscribeTrayVisibility } from '../windowBridge';
 import { CheckTinyIcon, GitHubIcon, RefreshSpinIcon } from './Icons';
 
@@ -15,6 +16,7 @@ export const TrayQuickPanel: React.FC = () => {
   const rootRef = useRef<HTMLDivElement>(null);
   const inFlightRef = useRef(false);
   const [visible, setVisible] = useState<boolean>(() => !isDesktopShell());
+  const [privacyMode, setPrivacyMode] = useState<boolean>(() => loadPrivacyMode());
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [busySeatId, setBusySeatId] = useState<string | null>(null);
   const [copiedEnv, setCopiedEnv] = useState(false);
@@ -39,16 +41,22 @@ export const TrayQuickPanel: React.FC = () => {
     void reload();
     const unsub = subscribeTrayVisibility(nextVisible => {
       setVisible(nextVisible);
+      setPrivacyMode(loadPrivacyMode());
       if (nextVisible) void reload();
     });
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === 'aph_privacy_mode') setPrivacyMode(loadPrivacyMode());
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         sendWindowCommand({ type: 'tray:hide' });
       }
     };
+    window.addEventListener('storage', onStorage);
     window.addEventListener('keydown', onKey);
     return () => {
       unsub();
+      window.removeEventListener('storage', onStorage);
       window.removeEventListener('keydown', onKey);
     };
   }, [reload]);
@@ -79,7 +87,7 @@ export const TrayQuickPanel: React.FC = () => {
     const ro = new ResizeObserver(postHeight);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [overview]);
+  }, []);
 
   function flashNote(msg: string) {
     setInlineNote(msg);
@@ -141,7 +149,7 @@ export const TrayQuickPanel: React.FC = () => {
   const nodes = overview?.nodes ?? [];
   const anyEnabled = seats.some(s => s.enabled);
   const lockedNicText = overview?.lockedNic
-    ? `${overview.lockedNic.name} (${overview.lockedNic.iPv4Address ?? '在线'})`
+    ? `${overview.lockedNic.name} (${overview.lockedNic.iPv4Address ? maskIp(overview.lockedNic.iPv4Address, privacyMode) : '在线'})`
     : '自动扫描中';
   const tunnelBypassed = (overview?.excludedVirtualNics?.length ?? 0) > 0;
   const project = overview?.project;
@@ -189,7 +197,7 @@ export const TrayQuickPanel: React.FC = () => {
             subLine = `127.0.0.1:${seat.localPort} · 物理网卡直出`;
           } else {
             const parts: string[] = [
-              bound.exitIp !== '—' ? bound.exitIp : `${bound.host}:${bound.port}`,
+              bound.exitIp !== '—' ? maskIp(bound.exitIp, privacyMode) : maskEndpoint(bound.host, bound.port, privacyMode),
               bound.group || bound.protocol
             ];
             if (bound.latencyMs) parts.push(`${bound.latencyMs}ms`);
@@ -289,7 +297,7 @@ export const TrayQuickPanel: React.FC = () => {
             }}
           >
             <GitHubIcon size={11} />
-            <span>v{project?.version ?? '0.8.8'}</span>
+            <span>v{project?.version ?? '0.8.9'}</span>
           </button>
           <span className="tray-footer-sep">·</span>
           <button

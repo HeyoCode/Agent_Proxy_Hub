@@ -41,9 +41,7 @@ public sealed class AppInstanceManager
         string profileDir = !string.IsNullOrWhiteSpace(customProfileDir)
             ? customProfileDir.Trim()
             : Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                ".agent-proxy-hub",
-                "profiles",
+                GetDefaultManagedProfilesRoot(),
                 baseSeat.Id,
                 id);
 
@@ -87,21 +85,46 @@ public sealed class AppInstanceManager
         return instance;
     }
 
+    private static string GetHubBaseDir()
+    {
+        string? envDir = Environment.GetEnvironmentVariable("AGENT_PROXY_HUB_HOME");
+        return !string.IsNullOrWhiteSpace(envDir)
+            ? envDir.Trim()
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".agent-proxy-hub");
+    }
+
     public static string GetDefaultManagedInstancesRoot() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".agent-proxy-hub", "instances");
+        Path.Combine(GetHubBaseDir(), "instances");
+
+    public static string GetDefaultManagedProfilesRoot() =>
+        Path.Combine(GetHubBaseDir(), "profiles");
 
     /// <summary>
-    /// 严格校验目录是否位于受管实例根目录内（防目录穿越与符号链接误删外部用户目录）
+    /// 严格校验目录是否位于受管实例根目录（profiles/ 或历史 instances/）内（防目录穿越与符号链接误删外部用户目录）
     /// </summary>
     public static bool IsInsideManagedInstancesRoot(string? profileDir, string? managedRootOverride = null)
     {
         if (string.IsNullOrWhiteSpace(profileDir)) return false;
         try
         {
-            string root = Path.GetFullPath(managedRootOverride ?? GetDefaultManagedInstancesRoot())
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
             string full = Path.GetFullPath(profileDir.Trim());
-            if (!full.StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            string[] allowedRoots = managedRootOverride != null
+                ? [managedRootOverride]
+                : [GetDefaultManagedProfilesRoot(), GetDefaultManagedInstancesRoot()];
+
+            bool insideAny = false;
+            foreach (string rawRoot in allowedRoots)
+            {
+                string root = Path.GetFullPath(rawRoot)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if (full.StartsWith(root, cmp))
+                {
+                    insideAny = true;
+                    break;
+                }
+            }
+            if (!insideAny)
                 return false;
             if (Directory.Exists(full) && (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
                 return false;

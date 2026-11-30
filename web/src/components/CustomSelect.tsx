@@ -49,6 +49,12 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const activeIndexRef = useRef(-1);
+  const optionsRef = useRef(options);
+  const onChangeRef = useRef(onChange);
+  optionsRef.current = options;
+  onChangeRef.current = onChange;
+  activeIndexRef.current = activeIndex;
 
   const selected = options.find(o => o.value === value) ?? options[0];
 
@@ -108,19 +114,28 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      const opts = optionsRef.current;
       if (e.key === 'Escape') {
         e.preventDefault();
         setOpen(false);
         triggerRef.current?.focus();
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setActiveIndex(i => (options.length ? (i + 1) % options.length : -1));
+        setActiveIndex(i => {
+          const next = opts.length ? (i + 1) % opts.length : -1;
+          menuRef.current?.children[next]?.scrollIntoView({ block: 'nearest' });
+          return next;
+        });
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setActiveIndex(i => (options.length ? (i - 1 + options.length) % options.length : -1));
-      } else if (e.key === 'Enter' && activeIndex >= 0 && options[activeIndex]) {
+        setActiveIndex(i => {
+          const next = opts.length ? (i - 1 + opts.length) % opts.length : -1;
+          menuRef.current?.children[next]?.scrollIntoView({ block: 'nearest' });
+          return next;
+        });
+      } else if (e.key === 'Enter' && activeIndexRef.current >= 0 && opts[activeIndexRef.current]) {
         e.preventDefault();
-        onChange(options[activeIndex].value);
+        onChangeRef.current(opts[activeIndexRef.current].value);
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -136,7 +151,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
       window.removeEventListener('scroll', handleScrollOrResize, true);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open, options, activeIndex, onChange]);
+  }, [open]);
 
   const menuNode = open && menuPos
     ? ReactDOM.createPortal(

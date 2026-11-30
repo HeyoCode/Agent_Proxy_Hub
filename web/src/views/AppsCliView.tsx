@@ -175,26 +175,44 @@ export const AppsCliView: React.FC<Props> = ({
   }
 
   async function handleTogglePin(seatId: string, currentPinned: boolean) {
-    await api.updateSeat(seatId, { isPinned: !currentPinned });
-    await onReload();
-    onToast(!currentPinned ? '已置顶到列表前方' : '已取消置顶');
+    try {
+      await api.updateSeat(seatId, { isPinned: !currentPinned });
+      await onReload();
+      onToast(!currentPinned ? '已置顶到列表前方' : '已取消置顶');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新置顶状态失败');
+    }
   }
 
   async function handleToggleHide(seatId: string, currentHidden: boolean) {
-    await api.updateSeat(seatId, { isHidden: !currentHidden });
-    await onReload();
-    onToast(!currentHidden ? '已隐藏该席位（主屏同步收纳）' : '已恢复显示该席位');
+    try {
+      await api.updateSeat(seatId, { isHidden: !currentHidden });
+      await onReload();
+      onToast(!currentHidden ? '已隐藏该席位（主屏同步收纳）' : '已恢复显示该席位');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新显示状态失败');
+    }
   }
 
   async function handleMoveSeat(seatId: string, direction: -1 | 1) {
-    const ids = data.seats.map(s => s.id);
-    const idx = ids.indexOf(seatId);
-    const swapIdx = idx + direction;
-    if (idx < 0 || swapIdx < 0 || swapIdx >= ids.length) return;
-    [ids[idx], ids[swapIdx]] = [ids[swapIdx], ids[idx]];
-    await api.reorderSeats(ids);
-    await onReload();
-    onToast('已更新手动排序');
+    try {
+      // 在当前可见列表内找相邻目标，避免筛选状态下与隐藏席位交换无视觉反馈
+      const visibleIdx = filteredSeats.findIndex(s => s.id === seatId);
+      const visibleSwap = visibleIdx + direction;
+      if (visibleIdx < 0 || visibleSwap < 0 || visibleSwap >= filteredSeats.length) return;
+      const targetSeatId = filteredSeats[visibleSwap].id;
+
+      const ids = data.seats.map(s => s.id);
+      const idx = ids.indexOf(seatId);
+      const swapIdx = ids.indexOf(targetSeatId);
+      if (idx < 0 || swapIdx < 0) return;
+      [ids[idx], ids[swapIdx]] = [ids[swapIdx], ids[idx]];
+      await api.reorderSeats(ids);
+      await onReload();
+      onToast('已更新手动排序');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存手动排序失败');
+    }
   }
 
   async function handleDropSeatRow(targetSeatId: string, transferredId?: string) {
@@ -203,27 +221,41 @@ export const AppsCliView: React.FC<Props> = ({
     setDraggingSeatId(null);
     setDragOverSeatId(null);
     if (!sourceId || sourceId === targetSeatId) return;
-    const ids = data.seats.map(s => s.id);
-    const fromIdx = ids.indexOf(sourceId);
-    const toIdx = ids.indexOf(targetSeatId);
-    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
-    ids.splice(fromIdx, 1);
-    ids.splice(toIdx, 0, sourceId);
-    await api.reorderSeats(ids);
-    await onReload();
-    onToast('已保存手动席位排序');
+    const srcSeat = data.seats.find(s => s.id === sourceId);
+    const dstSeat = data.seats.find(s => s.id === targetSeatId);
+    if (srcSeat && dstSeat && Boolean(srcSeat.isPinned) !== Boolean(dstSeat.isPinned)) {
+      onToast('置顶席位与普通席位分组独立，请先取消置顶或同组内拖拽排序');
+      return;
+    }
+    try {
+      const ids = data.seats.map(s => s.id);
+      const fromIdx = ids.indexOf(sourceId);
+      const toIdx = ids.indexOf(targetSeatId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+      ids.splice(fromIdx, 1);
+      ids.splice(toIdx, 0, sourceId);
+      await api.reorderSeats(ids);
+      await onReload();
+      onToast('已保存手动席位排序');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存席位排序失败');
+    }
   }
 
   async function handleSwitchSortMode(mode: 'frequency' | 'manual') {
     if (mode === seatSortMode) return;
-    if (mode === 'frequency') {
-      await api.updatePreferences({ seatSortMode: 'frequency' });
-      await onReload();
-      onToast('已恢复按使用频率自动排序');
-    } else {
-      await api.reorderSeats(data.seats.map(s => s.id));
-      await onReload();
-      onToast('已切换为手动排序（支持拖拽或 ↑↓ 调整）');
+    try {
+      if (mode === 'frequency') {
+        await api.updatePreferences({ seatSortMode: 'frequency' });
+        await onReload();
+        onToast('已恢复按使用频率自动排序');
+      } else {
+        await api.reorderSeats(data.seats.map(s => s.id));
+        await onReload();
+        onToast('已切换为手动排序（支持拖拽或 ↑↓ 调整）');
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换排序模式失败');
     }
   }
 
@@ -726,7 +758,7 @@ export const AppsCliView: React.FC<Props> = ({
               value={instNodeId}
               onChange={e => setInstNodeId(e.target.value)}
             >
-              {data.nodes.map(n => (
+              {data.nodes.filter(n => !n.isInfoEntry).map(n => (
                 <option key={n.id} value={n.id}>{n.name}</option>
               ))}
             </select>

@@ -4,7 +4,7 @@ import WebKit
 // macOS 原生轻量级菜单栏托盘 NSPopover 快捷面板 + 无边框圆角 WKWebView 主控制台宿主
 // 自动拉起同目录下的 AgentProxyHub.Host (.NET 10 arm64/x64 原生内核)
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, WKScriptMessageHandler {
-    let appVersion = "0.8.8"
+    let appVersion: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.8.9"
     var apiBaseUrl = "http://127.0.0.1:17880"
     var statusItem: NSStatusItem!
     var popover: NSPopover!
@@ -33,6 +33,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverD
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 单实例守卫：若已有同名实例运行，激活既有窗口并立即退出，避免重复争抢本地端口
+        if let bundleId = Bundle.main.bundleIdentifier {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+                .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            if let existing = others.first {
+                existing.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
         let port = resolveConfiguredApiPort()
         apiBaseUrl = "http://127.0.0.1:\(port)"
         startBackendHost()
@@ -163,7 +174,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverD
         case "window:toggleMaximize":
             window.zoom(nil)
         case "window:hideToTray":
-            window.orderOut(nil)
+            if shouldExitOnClose() {
+                quitAll()
+            } else {
+                window.orderOut(nil)
+            }
         case "tray:openMain":
             popover.performClose(nil)
             showWindow()
@@ -178,7 +193,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverD
                 popover.contentSize = NSSize(width: 384, height: clamped)
             }
         case "window:openUrl":
-            if let raw = dict["url"] as? String, let url = URL(string: raw) {
+            if let raw = dict["url"] as? String,
+               let url = URL(string: raw),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
                 NSWorkspace.shared.open(url)
             }
         default:
@@ -204,19 +222,48 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverD
         window.makeKeyAndOrderFront(nil)
     }
 
+    func shouldExitOnClose() -> Bool {
+        let stateUrl = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".agent-proxy-hub")
+            .appendingPathComponent("state.json")
+        if let data = try? Data(contentsOf: stateUrl),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let prefs = json["preferences"] as? [String: Any],
+           let action = prefs["closeAction"] as? String {
+            return action.lowercased() == "exit"
+        }
+        return false
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // 关闭窗口时隐藏到顶部菜单栏，保持独立代理不断线
+        if shouldExitOnClose() {
+            quitAll()
+            return true
+        }
+        // 默认关闭窗口时隐藏到顶部菜单栏，保持独立代理不断线
         window.orderOut(nil)
         return false
     }
 
+    func stopBackendHost() {
+        guard let proc = hostProcess, proc.isRunning else { return }
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(1.5)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+        }
+    }
+
     @objc func quitAll() {
-        hostProcess?.terminate()
+        stopBackendHost()
         NSApp.terminate(nil)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        hostProcess?.terminate()
+        stopBackendHost()
     }
 }
 

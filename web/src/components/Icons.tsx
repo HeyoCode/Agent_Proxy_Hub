@@ -134,7 +134,6 @@ export const SeatBrandIcon: React.FC<{ seatId: string; size?: number; className?
     const f1 = `agy-f1-${uid}`;
     const f2 = `agy-f2-${uid}`;
     const f3 = `agy-f3-${uid}`;
-    const f4 = `agy-f4-${uid}`;
     const f5 = `agy-f5-${uid}`;
     const f6 = `agy-f6-${uid}`;
     const f7 = `agy-f7-${uid}`;
@@ -158,9 +157,6 @@ export const SeatBrandIcon: React.FC<{ seatId: string; size?: number; className?
             <path d="M15.269 7.747c1.058 4.557 5.691 7.374 10.348 6.293 4.657-1.082 7.575-5.653 6.516-10.21-1.058-4.556-5.691-7.374-10.348-6.292-4.657 1.082-7.575 5.653-6.516 10.21z" fill="#FC413D" />
           </g>
           <g filter={`url(#${f3})`}>
-            <path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C" />
-          </g>
-          <g filter={`url(#${f4})`}>
             <path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C" />
           </g>
           <g filter={`url(#${f5})`}>
@@ -197,11 +193,6 @@ export const SeatBrandIcon: React.FC<{ seatId: string; size?: number; className?
             <feGaussianBlur stdDeviation="5.4" />
           </filter>
           <filter id={f3} colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" x="-21.889" y="-10.592" width="40.955" height="36.517">
-            <feFlood floodOpacity="0" result="BackgroundImageFix" />
-            <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-            <feGaussianBlur stdDeviation="4.591" />
-          </filter>
-          <filter id={f4} colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" x="-21.889" y="-10.592" width="40.955" height="36.517">
             <feFlood floodOpacity="0" result="BackgroundImageFix" />
             <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
             <feGaussianBlur stdDeviation="4.591" />

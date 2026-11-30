@@ -58,10 +58,11 @@ public sealed class SessionLogScanner
         {
             foreach (var inst in instances)
             {
-                if (!inst.BaseSeatId.Equals("codex", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!inst.BaseSeatId.Equals("codex", StringComparison.OrdinalIgnoreCase)
+                    && !inst.BaseSeatId.Equals("chatgpt", StringComparison.OrdinalIgnoreCase)) continue;
                 if (string.IsNullOrWhiteSpace(inst.ProfileDir)) continue;
                 string sessionsDir = Path.Combine(inst.ProfileDir.Trim(), "sessions");
-                string seatKey = $"codex:inst:{inst.Id}";
+                string seatKey = $"{inst.BaseSeatId.ToLowerInvariant()}:inst:{inst.Id}";
                 activeKeys.Add(seatKey);
                 _extraCodexDirs[seatKey] = sessionsDir;
             }
@@ -278,6 +279,10 @@ public sealed class SessionLogScanner
 
                 foreach (var item in dbEntries)
                 {
+                    if (!string.IsNullOrWhiteSpace(item.ConversationId))
+                    {
+                        _conversationFileMap.TryAdd(item.ConversationId, dbFile);
+                    }
                     if (seenEntryIds.Add(item.Id))
                         allEntries.Add(item);
                 }
@@ -542,10 +547,12 @@ public sealed class SessionLogScanner
     public static List<UsageLogEntry> ParseClaudeSession(string filePath)
     {
         var byMessageId = new Dictionary<string, UsageLogEntry>(StringComparer.Ordinal);
+        var msgStartTimes = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         string sessionTag = Path.GetFileNameWithoutExtension(filePath);
         string convId = $"claude:{sessionTag}";
         string? detectedWorkspace = null;
         DateTimeOffset? prevTime = null;
+        string? lastMsgId = null;
         int seq = 0;
 
         foreach (string line in ReadLinesShared(filePath))
@@ -561,7 +568,11 @@ public sealed class SessionLogScanner
             if (!line.Contains("\"usage\"", StringComparison.Ordinal))
             {
                 DateTimeOffset? quickTs = TryQuickExtractTimestamp(line, "\"timestamp\"");
-                if (quickTs.HasValue) prevTime = quickTs;
+                if (quickTs.HasValue)
+                {
+                    prevTime = quickTs;
+                    lastMsgId = null;
+                }
                 continue;
             }
 
@@ -571,12 +582,13 @@ public sealed class SessionLogScanner
                 var root = doc.RootElement;
                 DateTimeOffset? ts = TryReadTimestamp(root, "timestamp");
                 detectedWorkspace ??= TryGetString(root, "cwd");
+                string? curMsgId = null;
 
                 if (root.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.Object
                     && msg.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
                 {
                     string model = TryGetString(msg, "model") ?? "claude-unknown";
-                    if (model == "<synthetic>") { if (ts.HasValue) prevTime = ts; continue; }
+                    if (model == "<synthetic>") { if (ts.HasValue) { prevTime = ts; lastMsgId = null; } continue; }
 
                     long input = TryGetInt64(usage, "input_tokens");
                     long cacheWrite = TryGetInt64(usage, "cache_creation_input_tokens");
@@ -586,12 +598,17 @@ public sealed class SessionLogScanner
                     if (input + cacheWrite + cacheRead + output > 0 && ts.HasValue)
                     {
                         string msgId = TryGetString(msg, "id") ?? $"{sessionTag}:{seq}";
-                        double durationSec = 0;
-                        if (prevTime.HasValue)
+                        curMsgId = msgId;
+                        // 同一 message.id 的流式增量切片统一从该轮首次起点计算耗时，避免片间 0.1s 间隔造成 TPS 虚高
+                        if (!msgStartTimes.TryGetValue(msgId, out DateTimeOffset turnStart))
                         {
-                            double diff = (ts.Value - prevTime.Value).TotalSeconds;
-                            if (diff > 0.05 && diff <= 600) durationSec = Math.Round(diff, 1);
+                            turnStart = prevTime ?? ts.Value;
+                            msgStartTimes[msgId] = turnStart;
                         }
+                        double durationSec = 0;
+                        double diff = (ts.Value - turnStart).TotalSeconds;
+                        if (diff > 0.05 && diff <= 600) durationSec = Math.Round(diff, 1);
+
                         double? tps = (durationSec >= 0.2 && output > 0)
                             ? Math.Round(output / durationSec, 1)
                             : null;
@@ -621,7 +638,12 @@ public sealed class SessionLogScanner
                     }
                 }
 
-                if (ts.HasValue) prevTime = ts;
+                // 仅当切换到不同 message 或非流式行时更新 prevTime
+                if (ts.HasValue && (curMsgId == null || !string.Equals(curMsgId, lastMsgId, StringComparison.Ordinal)))
+                {
+                    prevTime = ts;
+                    lastMsgId = curMsgId;
+                }
             }
             catch
             {
@@ -1033,6 +1055,7 @@ public sealed class SessionLogScanner
             entries = ParseCodexSession(filePath).OrderBy(e => e.Timestamp).ToList();
             int currentTurn = -1;
             int codexTurnCount = 0;
+            long prevCumulativeTotal = -1;
             foreach (string line in ReadLinesShared(filePath))
             {
                 if (!line.Contains("token_count", StringComparison.Ordinal)
@@ -1051,7 +1074,18 @@ public sealed class SessionLogScanner
                     {
                         if (TryGetString(payload, "type") == "token_count" && codexTurnCount < entries.Count)
                         {
-                            currentTurn = Math.Min(entries.Count - 1, Math.Max(0, codexTurnCount++));
+                            // 与 ParseCodexSession 保持相同累计去重逻辑，避免重复 token_count 导致工具与轮次错位
+                            long curCum = -1;
+                            if (payload.TryGetProperty("info", out var infoEl) && infoEl.ValueKind == JsonValueKind.Object
+                                && infoEl.TryGetProperty("total_token_usage", out var totEl) && totEl.ValueKind == JsonValueKind.Object)
+                            {
+                                curCum = TryGetInt64(totEl, "total_tokens");
+                            }
+                            if (curCum <= 0 || curCum != prevCumulativeTotal)
+                            {
+                                if (curCum > 0) prevCumulativeTotal = curCum;
+                                currentTurn = Math.Min(entries.Count - 1, Math.Max(0, codexTurnCount++));
+                            }
                         }
                     }
                     else if (rowType == "response_item" && root.TryGetProperty("payload", out var rPayload))
@@ -1078,21 +1112,30 @@ public sealed class SessionLogScanner
         else
         {
             appName = "Antigravity";
-            entries = ParseAntigravityTranscript(filePath).OrderBy(e => e.Timestamp).ToList();
-            int plannerIdx = -1;
-            foreach (string line in ReadLinesShared(filePath))
+            if (filePath.EndsWith(".db", StringComparison.OrdinalIgnoreCase))
             {
-                if (!line.Contains("PLANNER_RESPONSE", StringComparison.Ordinal)
-                    && !line.Contains("tool_calls", StringComparison.Ordinal)
-                    && !line.Contains("TOOL_CALL", StringComparison.Ordinal)
-                    && !line.Contains("COMMAND_EXECUTION", StringComparison.Ordinal))
+                string convTag = Path.GetFileNameWithoutExtension(filePath);
+                entries = AntigravityNativeTelemetryReader.ReadConversationDb(filePath, convTag)
+                    .OrderBy(e => e.Timestamp)
+                    .ToList();
+            }
+            else
+            {
+                entries = ParseAntigravityTranscript(filePath).OrderBy(e => e.Timestamp).ToList();
+                int plannerIdx = -1;
+                foreach (string line in ReadLinesShared(filePath))
                 {
-                    continue;
-                }
-                try
-                {
-                    using var doc = JsonDocument.Parse(line);
-                    var root = doc.RootElement;
+                    if (!line.Contains("PLANNER_RESPONSE", StringComparison.Ordinal)
+                        && !line.Contains("tool_calls", StringComparison.Ordinal)
+                        && !line.Contains("TOOL_CALL", StringComparison.Ordinal)
+                        && !line.Contains("COMMAND_EXECUTION", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(line);
+                        var root = doc.RootElement;
                     string? st = TryGetString(root, "type");
                     if (st == "PLANNER_RESPONSE")
                     {
@@ -1126,6 +1169,7 @@ public sealed class SessionLogScanner
                     }
                 }
                 catch { /* 跳过单行异常 */ }
+            }
             }
         }
 

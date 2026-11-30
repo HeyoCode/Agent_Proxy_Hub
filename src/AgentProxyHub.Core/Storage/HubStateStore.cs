@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using AgentProxyHub.Core.Diagnostics;
 using AgentProxyHub.Core.Models;
 
 namespace AgentProxyHub.Core.Storage;
@@ -20,6 +22,10 @@ public sealed class HubStateStore
     private readonly object _ioLock = new();
 
     private static readonly string[] SensitiveExtraKeys = ["obfs-password", "private_key", "preshared_key", "password"];
+    private static readonly HashSet<string> SensitiveExtraKeySet = new(SensitiveExtraKeys, StringComparer.OrdinalIgnoreCase);
+
+    private static bool IsSensitiveUsername(ProxyNode node) =>
+        node.Protocol is ProxyProtocol.VLESS or ProxyProtocol.TUIC && !string.IsNullOrEmpty(node.Username);
 
     public HubStateStore(string? customDirectory = null)
     {
@@ -40,9 +46,9 @@ public sealed class HubStateStore
         {
             if (File.Exists(_statePath))
             {
+                string json = ReadStateWithRetry(_statePath);
                 try
                 {
-                    string json = File.ReadAllText(_statePath);
                     var doc = JsonSerializer.Deserialize<HubStateDocument>(json, JsonOpts);
                     if (doc != null)
                     {
@@ -51,20 +57,68 @@ public sealed class HubStateStore
                         doc = EnsureDefaults(doc);
                         if (needsMigration)
                         {
-                            Save(doc);
+                            try
+                            {
+                                Save(doc);
+                            }
+                            catch (Exception saveEx)
+                            {
+                                // 迁移回写失败不影响内存读取，绝不清空用户配置
+                                HubEventLogger.Default.Warn("STORAGE", $"自动加密迁移 state.json 失败，保留已加载配置：{saveEx.Message}");
+                            }
                         }
                         return doc;
                     }
                 }
-                catch
+                catch (JsonException ex)
                 {
-                    // 配置文件损坏时回退默认结构
+                    // 仅当确认 JSON 损坏时备份现场，再回退默认文档；绝不无备份直接清空
+                    BackupCorruptStateFile(_statePath, ex.Message);
+                }
+                catch (NotSupportedException ex)
+                {
+                    BackupCorruptStateFile(_statePath, ex.Message);
                 }
             }
 
             var created = CreateDefaultDocument();
             Save(created);
             return created;
+        }
+    }
+
+    private static string ReadStateWithRetry(string path)
+    {
+        int[] delaysMs = [30, 80, 150];
+        Exception? lastErr = null;
+        for (int attempt = 0; attempt <= delaysMs.Length; attempt++)
+        {
+            try
+            {
+                return File.ReadAllText(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                lastErr = ex;
+                if (attempt < delaysMs.Length)
+                    Thread.Sleep(delaysMs[attempt]);
+            }
+        }
+        // 文件仍被锁或无权限时禁止静默覆写为空配置，向上抛错保护历史数据
+        throw new IOException($"读取配置文件 {path} 失败（文件被占用或权限不足），已中止覆写以保护历史数据。", lastErr);
+    }
+
+    private static void BackupCorruptStateFile(string path, string reason)
+    {
+        try
+        {
+            string backupPath = $"{path}.corrupt-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}.bak";
+            File.Copy(path, backupPath, overwrite: true);
+            HubEventLogger.Default.Warn("STORAGE", $"检测到 state.json 损坏（{reason}），已备份至 {Path.GetFileName(backupPath)} 并重建默认配置。");
+        }
+        catch (Exception ex)
+        {
+            HubEventLogger.Default.Warn("STORAGE", $"备份损坏 state.json 失败：{ex.Message}");
         }
     }
 
@@ -77,7 +131,32 @@ public sealed class HubStateStore
             RejectSymlinkPath(tmpPath);
             var protectedClone = CreateEncryptedClone(doc);
             string json = JsonSerializer.Serialize(protectedClone, JsonOpts);
-            File.WriteAllText(tmpPath, json);
+            byte[] utf8 = Encoding.UTF8.GetBytes(json);
+            if (!OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    var opts = new FileStreamOptions
+                    {
+                        Mode = FileMode.Create,
+                        Access = FileAccess.Write,
+                        Share = FileShare.None,
+                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                    };
+                    using var fs = new FileStream(tmpPath, opts);
+                    fs.Write(utf8, 0, utf8.Length);
+                    fs.Flush(flushToDisk: true);
+                }
+                catch
+                {
+                    File.WriteAllBytes(tmpPath, utf8);
+                    try { File.SetUnixFileMode(tmpPath, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+                }
+            }
+            else
+            {
+                File.WriteAllBytes(tmpPath, utf8);
+            }
             File.Move(tmpPath, _statePath, overwrite: true);
         }
     }
@@ -103,11 +182,13 @@ public sealed class HubStateStore
         {
             if (!string.IsNullOrEmpty(node.Password) && !CredentialVault.IsEncrypted(node.Password))
                 return true;
+            if (IsSensitiveUsername(node) && !CredentialVault.IsEncrypted(node.Username))
+                return true;
             if (node.Extra != null)
             {
-                foreach (string k in SensitiveExtraKeys)
+                foreach (var kv in node.Extra)
                 {
-                    if (node.Extra.TryGetValue(k, out string? v) && !string.IsNullOrEmpty(v) && !CredentialVault.IsEncrypted(v))
+                    if (SensitiveExtraKeySet.Contains(kv.Key) && !string.IsNullOrEmpty(kv.Value) && !CredentialVault.IsEncrypted(kv.Value))
                         return true;
                 }
             }
@@ -147,11 +228,16 @@ public sealed class HubStateStore
                 node.Password = _vault.Unprotect(node.Password);
                 node.HasCredential = !string.IsNullOrEmpty(node.Password);
             }
+            if (IsSensitiveUsername(node))
+            {
+                node.Username = _vault.Unprotect(node.Username);
+                if (!string.IsNullOrEmpty(node.Username)) node.HasCredential = true;
+            }
             if (node.Extra != null)
             {
-                foreach (string k in SensitiveExtraKeys)
+                foreach (string k in node.Extra.Keys.ToList())
                 {
-                    if (node.Extra.TryGetValue(k, out string? v) && !string.IsNullOrEmpty(v))
+                    if (SensitiveExtraKeySet.Contains(k) && node.Extra.TryGetValue(k, out string? v) && !string.IsNullOrEmpty(v))
                     {
                         node.Extra[k] = _vault.Unprotect(v);
                         if (!string.IsNullOrEmpty(node.Extra[k])) node.HasCredential = true;
@@ -277,9 +363,9 @@ public sealed class HubStateStore
                     Protocol = n.Protocol,
                     Host = n.Host,
                     Port = n.Port,
-                    Username = n.Username,
+                    Username = IsSensitiveUsername(n) ? _vault.Protect(n.Username) : n.Username,
                     Password = string.IsNullOrEmpty(n.Password) ? n.Password : _vault.Protect(n.Password),
-                    HasCredential = !string.IsNullOrEmpty(n.Password) || n.HasCredential,
+                    HasCredential = !string.IsNullOrEmpty(n.Password) || IsSensitiveUsername(n) || n.HasCredential,
                     Method = n.Method,
                     Sni = n.Sni,
                     AllowInsecure = n.AllowInsecure,
@@ -292,6 +378,7 @@ public sealed class HubStateStore
                     ExitIp = n.ExitIp,
                     IspSummary = n.IspSummary,
                     AiReachability = n.AiReachability,
+                    Purity = n.Purity,
                     LastCheckedAt = n.LastCheckedAt
                 };
             }).ToList()

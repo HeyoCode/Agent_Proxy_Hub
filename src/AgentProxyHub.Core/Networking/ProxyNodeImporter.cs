@@ -540,12 +540,14 @@ public static partial class ProxyNodeImporter
     private static string TryDecodeBase64Block(string rawText)
     {
         string trimmed = rawText.Trim();
-        if (trimmed.Contains('\n') || trimmed.Contains(':') || trimmed.Contains(','))
+        if (trimmed.Contains(':') || trimmed.Contains(','))
             return rawText;
-        if (trimmed.Length < 12)
+        // 兼容 MIME 折行 Base64（每 76 字符换行的机场订阅文本）
+        string compact = trimmed.Replace("\r", string.Empty).Replace("\n", string.Empty).Replace(" ", string.Empty);
+        if (compact.Length < 12)
             return rawText;
 
-        string? decoded = TryDecodeBase64String(trimmed);
+        string? decoded = TryDecodeBase64String(compact);
         if (!string.IsNullOrWhiteSpace(decoded) && (decoded.Contains(':') || decoded.Contains("://")))
             return decoded;
 
@@ -754,8 +756,28 @@ public static partial class ProxyNodeImporter
             }
 
             // 2. 多行缩进块起点：- name: ...
+            // 若当前处于某个代理块的嵌套子属性下（如 alpn: 下的多行列表 `- h2`），则归并进当前代理属性而非误拆成新节点
             if (trimmed.StartsWith("- ", StringComparison.Ordinal))
             {
+                if (current != null && indent > currentItemIndent && parentStack.Count > 0)
+                {
+                    while (parentStack.Count > 0 && indent < parentStack.Peek().Indent)
+                        parentStack.Pop();
+
+                    if (parentStack.Count > 0)
+                    {
+                        string listKey = string.Join(".", parentStack.Reverse().Select(x => x.Key));
+                        string itemVal = UnquoteYaml(StripYamlInlineComment(trimmed[2..]).Trim());
+                        if (!string.IsNullOrEmpty(itemVal))
+                        {
+                            current[listKey] = current.TryGetValue(listKey, out string? existingList) && !string.IsNullOrEmpty(existingList)
+                                ? $"{existingList},{itemVal}"
+                                : itemVal;
+                        }
+                        continue;
+                    }
+                }
+
                 FlushCurrent();
                 current = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 currentItemIndent = indent;
@@ -1033,6 +1055,7 @@ public static partial class ProxyNodeImporter
                 var extra = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 if (m.TryGetValue("obfs", out string? obfs) && !string.IsNullOrWhiteSpace(obfs)) extra["obfs"] = obfs;
                 if (m.TryGetValue("obfs-password", out string? obfsPass) && !string.IsNullOrWhiteSpace(obfsPass)) extra["obfs-password"] = obfsPass;
+                if (m.TryGetValue("alpn", out string? hy2Alpn) && !string.IsNullOrWhiteSpace(hy2Alpn)) extra["alpn"] = hy2Alpn;
                 if (extra.Count > 0) node.Extra = extra;
                 node.IspSummary = "Hysteria2 QUIC · sing-box";
                 return true;
@@ -1047,6 +1070,7 @@ public static partial class ProxyNodeImporter
                 node.AllowInsecure = insecure;
                 var extra = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 if (m.TryGetValue("congestion-controller", out string? cc) && !string.IsNullOrWhiteSpace(cc)) extra["congestion_control"] = cc;
+                if (m.TryGetValue("alpn", out string? tuicAlpn) && !string.IsNullOrWhiteSpace(tuicAlpn)) extra["alpn"] = tuicAlpn;
                 if (extra.Count > 0) node.Extra = extra;
                 node.IspSummary = "TUIC v5 · sing-box";
                 return true;

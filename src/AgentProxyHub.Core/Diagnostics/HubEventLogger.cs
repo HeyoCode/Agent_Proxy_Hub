@@ -25,8 +25,10 @@ public sealed partial class HubEventLogger
     private const int PreloadMaxEntries = 200;
 
     private readonly object _lock = new();
+    private readonly object _diskLock = new();
     private readonly LinkedList<HubLogEntry> _entries = new();
     private readonly string _logDir;
+    private long _lastPruneUtcTicks;
 
     [GeneratedRegex(@"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\s+[+-]\d{2}:?\d{2})?)\s+\[([A-Za-z]+)\]\s+\[([A-Za-z0-9_-]+)\]\s+(.*)$", RegexOptions.Compiled)]
     private static partial Regex LogLinePattern();
@@ -37,8 +39,14 @@ public sealed partial class HubEventLogger
     [GeneratedRegex(@"Bearer\s+[A-Za-z0-9._~+/=-]+", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex BearerPattern();
 
+    [GeneratedRegex(@"Basic\s+[A-Za-z0-9+/=]+", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex BasicAuthPattern();
+
     [GeneratedRegex(@"://[^/\s:@]+:[^@\s]+@", RegexOptions.Compiled)]
     private static partial Regex UrlCredsPattern();
+
+    [GeneratedRegex(@"(trojan|vless|ss|hy2|hysteria2|tuic)://[^/\s:@]+@", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex SingleSecretUriPattern();
 
     [GeneratedRegex(@"([?&])(token|key|password|auth|secret)=([^&\s]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex QuerySecretPattern();
@@ -80,18 +88,22 @@ public sealed partial class HubEventLogger
                 {
                     using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
                     using var sr = new StreamReader(fs);
-                    var lines = new List<string>();
+                    // 使用固定上限队列流式保留末尾 N 行，避免大日志文件全量载入内存
+                    var ring = new Queue<string>(PreloadMaxEntries + 1);
                     string? line;
                     while ((line = sr.ReadLine()) != null)
                     {
                         if (!string.IsNullOrWhiteSpace(line))
-                            lines.Add(line);
+                        {
+                            ring.Enqueue(line);
+                            if (ring.Count > PreloadMaxEntries)
+                                ring.Dequeue();
+                        }
                     }
 
-                    int start = Math.Max(0, lines.Count - PreloadMaxEntries);
-                    for (int i = start; i < lines.Count; i++)
+                    foreach (string tailLine in ring)
                     {
-                        var entry = TryParseLogLine(lines[i]);
+                        var entry = TryParseLogLine(tailLine);
                         if (entry != null) parsed.Add(entry);
                     }
                 }
@@ -142,9 +154,12 @@ public sealed partial class HubEventLogger
     public static string RedactSecrets(string? text)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
-        string s = EncBlobPattern().Replace(text, "enc:v1:[REDACTED]");
+        string s = text.Replace("\r", " ").Replace("\n", " ");
+        s = EncBlobPattern().Replace(s, "enc:v1:[REDACTED]");
         s = BearerPattern().Replace(s, "Bearer [REDACTED]");
+        s = BasicAuthPattern().Replace(s, "Basic [REDACTED]");
         s = UrlCredsPattern().Replace(s, "://***:***@");
+        s = SingleSecretUriPattern().Replace(s, "$1://[REDACTED]@");
         s = QuerySecretPattern().Replace(s, "$1$2=[REDACTED]");
         return s;
     }
@@ -155,8 +170,8 @@ public sealed partial class HubEventLogger
 
     public void Write(string level, string category, string message)
     {
-        string normLevel = string.IsNullOrWhiteSpace(level) ? "INFO" : level.Trim().ToUpperInvariant();
-        string normCat = string.IsNullOrWhiteSpace(category) ? "SYSTEM" : category.Trim().ToUpperInvariant();
+        string normLevel = string.IsNullOrWhiteSpace(level) ? "INFO" : level.Trim().Replace("\r", "").Replace("\n", "").ToUpperInvariant();
+        string normCat = string.IsNullOrWhiteSpace(category) ? "SYSTEM" : category.Trim().Replace("\r", "").Replace("\n", "").ToUpperInvariant();
         string safeMsg = RedactSecrets(message);
 
         var entry = new HubLogEntry
@@ -172,7 +187,11 @@ public sealed partial class HubEventLogger
             _entries.AddLast(entry);
             while (_entries.Count > MaxMemoryEntries)
                 _entries.RemoveFirst();
+        }
 
+        // 将磁盘 I/O 移出内存锁，避免磁盘抖动阻塞代理日志查询与热路径
+        lock (_diskLock)
+        {
             AppendToDailyFile(entry);
         }
     }
@@ -215,13 +234,18 @@ public sealed partial class HubEventLogger
             string line = $"{entry.Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{entry.Level}] [{entry.Category}] {entry.Message}{Environment.NewLine}";
             File.AppendAllText(filePath, line);
 
-            // 仅在必要时清理超出保留天数的历史日志文件
-            var files = Directory.GetFiles(_logDir, "hub-*.log")
-                .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
-                .Skip(MaxDailyLogFiles);
-            foreach (string old in files)
+            // 最多每小时清理一次超出保留天数的历史日志文件，避免每次写日志都扫描目录
+            long nowTicks = DateTimeOffset.UtcNow.Ticks;
+            if (nowTicks - _lastPruneUtcTicks > TimeSpan.FromHours(1).Ticks)
             {
-                try { File.Delete(old); } catch { }
+                _lastPruneUtcTicks = nowTicks;
+                var files = Directory.GetFiles(_logDir, "hub-*.log")
+                    .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
+                    .Skip(MaxDailyLogFiles);
+                foreach (string old in files)
+                {
+                    try { File.Delete(old); } catch { }
+                }
             }
         }
         catch

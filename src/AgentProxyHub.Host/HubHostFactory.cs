@@ -438,6 +438,31 @@ public static class HubHostFactory
         // 0. 零开销启动探活 + 本地 WebSocket 实时状态推送 (/ws/events)
         app.MapGet("/api/health", () => Results.Ok(new { ok = true, version = ProjectMetadata.Version }));
 
+        // 共享 WebSocket 广播帧缓存（同 revision 在 900ms 内多客户端复用同一份 UTF-8 序列字节，避免 N 倍重复构包）
+        var wsCacheLock = new object();
+        long wsCachedRev = -1;
+        long wsCachedAtMs = 0;
+        byte[]? wsCachedBytes = null;
+
+        byte[] GetOrBuildWsOverviewBytes(long curRev)
+        {
+            long nowMs = Environment.TickCount64;
+            lock (wsCacheLock)
+            {
+                if (wsCachedBytes != null && wsCachedRev == curRev && nowMs - wsCachedAtMs < 900)
+                    return wsCachedBytes;
+            }
+            var msg = new { type = "overview", revision = curRev, data = BuildOverviewPayload() };
+            byte[] fresh = JsonSerializer.SerializeToUtf8Bytes(msg, wsJsonOpts);
+            lock (wsCacheLock)
+            {
+                wsCachedRev = curRev;
+                wsCachedAtMs = nowMs;
+                wsCachedBytes = fresh;
+            }
+            return fresh;
+        }
+
         app.MapGet("/ws/events", async (HttpContext ctx) =>
         {
             if (!ctx.WebSockets.IsWebSocketRequest)
@@ -475,8 +500,7 @@ public static class HubHostFactory
                 while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
                 {
                     long curRev = Interlocked.Read(ref stateRevision);
-                    var msg = new { type = "overview", revision = curRev, data = BuildOverviewPayload() };
-                    byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(msg, wsJsonOpts);
+                    byte[] bytes = GetOrBuildWsOverviewBytes(curRev);
                     await ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct);
                     lastSentRev = curRev;
 
@@ -1308,6 +1332,20 @@ public static class HubHostFactory
                 }
 
                 bool portChanged = req.LocalPort is >= 1024 and <= 65535 && req.LocalPort.Value != seat.LocalPort;
+                if (portChanged)
+                {
+                    int newPort = req.LocalPort!.Value;
+                    bool conflict = doc.Seats.Any(s => s.Id != seat.Id && s.LocalPort == newPort)
+                                    || doc.Instances.Any(i => i.LocalPort == newPort)
+                                    || newPort == doc.HostApiPort
+                                    || newPort == doc.Isolation.DefaultMixedPort;
+                    if (conflict)
+                        return Results.BadRequest(new { message = $"本地端口 :{newPort} 已被其他席位或控制面占用，请更换端口。" });
+                }
+
+                // 必须在改写 seat.LocalPort 之前检测当前接管态，否则 InspectSeat 用新端口匹配旧配置必返回 false
+                bool wasTakenOverBeforePortChange = portChanged && !isVerifyOnly && takeoverService.InspectSeat(seat).IsTakenOver;
+
                 if (req.Enabled.HasValue) seat.Enabled = req.Enabled.Value;
                 if (req.BoundNodeId != null)
                 {
@@ -1346,7 +1384,7 @@ public static class HubHostFactory
                 if (!isVerifyOnly)
                 {
                     proxyServer.UpdateTopology(BuildEffectiveSeats(doc), doc.Nodes, doc.Isolation);
-                    if (portChanged && takeoverService.InspectSeat(seat).IsTakenOver)
+                    if (wasTakenOverBeforePortChange)
                     {
                         takeoverService.SetTakeover(seat, true);
                     }
@@ -1982,7 +2020,8 @@ public static class HubHostFactory
                 user = req.WebDavUsername != null ? req.WebDavUsername : p.WebDavUsername;
                 pass = req.WebDavPassword != null && req.WebDavPassword != "••••••••" ? req.WebDavPassword : p.WebDavPassword;
                 passphrase = req.Passphrase != null && req.Passphrase != "••••••••" ? req.Passphrase : p.WebDavSyncPassphrase;
-                snapshot = doc;
+                // 在锁内深拷贝文档快照，彻底消除并发修改导致的集合枚举异常与半截备份
+                snapshot = JsonSerializer.Deserialize<HubStateDocument>(JsonSerializer.Serialize(doc)) ?? new HubStateDocument();
             }
             if (string.IsNullOrWhiteSpace(url))
                 return Results.Ok(new { ok = false, message = "请先填写 WebDAV 地址" });
@@ -2370,10 +2409,15 @@ public static class HubHostFactory
         app.MapPost("/api/system/open-repo", (string? targetUrl) =>
         {
             string urlToOpen = ProjectMetadata.RepoUrl;
-            if (!string.IsNullOrWhiteSpace(targetUrl) &&
-                targetUrl.StartsWith(ProjectMetadata.RepoUrl, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(targetUrl))
             {
-                urlToOpen = targetUrl;
+                string trimmed = targetUrl.Trim();
+                bool isExactRepo = trimmed.Equals(ProjectMetadata.RepoUrl, StringComparison.OrdinalIgnoreCase);
+                bool isRepoSubPath = trimmed.StartsWith(ProjectMetadata.RepoUrl + "/", StringComparison.OrdinalIgnoreCase);
+                if (isExactRepo || isRepoSubPath)
+                {
+                    urlToOpen = trimmed;
+                }
             }
             try
             {
@@ -2395,15 +2439,17 @@ public static class HubHostFactory
 
         app.MapPost("/api/maintenance/cleanup", () =>
         {
+            List<AppSeat> seatSnap;
             lock (stateLock)
             {
-                takeoverService.InvalidateCache();
-                var takeovers = takeoverService.InspectAll(doc.Seats);
-                var activeIds = takeovers.Where(t => t.IsTakenOver).Select(t => t.SeatId).ToList();
-                var res = maintenanceService.CleanupRedundantFiles(activeIds);
-                HubEventLogger.Default.Info("MAINT", res.Message);
-                return Results.Ok(res);
+                seatSnap = doc.Seats.ToList();
             }
+            takeoverService.InvalidateCache();
+            var takeovers = takeoverService.InspectAll(seatSnap);
+            var activeIds = takeovers.Where(t => t.IsTakenOver).Select(t => t.SeatId).ToList();
+            var res = maintenanceService.CleanupRedundantFiles(activeIds);
+            HubEventLogger.Default.Info("MAINT", res.Message);
+            return Results.Ok(res);
         });
 
         return app;
@@ -2441,8 +2487,7 @@ public static class HubHostFactory
         [
             Path.Combine(AppContext.BaseDirectory, "wwwroot"),
             Path.Combine(Directory.GetCurrentDirectory(), "wwwroot"),
-            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AgentProxyHub.Host", "wwwroot")),
-            @"f:\source\Agent_Proxy_Hub\src\AgentProxyHub.Host\wwwroot"
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AgentProxyHub.Host", "wwwroot"))
         ];
 
         return candidates.FirstOrDefault(Directory.Exists) ?? candidates[0];

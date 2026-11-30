@@ -2,7 +2,7 @@ import React from 'react';
 
 type WindowEdge = 'n' | 's' | 'w' | 'e' | 'nw' | 'ne' | 'sw' | 'se';
 
-interface NativeBridgePayload {
+export interface NativeBridgePayload {
   type:
     | 'window:drag'
     | 'window:resize'
@@ -16,7 +16,11 @@ interface NativeBridgePayload {
     | 'tray:hide'
     | 'tray:exitApp'
     | 'tray:toggleMini'
-    | 'tray:resize';
+    | 'tray:resize'
+    | 'mini:drag'
+    | 'mini:openMain'
+    | 'mini:close'
+    | 'mini:resize';
   edge?: WindowEdge;
   url?: string;
   height?: number;

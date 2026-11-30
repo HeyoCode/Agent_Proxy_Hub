@@ -27,6 +27,10 @@ public sealed class WebDavSyncService
         public string CiphertextBase64 { get; set; } = string.Empty;
     }
 
+    private const int DefaultKdfIterations = 100_000;
+    private const int MinKdfIterations = 100_000;
+    private const int MaxKdfIterations = 1_000_000;
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -51,6 +55,7 @@ public sealed class WebDavSyncService
             Instances = doc.Instances,
             Subscriptions = doc.Subscriptions,
             CustomPricings = doc.CustomPricings,
+            QuotaSettings = doc.QuotaSettings ?? new(),
             Preferences = sanitizedPref,
             HostApiPort = doc.HostApiPort
         };
@@ -61,7 +66,7 @@ public sealed class WebDavSyncService
         byte[] key = Rfc2898DeriveBytes.Pbkdf2(
             Encoding.UTF8.GetBytes(passphrase),
             salt,
-            100_000,
+            DefaultKdfIterations,
             HashAlgorithmName.SHA256,
             32);
 
@@ -74,6 +79,7 @@ public sealed class WebDavSyncService
 
         var envelope = new EncryptedEnvelope
         {
+            Iterations = DefaultKdfIterations,
             SaltBase64 = Convert.ToBase64String(salt),
             NonceBase64 = Convert.ToBase64String(nonce),
             TagBase64 = Convert.ToBase64String(tag),
@@ -91,15 +97,20 @@ public sealed class WebDavSyncService
             ?? throw new InvalidDataException("无效的 WebDAV 加密备份格式。");
         if (envelope.Format != "agent-proxy-hub-webdav-v2")
             throw new InvalidDataException($"不支持的备份版本: {envelope.Format}");
+        if (envelope.Iterations < MinKdfIterations || envelope.Iterations > MaxKdfIterations)
+            throw new InvalidDataException($"非法或不受信任的 KDF 迭代次数: {envelope.Iterations}（允许范围 {MinKdfIterations}~{MaxKdfIterations}）");
 
         byte[] salt = Convert.FromBase64String(envelope.SaltBase64);
         byte[] nonce = Convert.FromBase64String(envelope.NonceBase64);
         byte[] tag = Convert.FromBase64String(envelope.TagBase64);
         byte[] ciphertext = Convert.FromBase64String(envelope.CiphertextBase64);
+        if (salt.Length < 16 || nonce.Length != 12 || tag.Length != 16)
+            throw new InvalidDataException("加密信封参数长度非法。");
+
         byte[] key = Rfc2898DeriveBytes.Pbkdf2(
             Encoding.UTF8.GetBytes(passphrase),
             salt,
-            envelope.Iterations > 0 ? envelope.Iterations : 100_000,
+            envelope.Iterations,
             HashAlgorithmName.SHA256,
             32);
 
@@ -236,52 +247,62 @@ public sealed class WebDavSyncService
     }
 
     /// <summary>
-    /// 允许同主机路径或同主机 HTTP->HTTPS 跳转的重定向，拒绝跨域名重定向以防止 Basic 凭据泄露
+    /// 允许同主机同端口路径或同主机 HTTP(80)->HTTPS(443) 升级的重定向，拒绝跨域名或跨端口重定向以防止 Basic 凭据泄露
     /// </summary>
     private static async Task<HttpResponseMessage> SendWithSameHostRedirectAsync(
         HttpClient http,
         Func<HttpRequestMessage> requestFactory,
         CancellationToken ct)
     {
-        HttpRequestMessage currentReq = requestFactory();
-        HttpResponseMessage resp = await http.SendAsync(currentReq, ct);
-
-        for (int hop = 0; hop < 3; hop++)
+        HttpRequestMessage? currentReq = requestFactory();
+        try
         {
-            int code = (int)resp.StatusCode;
-            if (code is not (301 or 302 or 303 or 307 or 308))
-                return resp;
+            HttpResponseMessage resp = await http.SendAsync(currentReq, ct);
 
-            Uri? baseUri = currentReq.RequestUri;
-            Uri? location = resp.Headers.Location;
-            if (baseUri == null || location == null)
-                return resp;
-
-            Uri resolved = location.IsAbsoluteUri ? location : new Uri(baseUri, location);
-            bool sameHost = resolved.Host.Equals(baseUri.Host, StringComparison.OrdinalIgnoreCase);
-            bool safeScheme = resolved.Scheme == baseUri.Scheme ||
-                              (baseUri.Scheme == Uri.UriSchemeHttp && resolved.Scheme == Uri.UriSchemeHttps);
-            if (!sameHost || !safeScheme)
-                return resp;
-
-            var prevMethod = currentReq.Method;
-            resp.Dispose();
-            currentReq.Dispose();
-            currentReq = requestFactory();
-            if (code == 303)
+            for (int hop = 0; hop < 3; hop++)
             {
-                currentReq.Method = HttpMethod.Get;
-                currentReq.Content = null;
+                int code = (int)resp.StatusCode;
+                if (code is not (301 or 302 or 303 or 307 or 308))
+                    return resp;
+
+                Uri? baseUri = currentReq.RequestUri;
+                Uri? location = resp.Headers.Location;
+                if (baseUri == null || location == null)
+                    return resp;
+
+                Uri resolved = location.IsAbsoluteUri ? location : new Uri(baseUri, location);
+                bool sameHost = resolved.Host.Equals(baseUri.Host, StringComparison.OrdinalIgnoreCase);
+                bool sameOriginSchemeAndPort = resolved.Scheme == baseUri.Scheme && resolved.Port == baseUri.Port;
+                bool safeHttpToHttpsUpgrade = baseUri.Scheme == Uri.UriSchemeHttp
+                                              && resolved.Scheme == Uri.UriSchemeHttps
+                                              && baseUri.IsDefaultPort
+                                              && resolved.IsDefaultPort;
+                if (!sameHost || (!sameOriginSchemeAndPort && !safeHttpToHttpsUpgrade))
+                    return resp;
+
+                var prevMethod = currentReq.Method;
+                resp.Dispose();
+                currentReq.Dispose();
+                currentReq = requestFactory();
+                if (code == 303)
+                {
+                    currentReq.Method = HttpMethod.Get;
+                    currentReq.Content = null;
+                }
+                else
+                {
+                    currentReq.Method = prevMethod;
+                }
+                currentReq.RequestUri = resolved;
+                resp = await http.SendAsync(currentReq, ct);
             }
-            else
-            {
-                currentReq.Method = prevMethod;
-            }
-            currentReq.RequestUri = resolved;
-            resp = await http.SendAsync(currentReq, ct);
+
+            return resp;
         }
-
-        return resp;
+        finally
+        {
+            currentReq?.Dispose();
+        }
     }
 
     private static HttpClient CreateClient(string? username, string? password)

@@ -321,7 +321,7 @@ public sealed class ShadowsocksAeadStream : Stream
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(lenScratch);
+                ArrayPool<byte>.Shared.Return(lenScratch, clearArray: true);
             }
 
             byte[] encPayload = ArrayPool<byte>.Shared.Rent(payloadLen + TagSize);
@@ -329,7 +329,7 @@ public sealed class ShadowsocksAeadStream : Stream
             try
             {
                 if (!await TryReadExactAsync(_inner, encPayload.AsMemory(0, payloadLen + TagSize), cancellationToken))
-                    return 0;
+                    throw new EndOfStreamException("Shadowsocks AEAD 密文载荷在传输中途被截断");
 
                 DecryptWithInstance(
                     _readCipher!,
@@ -352,8 +352,8 @@ public sealed class ShadowsocksAeadStream : Stream
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(encPayload);
-                ArrayPool<byte>.Shared.Return(plainPayload);
+                ArrayPool<byte>.Shared.Return(encPayload, clearArray: true);
+                ArrayPool<byte>.Shared.Return(plainPayload, clearArray: true);
             }
         }
         finally
@@ -423,15 +423,24 @@ public sealed class ShadowsocksAeadStream : Stream
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
 
+    private int _disposed;
+
     protected override void Dispose(bool disposing)
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         if (disposing)
         {
-            _writeCipher?.Dispose();
-            _readCipher?.Dispose();
-            _writeLock.Dispose();
-            _readLock.Dispose();
-            _inner.Dispose();
+            try { _writeCipher?.Dispose(); } catch { }
+            try { _readCipher?.Dispose(); } catch { }
+            CryptographicOperations.ZeroMemory(_masterKey);
+            if (_writeSubkey != null) CryptographicOperations.ZeroMemory(_writeSubkey);
+            if (_readSubkey != null) CryptographicOperations.ZeroMemory(_readSubkey);
+            if (_readPlainBuffer != null) CryptographicOperations.ZeroMemory(_readPlainBuffer);
+            try { _writeLock.Dispose(); } catch { }
+            try { _readLock.Dispose(); } catch { }
+            try { _inner.Dispose(); } catch { }
         }
         base.Dispose(disposing);
     }

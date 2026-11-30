@@ -74,10 +74,12 @@ public sealed class CleanDnsResolver : IDisposable
             }
             catch
             {
-                // DoH 不可达时继续尝试系统解析并过滤 Fake-IP
+                // 物理网卡直连 UDP 与 DoH 均失败：禁止静默回退到系统/Clash DNS 造成 DNS 泄漏
+                throw new InvalidOperationException($"物理网卡直连 DNS（UDP 53 / DoH 443）均无法解析主机名，已阻断系统 DNS 回退以防泄漏: {cleanHost}");
             }
         }
 
+        // 仅当用户未配置有效直连 DNS IP 时才走系统解析并严格过滤 Fake-IP
         IPAddress? fallback;
         if (!enableIpv6)
         {
@@ -131,12 +133,15 @@ public sealed class CleanDnsResolver : IDisposable
         if (_dohClients.TryGetValue(clientKey, out var existing))
             return existing;
 
-        // 网卡变更时清理旧连接池实例
+        // 网卡变更时移除旧连接池实例并延迟释放，避免正在进行的 DoH 请求抛出 ObjectDisposedException
         foreach (var oldKey in _dohClients.Keys.Where(k => k.StartsWith($"{dohIp}|", StringComparison.Ordinal)).ToList())
         {
             if (_dohClients.TryRemove(oldKey, out var oldClient))
             {
-                try { oldClient.Dispose(); } catch { }
+                _ = Task.Delay(TimeSpan.FromSeconds(10)).ContinueWith(_ =>
+                {
+                    try { oldClient.Dispose(); } catch { }
+                }, TaskScheduler.Default);
             }
         }
 
@@ -211,12 +216,26 @@ public sealed class CleanDnsResolver : IDisposable
         await udp.SendToAsync(query, SocketFlags.None, remoteEp, timeoutCts.Token);
 
         var recvBuf = new byte[512];
-        var result = await udp.ReceiveFromAsync(recvBuf, SocketFlags.None, remoteEp, timeoutCts.Token);
-        return ParseDnsResponse(recvBuf.AsSpan(0, result.ReceivedBytes), txId, qType);
+        EndPoint anyEp = new IPEndPoint(dnsIp.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var result = await udp.ReceiveFromAsync(recvBuf, SocketFlags.None, anyEp, timeoutCts.Token);
+            if (result.RemoteEndPoint is IPEndPoint senderEp
+                && senderEp.Address.Equals(dnsIp)
+                && senderEp.Port == 53)
+            {
+                return ParseDnsResponse(recvBuf.AsSpan(0, result.ReceivedBytes), txId, qType);
+            }
+        }
+        return null;
     }
 
     private static byte[] BuildDnsQuery(string domain, ushort qType, out ushort txId)
     {
+        string trimmed = domain.Trim('.');
+        if (string.IsNullOrEmpty(trimmed) || trimmed.Length > 253)
+            throw new ArgumentException($"非法 DNS 域名长度: {domain}");
+
         txId = (ushort)Random.Shared.Next(1, 65535);
         using var ms = new MemoryStream(128);
         Span<byte> hdr = stackalloc byte[12];
@@ -225,9 +244,11 @@ public sealed class CleanDnsResolver : IDisposable
         BinaryPrimitives.WriteUInt16BigEndian(hdr[4..6], 1);      // QDCOUNT=1
         ms.Write(hdr);
 
-        foreach (var label in domain.Trim('.').Split('.'))
+        foreach (var label in trimmed.Split('.'))
         {
             var bytes = Encoding.ASCII.GetBytes(label);
+            if (bytes.Length == 0 || bytes.Length > 63)
+                throw new ArgumentException($"非法 DNS 域名标签长度（{bytes.Length}）: {domain}");
             ms.WriteByte((byte)bytes.Length);
             ms.Write(bytes);
         }
@@ -298,14 +319,15 @@ public static class LoopbackSecurityGuard
 {
     public static bool IsAllowedRequest(string? hostHeader, string method, string? originHeader, bool isApiRoute)
     {
-        if (!string.IsNullOrWhiteSpace(hostHeader))
-        {
-            string hostOnly = ExtractHostWithoutPort(hostHeader.Trim());
-            if (!IsLoopbackHost(hostOnly))
-                return false;
-        }
+        // Fail-Closed：缺少 Host 请求头一律拒绝
+        if (string.IsNullOrWhiteSpace(hostHeader))
+            return false;
 
-        // 所有携带 Origin 头的受保护接口（含 GET /ws/events 与 /api/*）一律校验必须为环回来源，彻底防御 CSWSH 与跨站读窃密
+        string hostOnly = ExtractHostWithoutPort(hostHeader.Trim());
+        if (!IsLoopbackHost(hostOnly))
+            return false;
+
+        // 所有携带 Origin 头的受保护接口（含 GET /ws/events 与 /api/*）一律校验必须为 http/https 环回来源，彻底防御 CSWSH 与跨站读窃密
         if (isApiRoute && !string.IsNullOrWhiteSpace(originHeader))
         {
             string trimmedOrigin = originHeader.Trim();
@@ -313,7 +335,9 @@ public static class LoopbackSecurityGuard
                 return false;
             if (Uri.TryCreate(trimmedOrigin, UriKind.Absolute, out var originUri))
             {
-                if (!IsLoopbackHost(originUri.Host))
+                bool validScheme = originUri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                                   || originUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+                if (!validScheme || !IsLoopbackHost(originUri.Host))
                     return false;
             }
             else
@@ -330,10 +354,21 @@ public static class LoopbackSecurityGuard
         if (rawHost.StartsWith('['))
         {
             int end = rawHost.IndexOf(']');
-            return end > 1 ? rawHost[1..end] : rawHost;
+            if (end <= 1) return string.Empty;
+            // 仅允许 `[::1]` 或 `[::1]:port`，严格拦截 `[::1]evil.com` 畸形 Host 绕过
+            if (end == rawHost.Length - 1)
+                return rawHost[1..end];
+            if (rawHost[end + 1] == ':' && int.TryParse(rawHost[(end + 2)..], out int p) && p is >= 1 and <= 65535)
+                return rawHost[1..end];
+            return string.Empty;
         }
         int colon = rawHost.IndexOf(':');
-        return colon > 0 ? rawHost[..colon] : rawHost;
+        if (colon < 0) return rawHost;
+        // 若存在端口段，必须为合法纯数字端口且不含第二个冒号
+        string portPart = rawHost[(colon + 1)..];
+        if (!int.TryParse(portPart, out int port) || port is < 1 or > 65535)
+            return string.Empty;
+        return rawHost[..colon];
     }
 
     private static bool IsLoopbackHost(string host) =>

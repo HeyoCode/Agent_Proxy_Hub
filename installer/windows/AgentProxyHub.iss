@@ -2,7 +2,7 @@
 ; 遵循 Cult UI 黑曜石视觉语言与用户级零打扰安装规范
 
 #ifndef AppVersion
-  #define AppVersion "0.8.8"
+  #define AppVersion "0.8.9"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\..\dist\publish-win-x64"
@@ -166,17 +166,32 @@ begin
   Result := True;
   IsSelfContained := ('{#SelfContainedMode}' = '1');
 
-  // 非便携模式下，若检测到旧版实例正在运行，安全关闭旧实例以实现平滑覆盖升级
+  // 非便携模式下，若检测到旧版实例正在运行，先尝试优雅发送 --shutdown 释放 sing-box 与代理端口，超时再精准终止
   // 严禁对 taskkill 使用 /T，否则当安装包由旧版一键升级拉起时会把安装包自身进程树一并杀掉
   if (not IsPortableMode) and CheckForMutexes('AgentProxyHub_SingleInstance_Lock') then
   begin
-    Exec('taskkill.exe', '/F /IM AgentProxyHub.Desktop.Win.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
-    Exec('taskkill.exe', '/F /IM AgentProxyHub.Host.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
-    WaitTicks := 0;
-    while CheckForMutexes('AgentProxyHub_SingleInstance_Lock') and (WaitTicks < 35) do
+    if FileExists(ExpandConstant('{autopf}\Agent Proxy Hub\AgentProxyHub.Desktop.Win.exe')) then
     begin
-      Sleep(100);
-      WaitTicks := WaitTicks + 1;
+      Exec(ExpandConstant('{autopf}\Agent Proxy Hub\AgentProxyHub.Desktop.Win.exe'), '--shutdown', '', SW_HIDE, ewNoWait, ErrCode);
+      WaitTicks := 0;
+      while CheckForMutexes('AgentProxyHub_SingleInstance_Lock') and (WaitTicks < 25) do
+      begin
+        Sleep(100);
+        WaitTicks := WaitTicks + 1;
+      end;
+    end;
+
+    if CheckForMutexes('AgentProxyHub_SingleInstance_Lock') then
+    begin
+      Exec('taskkill.exe', '/F /IM AgentProxyHub.Desktop.Win.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+      Exec('taskkill.exe', '/F /IM AgentProxyHub.Host.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+      Exec('taskkill.exe', '/F /IM sing-box.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+      WaitTicks := 0;
+      while CheckForMutexes('AgentProxyHub_SingleInstance_Lock') and (WaitTicks < 35) do
+      begin
+        Sleep(100);
+        WaitTicks := WaitTicks + 1;
+      end;
     end;
     Sleep(350);
   end;
@@ -201,6 +216,34 @@ begin
               mbConfirmation, MB_YESNO) = IDYES then
     begin
       ShellExec('open', 'https://dotnet.microsoft.com/download/dotnet/10.0', '', '', SW_SHOWNORMAL, ewNoWait, ErrCode);
+    end;
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  ErrCode: Integer;
+  WaitTicks: Integer;
+begin
+  Result := True;
+  if CheckForMutexes('AgentProxyHub_SingleInstance_Lock') then
+  begin
+    if FileExists(ExpandConstant('{app}\AgentProxyHub.Desktop.Win.exe')) then
+    begin
+      Exec(ExpandConstant('{app}\AgentProxyHub.Desktop.Win.exe'), '--shutdown', '', SW_HIDE, ewNoWait, ErrCode);
+      WaitTicks := 0;
+      while CheckForMutexes('AgentProxyHub_SingleInstance_Lock') and (WaitTicks < 25) do
+      begin
+        Sleep(100);
+        WaitTicks := WaitTicks + 1;
+      end;
+    end;
+    if CheckForMutexes('AgentProxyHub_SingleInstance_Lock') then
+    begin
+      Exec('taskkill.exe', '/F /IM AgentProxyHub.Desktop.Win.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+      Exec('taskkill.exe', '/F /IM AgentProxyHub.Host.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+      Exec('taskkill.exe', '/F /IM sing-box.exe', '', SW_HIDE, ewWaitUntilTerminated, ErrCode);
+      Sleep(350);
     end;
   end;
 end;

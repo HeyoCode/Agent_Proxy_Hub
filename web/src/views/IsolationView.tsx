@@ -9,14 +9,16 @@ import {
   formatBytes
 } from '../api';
 import { RefreshSpinIcon } from '../components/Icons';
+import { maskGeneric, maskIp } from '../privacy';
 import { sendWindowCommand } from '../windowBridge';
 
 interface Props {
+  privacyMode: boolean;
   onReloadOverview: () => Promise<void>;
   onToast: (msg: string) => void;
 }
 
-export const IsolationView: React.FC<Props> = ({ onReloadOverview, onToast }) => {
+export const IsolationView: React.FC<Props> = React.memo(({ privacyMode, onReloadOverview, onToast }) => {
   const [settings, setSettings] = useState<IsolationSettings | null>(null);
   const [adapters, setAdapters] = useState<NetworkAdapterInfo[]>([]);
   const [sidecar, setSidecar] = useState<SidecarEngineStatus | null>(null);
@@ -259,8 +261,8 @@ export const IsolationView: React.FC<Props> = ({ onReloadOverview, onToast }) =>
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 600, fontSize: 12.5 }}>{nic.name} · {nic.description}</div>
                 <div className="num" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  Index #{nic.interfaceIndex} · {nic.iPv4Address ?? '无 IPv4'} · Gateway {nic.gatewayAddress ?? '无网关'}
-                  {nic.iPv6Address ? ` · IPv6 ${nic.iPv6Address}` : ''}
+                  Index #{nic.interfaceIndex} · {nic.iPv4Address ? maskIp(nic.iPv4Address, privacyMode) : '无 IPv4'} · Gateway {nic.gatewayAddress ? maskIp(nic.gatewayAddress, privacyMode) : '无网关'}
+                  {nic.iPv6Address ? ` · IPv6 ${maskIp(nic.iPv6Address, privacyMode)}` : ''}
                 </div>
               </div>
               <span className={`pill-tag ${nic.isSelected ? 'tag-indigo' : 'tag-neutral'}`}>
@@ -286,7 +288,7 @@ export const IsolationView: React.FC<Props> = ({ onReloadOverview, onToast }) =>
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontWeight: 600, fontSize: 12.5 }}>{v.name} · {v.description}</div>
                 <div className="num" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  Index #{v.interfaceIndex} · {v.iPv4Address ?? '—'} · {v.exclusionReason ?? '虚拟隧道适配器'}
+                  Index #{v.interfaceIndex} · {v.iPv4Address ? maskIp(v.iPv4Address, privacyMode) : '—'} · {v.exclusionReason ?? '虚拟隧道适配器'}
                 </div>
               </div>
               <span className="pill-tag tag-amber">已自动排斥</span>
@@ -737,13 +739,15 @@ export const IsolationView: React.FC<Props> = ({ onReloadOverview, onToast }) =>
               <input
                 className="clean-input mono"
                 placeholder="WebDAV 目录 URL（如 https://dav.jianguoyun.com/dav/）"
-                value={wdUrl}
+                value={privacyMode && wdUrl ? maskGeneric(wdUrl, true) : wdUrl}
+                readOnly={privacyMode}
                 onChange={e => setWdUrl(e.target.value)}
               />
               <input
                 className="clean-input"
                 placeholder="WebDAV 用户名"
-                value={wdUser}
+                value={privacyMode && wdUser ? maskGeneric(wdUser, true) : wdUser}
+                readOnly={privacyMode}
                 onChange={e => setWdUser(e.target.value)}
               />
             </div>
@@ -825,4 +829,4 @@ export const IsolationView: React.FC<Props> = ({ onReloadOverview, onToast }) =>
       </div>
     </div>
   );
-};
+});

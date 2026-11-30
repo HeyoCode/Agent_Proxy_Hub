@@ -2,6 +2,24 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v0.8.9] - 2026-11-30
+
+### 🛡️ 全线安全审计修复、核心网络加固与前后端体验优化
+- **物理网卡隔离与供应链防线（P0 全面清零）**：
+  - `PhysicalNicManager` 强制核对 `setsockopt`/`mac_setsockopt` 返回值并在缺失物理网卡或绑定失败时严格 Fail-Close 阻断，杜绝流量静默落入系统默认路由或 Clash TUN。
+  - `HubStateStore` / `CredentialVault` 修复保存时丢失 `ProxyNode.Purity`、补齐 VLESS/TUIC UUID 与大小写不敏感扩展凭据加密；`state.json` 读错先有限重试、损坏先备份 `.corrupt-*.bak` 绝不静默清空；Windows DPAPI 失败禁止明文落盘或误轮换已有 `DPV1` 主密钥；Unix 原子 `0600` 建档。
+  - `AppUpdateService` 升级为严格 Fail-Closed SHA-256 校验、逐跳域名白名单重定向校验、完整字节长度校验与 `ArgumentList` 调用；`SingBoxSidecarManager` 将 `.tar.gz` 解压切换为纯托管 `GZipStream + TarReader` 杜绝 Tar-Slip 与符号链接穿越，启动失败自动清除明文桥接配置。
+  - 统一拦截未人工批准的 `AllowInsecure` 节点；Windows 本地代理监听切换 `ExclusiveAddressUse = true` 防止同机环回劫持；拦截 HTTP `CONNECT` 与 SNI CRLF 注入；WebDAV 同步纳入 `QuotaSettings`、约束 KDF 迭代区间并加锁深拷贝快照。
+- **代理协议、DNS、遥测与多开核心修复**：
+  - `CleanDnsResolver` / `MixedProxyServer` / `TrojanAndShadowsocks` 阻断双路 DNS 失败回退系统 DNS 泄漏，修复双向转发释放后使用、SOCKS4 IPv6/SNI 缺口、TLS 1.3 PQ 分包 ClientHello 嗅探与 AEAD 截断包静默 EOF；`ProxyNodeImporter` 支持 Clash YAML 多行列表（如 `alpn`）并透传 Hysteria2/TUIC `alpn` 与折行 Base64；`NodeHealthChecker` / `NodePurityAnalyzer` 修通 Cloudflare 质询探测、移除明文 HTTP 回退、复用连接池并补齐私网/CGNAT/ULA 判断。
+  - `SessionLogScanner` / `UsageStatsService` / `ExternalQuotaProviderService` 打通 `chatgpt` 与 `codex` 席位全链路别名（原生配额、多开遥测与配额规则全面生效）；修复 `ResetSince` 遗漏、子进程超时僵尸泄漏与管道死锁、小数 `utilization` 换算及 SQLite P/Invoke 跨平台契约。
+  - `AppProxyTakeoverService` / `AppInstanceManager` / `HubHostFactory` 为 macOS 脚本自动赋 `0755`、`claude` CLI 重启防误杀 Claude Desktop、修复多开默认 `profiles/` 目录清理白名单、补齐改端口冲突校验与接管联动、为 `/ws/events` 引入共享序列化帧缓存。
+- **桌面壳、安装包、CI 与 React 前端打磨**：
+  - Windows 悬浮窗拖拽实现 400ms 真防抖并支持多屏副屏坐标；Inno Setup 升级/卸载前优先优雅 `--shutdown` 并清理残留 `sing-box.exe`；构建脚本分目录发布 CLI 防覆盖；`MacTrayHost.swift` 限制 `window:openUrl` 协议白名单并补齐单实例守卫与优雅退出；CI 消除 `workflow_dispatch` 表达式注入并新增 macOS 单元测试。
+  - 修复配额规则弹窗开关挤压、`--switch-off` 与 `.tag-indigo`/`.tag-slate` 样式缺失；补齐 5 处隐私护盾明文泄漏；跨平台统一 `FloatingMiniCard` 桥接；修复轮询吞筛选/切席位竞态/WS-HTTP 覆盖、补全弹窗 `Escape` 关闭与异步错误兜底，并引入 `React.memo` 消除 1.5s 高频重渲染；全套 xUnit 单元测试扩充至 **71 项全绿**。
+
+---
+
 ## [v0.8.8] - 2026-11-30
 
 ### 🩺 修复已暂停/取消接管席位误亮绿灯与 ChatGPT Desktop 伴生进程误判

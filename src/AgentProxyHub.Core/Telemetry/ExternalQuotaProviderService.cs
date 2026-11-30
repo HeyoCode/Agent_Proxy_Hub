@@ -135,7 +135,20 @@ public sealed class ExternalQuotaProviderService
 
             var outTask = ReadBoundedAsync(proc.StandardOutput, 256 * 1024, cts.Token);
             var errTask = ReadBoundedAsync(proc.StandardError, 16 * 1024, cts.Token);
-            await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            try
+            {
+                await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                        proc.Kill(entireProcessTree: true);
+                }
+                catch { }
+                throw;
+            }
             string stdout = await outTask.ConfigureAwait(false);
             string stderr = await errTask.ConfigureAwait(false);
 
@@ -195,11 +208,16 @@ public sealed class ExternalQuotaProviderService
     {
         var sb = new StringBuilder();
         char[] buf = new char[4096];
-        while (sb.Length < maxChars)
+        while (true)
         {
-            int n = await reader.ReadAsync(buf.AsMemory(0, Math.Min(buf.Length, maxChars - sb.Length)), ct).ConfigureAwait(false);
+            int n = await reader.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
             if (n <= 0) break;
-            sb.Append(buf, 0, n);
+            if (sb.Length < maxChars)
+            {
+                int take = Math.Min(n, maxChars - sb.Length);
+                sb.Append(buf, 0, take);
+            }
+            // 超出保存上限后继续丢弃式排空管道，彻底避免子进程写满缓冲区死锁
         }
         return sb.ToString();
     }
@@ -264,14 +282,14 @@ public sealed class ExternalQuotaProviderService
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
 
-        // 跳过前置非 JSON 日志行
-        int startIdx = json.IndexOfAny(['{', '[']);
-        if (startIdx < 0) return null;
-        string trimmed = json[startIdx..].Trim();
+        // 跳过前置非 JSON 日志行（兼容 [INFO] 等带方括号日志前缀）
+        if (!TryParseJsonDocumentSkippingLogNoise(json, out JsonDocument? doc) || doc == null)
+            return null;
 
         try
         {
-            using var doc = JsonDocument.Parse(trimmed);
+            using (doc)
+            {
             var root = doc.RootElement;
             string? planBadge = null;
             string? creditsBadge = null;
@@ -341,6 +359,7 @@ public sealed class ExternalQuotaProviderService
                 Windows = deduped,
                 FetchedAt = now
             };
+            }
         }
         catch
         {
@@ -391,9 +410,14 @@ public sealed class ExternalQuotaProviderService
     {
         double? usedPct = null;
 
-        if (TryGetDouble(obj, "usedPercent", out double up) || TryGetDouble(obj, "used_percent", out up) || TryGetDouble(obj, "utilization", out up))
+        if (TryGetDouble(obj, "usedPercent", out double up) || TryGetDouble(obj, "used_percent", out up))
         {
-            usedPct = up <= 1.0 && up > 0 && !HasPercentScaleHint(obj) ? up * 100.0 : up;
+            usedPct = up;
+        }
+        else if (TryGetDouble(obj, "utilization", out double util))
+        {
+            // utilization 常见两种口径：0~1 小数（如 0.42）或 0~100 百分比（如 42）
+            usedPct = util > 0 && util <= 1.0 ? util * 100.0 : util;
         }
         else if (TryGetDouble(obj, "remainingFraction", out double rf) || TryGetDouble(obj, "remaining_fraction", out rf))
         {
@@ -454,11 +478,25 @@ public sealed class ExternalQuotaProviderService
         };
     }
 
-    private static bool HasPercentScaleHint(JsonElement obj)
+    private static bool TryParseJsonDocumentSkippingLogNoise(string raw, out JsonDocument? doc)
     {
-        return obj.TryGetProperty("usedPercent", out _)
-            || obj.TryGetProperty("used_percent", out _)
-            || obj.TryGetProperty("utilization", out _);
+        doc = null;
+        int idx = 0;
+        while (idx < raw.Length)
+        {
+            int next = raw.IndexOfAny(['{', '['], idx);
+            if (next < 0) return false;
+            try
+            {
+                doc = JsonDocument.Parse(raw[next..].Trim());
+                return true;
+            }
+            catch
+            {
+                idx = next + 1;
+            }
+        }
+        return false;
     }
 
     private static string? TryGetString(JsonElement obj, string name)

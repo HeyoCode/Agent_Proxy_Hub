@@ -263,6 +263,11 @@ public sealed class MixedProxyServer : IDisposable
         var listener = new TcpListener(IPAddress.Loopback, st.Seat.LocalPort == 0 ? 0 : st.Seat.LocalPort);
         if (OperatingSystem.IsWindows())
         {
+            // Windows 严禁使用 SO_REUSEADDR（允许同机其他进程劫持同一环回端口且绕过端口冲突检测）
+            listener.ExclusiveAddressUse = true;
+        }
+        else
+        {
             listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
         }
         try
@@ -294,7 +299,14 @@ public sealed class MixedProxyServer : IDisposable
             {
                 int boundPort = ((IPEndPoint)listener.LocalEndpoint).Port;
                 var listenerV6 = new TcpListener(IPAddress.IPv6Loopback, boundPort);
-                listenerV6.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                if (OperatingSystem.IsWindows())
+                {
+                    listenerV6.ExclusiveAddressUse = true;
+                }
+                else
+                {
+                    listenerV6.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                }
                 listenerV6.Start();
                 st.ListenerV6 = listenerV6;
                 _ = Task.Run(() => AcceptLoopAsync(st, listenerV6, cts.Token), cts.Token);
@@ -309,14 +321,22 @@ public sealed class MixedProxyServer : IDisposable
 
     private static void StopListener(SeatListenerState st)
     {
-        try { st.Cts?.Cancel(); } catch { }
+        var oldCts = st.Cts;
+        st.Cts = null;
+        try { oldCts?.Cancel(); } catch { }
         try { st.Listener?.Stop(); } catch { }
         try { st.ListenerV6?.Stop(); } catch { }
-        st.Cts?.Dispose();
         st.Listener = null;
         st.ListenerV6 = null;
         st.BoundConfigPort = -1;
-        st.Cts = null;
+        // 延迟释放旧 Cts，防止 AcceptLoop 并发访问已释放令牌抛出 ObjectDisposedException
+        if (oldCts != null)
+        {
+            _ = Task.Delay(TimeSpan.FromSeconds(2)).ContinueWith(_ =>
+            {
+                try { oldCts.Dispose(); } catch { }
+            }, TaskScheduler.Default);
+        }
     }
 
     private async Task AcceptLoopAsync(SeatListenerState st, TcpListener listener, CancellationToken ct)
@@ -508,6 +528,45 @@ public sealed class MixedProxyServer : IDisposable
             ? await ReadNullTerminatedAsciiAsync(clientStream, hsCt)
             : new IPAddress(hdr.AsSpan(3, 4)).ToString();
 
+        if (!IsIpv6Enabled() && UpstreamConnector.IsIpv6Literal(targetHost))
+        {
+            Interlocked.Increment(ref st.Ipv6BlockedCount);
+            RecordConnection(st, targetHost, port, false, "IPv6 策略拦截", 0, 0, 0, "BLOCKED_IPV6");
+            await clientStream.WriteAsync(new byte[] { 0x00, 0x5B, 0, 0, 0, 0, 0, 0 }, ct);
+            return;
+        }
+
+        if (_isolation.TlsSniRecoveryEnabled && TlsSniInspector.IsFakeIp(targetHost))
+        {
+            await clientStream.WriteAsync(new byte[] { 0x00, 0x5A, 0, 0, 0, 0, 0, 0 }, ct);
+            await clientStream.FlushAsync(ct);
+
+            var swSni = Stopwatch.StartNew();
+            string beforeSni = targetHost;
+            (targetHost, byte[]? initialPayload) = await TryRecoverSniFromInitialPacketAsync(st, clientStream, targetHost, ct);
+            bool sniRecovered = !targetHost.Equals(beforeSni, StringComparison.OrdinalIgnoreCase);
+            var sniRes = await DialUpstreamOrBlockWithMetaAsync(st, targetHost, port, sniRecovered, ct);
+            using var sniUpstream = sniRes.Stream;
+            if (sniUpstream == null)
+            {
+                swSni.Stop();
+                RecordConnection(st, targetHost, port, sniRecovered, sniRes.RouteSummary, 0, 0, swSni.ElapsedMilliseconds, sniRes.Outcome);
+                return;
+            }
+            long preTx = 0;
+            if (initialPayload is { Length: > 0 })
+            {
+                await sniUpstream.WriteAsync(initialPayload, ct);
+                await sniUpstream.FlushAsync(ct);
+                Interlocked.Add(ref st.BytesTx, initialPayload.Length);
+                preTx += initialPayload.Length;
+            }
+            var (pTx, pRx) = await PumpBidirectionalAsync(st, clientStream, sniUpstream, ct);
+            swSni.Stop();
+            RecordConnection(st, targetHost, port, sniRecovered, sniRes.RouteSummary, preTx + pTx, pRx, swSni.ElapsedMilliseconds, "OK");
+            return;
+        }
+
         var sw = Stopwatch.StartNew();
         var dialRes = await DialUpstreamOrBlockWithMetaAsync(st, targetHost, port, false, ct);
         using var upstream = dialRes.Stream;
@@ -694,25 +753,43 @@ public sealed class MixedProxyServer : IDisposable
         string originalHost,
         CancellationToken ct)
     {
+        const int MaxPeekBytes = 16384;
+        var ms = new MemoryStream(4096);
         var buf = new byte[4096];
         using var peekCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        peekCts.CancelAfter(TimeSpan.FromMilliseconds(500));
+        peekCts.CancelAfter(TimeSpan.FromMilliseconds(600));
         try
         {
-            int read = await clientStream.ReadAsync(buf, peekCts.Token);
-            if (read <= 0) return (originalHost, null);
-
-            byte[] payload = buf.AsSpan(0, read).ToArray();
-            if (TlsSniInspector.TryExtractSni(payload, out string? sni) && !string.IsNullOrWhiteSpace(sni))
+            // 兼容 TLS 1.3 后量子密钥共享 (ML-KEM) 导致的超大 ClientHello 分包：最多累积读取 4 包 / 16KB
+            for (int round = 0; round < 4 && ms.Length < MaxPeekBytes; round++)
             {
-                Interlocked.Increment(ref st.SniRecoveredCount);
-                return (sni!, payload);
+                int toRead = (int)Math.Min(buf.Length, MaxPeekBytes - ms.Length);
+                int read = await clientStream.ReadAsync(buf.AsMemory(0, toRead), peekCts.Token);
+                if (read <= 0) break;
+                ms.Write(buf, 0, read);
+
+                byte[] snapshot = ms.ToArray();
+                if (TlsSniInspector.TryExtractSni(snapshot, out string? sni) && !string.IsNullOrWhiteSpace(sni))
+                {
+                    Interlocked.Increment(ref st.SniRecoveredCount);
+                    return (sni!, snapshot);
+                }
+
+                // 若首字节不是 TLS Handshake (0x16) 或完整记录已收齐，则无需继续等待下一包
+                if (snapshot[0] != 0x16)
+                    return (originalHost, snapshot);
+                if (snapshot.Length >= 5)
+                {
+                    int expectedRecordEnd = 5 + BinaryPrimitives.ReadUInt16BigEndian(snapshot.AsSpan(3, 2));
+                    if (snapshot.Length >= expectedRecordEnd)
+                        return (originalHost, snapshot);
+                }
             }
-            return (originalHost, payload);
+            return (originalHost, ms.Length > 0 ? ms.ToArray() : null);
         }
         catch (OperationCanceledException)
         {
-            return (originalHost, null);
+            return (originalHost, ms.Length > 0 ? ms.ToArray() : null);
         }
     }
 
@@ -814,7 +891,8 @@ public sealed class MixedProxyServer : IDisposable
             }
         }
 
-        if (sawUnapprovedTls && killSwitch)
+        // 未获人工批准的跳过 TLS 证书校验节点一律阻断，绝不允许因未开熔断锁而静默降级直连暴露物理 IP
+        if (sawUnapprovedTls)
         {
             Interlocked.Increment(ref st.KillSwitchBlockedCount);
             HubEventLogger.Default.Warn("PROXY", $"{seat.Name} 节点跳过证书校验未获批准，已阻止连接：{targetHost}:{targetPort}");
@@ -838,21 +916,22 @@ public sealed class MixedProxyServer : IDisposable
     {
         long sessionTx = 0;
         long sessionRx = 0;
+        using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var tClientToUp = CopyWithCountAsync(client, upstream, bytes =>
         {
             Interlocked.Add(ref st.BytesTx, bytes);
             Interlocked.Add(ref sessionTx, bytes);
-        }, halfCloseWriteOnEof: true, ct);
+        }, halfCloseWriteOnEof: true, pumpCts.Token);
         var tUpToClient = CopyWithCountAsync(upstream, client, bytes =>
         {
             Interlocked.Add(ref st.BytesRx, bytes);
             Interlocked.Add(ref sessionRx, bytes);
-        }, halfCloseWriteOnEof: true, ct);
+        }, halfCloseWriteOnEof: true, pumpCts.Token);
 
         var firstDone = await Task.WhenAny(tClientToUp, tUpToClient);
         var remaining = firstDone == tClientToUp ? tUpToClient : tClientToUp;
 
-        // 给另一方向保留短暂尾包排空窗口，避免客户端发送完请求半关闭后服务端最后一段响应被截断
+        // 给另一方向保留短暂尾包排空窗口；超时后主动取消并等待双协程均彻底退出，杜绝释放后使用 (use-after-dispose)
         try
         {
             using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -860,6 +939,13 @@ public sealed class MixedProxyServer : IDisposable
             drainCts.Cancel();
         }
         catch { }
+
+        if (!remaining.IsCompleted)
+        {
+            try { pumpCts.Cancel(); } catch { }
+            try { await Task.WhenAny(remaining, Task.Delay(500)); } catch { }
+        }
+        try { await Task.WhenAll(tClientToUp, tUpToClient); } catch { }
         return (Interlocked.Read(ref sessionTx), Interlocked.Read(ref sessionRx));
     }
 
@@ -926,6 +1012,7 @@ public sealed class MixedProxyServer : IDisposable
             if (string.IsNullOrEmpty(line))
                 continue;
             if (line.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase)
+                || line.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase)
                 || line.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
@@ -976,14 +1063,17 @@ public sealed class MixedProxyServer : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        try { _rateSamplerCts.Cancel(); } catch { }
-        _rateSamplerCts.Dispose();
-        foreach (var st in _seats.Values)
+        lock (_configLock)
         {
-            StopListener(st);
+            if (_disposed) return;
+            _disposed = true;
+            try { _rateSamplerCts.Cancel(); } catch { }
+            _rateSamplerCts.Dispose();
+            foreach (var st in _seats.Values)
+            {
+                StopListener(st);
+            }
+            _seats.Clear();
         }
-        _seats.Clear();
     }
 }

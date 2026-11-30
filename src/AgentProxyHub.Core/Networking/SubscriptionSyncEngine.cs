@@ -104,6 +104,10 @@ public static class SubscriptionSyncEngine
             if (globalMatch != null)
             {
                 globalMatch.SourceSubscriptionId = sub.Id;
+                if (!boundNodeIds.Contains(globalMatch.Id))
+                {
+                    ApplyNodeConfig(globalMatch, inc);
+                }
                 updated++;
                 continue;
             }
@@ -136,6 +140,15 @@ public static class SubscriptionSyncEngine
             if (seat.BoundNodeId == oldNode.Id || seat.RelayNodeId == oldNode.Id || seat.FallbackNodeId == oldNode.Id)
             {
                 seat.HasNodeDrift = true;
+            }
+        }
+        // 多开实例引用同一漂移节点时，同步标记其所属基础席位提醒用户
+        foreach (var inst in doc.Instances)
+        {
+            if (inst.BoundNodeId == oldNode.Id)
+            {
+                var baseSeat = doc.Seats.FirstOrDefault(s => s.Id.Equals(inst.BaseSeatId, StringComparison.OrdinalIgnoreCase));
+                if (baseSeat != null) baseSeat.HasNodeDrift = true;
             }
         }
     }

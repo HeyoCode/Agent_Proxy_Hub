@@ -29,6 +29,7 @@ html[data-theme="light"] {
 
   --ring-track: #ECEFF7;
   --chip-bg: #EEF1F8;
+  --switch-off: #CBD3E4;
 
   --shadow-rail: 4px 0 24px rgba(25, 35, 74, 0.035);
   --shadow-card: 0 10px 28px rgba(25, 35, 74, 0.052), 0 2px 6px rgba(25, 35, 74, 0.025);
@@ -117,6 +118,7 @@ html[data-theme="dark"] {
 
   --ring-track: #262F50;
   --chip-bg: #242C4A;
+  --switch-off: #3B466B;
 
   --shadow-rail: 4px 0 24px rgba(0, 0, 0, 0.28);
   --shadow-card: 0 12px 30px rgba(5, 8, 20, 0.36);
@@ -731,6 +733,8 @@ html[data-theme="dark"] .nordic-slider {
 .tag-coral { background: var(--accent-coral-soft); color: var(--accent-coral-text); }
 .tag-emerald { background: var(--accent-emerald-soft); color: var(--accent-emerald-text); }
 .tag-amber { background: var(--accent-amber-soft); color: var(--accent-amber-text); }
+.tag-indigo { background: var(--accent-indigo-soft); color: var(--accent-indigo); }
+.tag-slate { background: var(--bg-subtle); color: var(--text-secondary); }
 .tag-neutral { background: var(--bg-subtle); color: var(--text-secondary); }
 
 /* 总览布局（严格对标图2） */

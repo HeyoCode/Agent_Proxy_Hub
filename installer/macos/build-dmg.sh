@@ -4,7 +4,7 @@ set -euo pipefail
 # 构建 macOS 原生 .app 与拖拽式 .dmg 安装镜像
 # 用法: ./installer/macos/build-dmg.sh [osx-arm64|osx-x64] [版本号]
 ARCH="${1:-osx-arm64}"
-VERSION="${2:-0.8.8}"
+VERSION="${2:-0.8.9}"
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_DIR="$DIST_DIR/dmg-stage-$ARCH"
@@ -22,12 +22,22 @@ pnpm --dir "$ROOT_DIR/web" install --frozen-lockfile --network-concurrency=2
 pnpm --dir "$ROOT_DIR/web" build
 
 echo "[2/5] 发布 .NET 10 跨平台后端服务与 aph CLI ($ARCH)..."
+CLI_STAGE="$DIST_DIR/cli-stage-$ARCH"
+rm -rf "$CLI_STAGE"
 dotnet publish "$ROOT_DIR/src/AgentProxyHub.Host/AgentProxyHub.Host.csproj" \
   -c Release -r "$ARCH" --self-contained true \
   -o "$MACOS_DIR"
 dotnet publish "$ROOT_DIR/src/AgentProxyHub.Cli/AgentProxyHub.Cli.csproj" \
   -c Release -r "$ARCH" --self-contained true \
-  -o "$MACOS_DIR"
+  -o "$CLI_STAGE"
+# 分目录发布后仅拷入 aph 专属产物，避免覆盖 Host 的共享运行时依赖清单
+cp -f "$CLI_STAGE"/aph "$MACOS_DIR/"
+for extra in "$CLI_STAGE"/aph.*; do
+  if [[ -f "$extra" ]]; then
+    cp -f "$extra" "$MACOS_DIR/"
+  fi
+done
+rm -rf "$CLI_STAGE"
 
 echo "[3/5] 生成 macOS AppIcon.icns 图标..."
 ICON_SRC="$ROOT_DIR/assets/icon-512.png"

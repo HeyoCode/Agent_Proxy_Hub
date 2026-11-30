@@ -1784,7 +1784,7 @@ public class ProxyAndTelemetryTests
             string body = request.RequestUri?.AbsolutePath switch
             {
                 "/api/overview" => """
-                    {"project":{"version":"0.8.8"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
+                    {"project":{"version":"0.8.9"},"os":"win","memoryMb":42.5,"lockedNic":{"name":"以太网","iPv4Address":"192.168.5.16"},"nodes":[{"id":"n1"}],"seats":[{"id":"claude","localPort":17891,"enabled":true,"boundNodeId":"n1","fallbackNodeId":"n2"}]}
                     """,
                 _ => "{}"
             };
@@ -1805,7 +1805,7 @@ public class ProxyAndTelemetryTests
         int codeStatus = await AgentProxyHub.Cli.AphCliRunner.RunAsync(["status", "--json", "--port", "17899"], swOut, swErr, mockHttp);
         Assert.Equal(0, codeStatus);
         string statusOut = swOut.ToString();
-        Assert.Contains("\"version\": \"0.8.8\"", statusOut);
+        Assert.Contains("\"version\": \"0.8.9\"", statusOut);
         Assert.Contains("\"activeSeats\": 1", statusOut);
 
         using var swSeats = new StringWriter();
@@ -3434,6 +3434,214 @@ public class ProxyAndTelemetryTests
             @"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0\app\resources\codex.exe"));
         Assert.False(AppProxyTakeoverService.IsBundledDesktopCodexPath(
             @"C:\Users\demo\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.exe"));
+    }
+
+    [Fact]
+    public void AuditFix_HubStateStore_PreservesPurity_EncryptsVlessUuid_AndBacksUpCorruptState()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"aph_store_audit_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var store = new HubStateStore(tmpDir);
+            var doc = store.LoadOrCreateDefault();
+            doc.Nodes.Add(new ProxyNode
+            {
+                Id = "vless-1",
+                Name = "US-Reality",
+                Protocol = ProxyProtocol.VLESS,
+                Host = "edge.example.com",
+                Port = 443,
+                Username = "11111111-2222-3333-4444-555555555555",
+                Purity = new NodePurityReport { Score = 92, Grade = "S", GradeLabel = "原生纯净", Tone = "ok" }
+            });
+            store.Save(doc);
+
+            // 磁盘 state.json 必须加密 VLESS UUID 且保留 Purity 报告
+            string rawDisk = File.ReadAllText(Path.Combine(tmpDir, "state.json"));
+            Assert.DoesNotContain("11111111-2222-3333-4444-555555555555", rawDisk);
+            Assert.Contains("enc:v1:", rawDisk);
+            Assert.Contains("\"score\": 92", rawDisk);
+
+            var reloaded = store.LoadOrCreateDefault();
+            var reloadedNode = Assert.Single(reloaded.Nodes, n => n.Id == "vless-1");
+            Assert.Equal("11111111-2222-3333-4444-555555555555", reloadedNode.Username);
+            Assert.NotNull(reloadedNode.Purity);
+            Assert.Equal(92, reloadedNode.Purity!.Score);
+
+            // 损坏的 state.json 必须先备份为 .corrupt-*.bak 再重建默认配置
+            File.WriteAllText(Path.Combine(tmpDir, "state.json"), "{ invalid json !!!");
+            var recovered = store.LoadOrCreateDefault();
+            Assert.NotEmpty(recovered.Seats);
+            Assert.Single(Directory.GetFiles(tmpDir, "state.json.corrupt-*.bak"));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true);
+        }
+    }
+
+    [Fact]
+    public void AuditFix_WebDavSync_PreservesQuotaSettings_AndRejectsUnsafeKdfIterations()
+    {
+        var doc = new HubStateDocument
+        {
+            QuotaSettings = new QuotaBudgetSettings
+            {
+                DailyBudgetUsd = 25,
+                MonthlyBudgetUsd = 300,
+                EnableCopilotQuota = true,
+                SeatRules = new Dictionary<string, SeatQuotaRule>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["chatgpt"] = new SeatQuotaRule { BillingMode = "budget_usd", DailyBudgetUsd = 15 }
+                }
+            }
+        };
+        string encrypted = WebDavSyncService.EncryptDocument(doc, "strong-pass-123");
+        var restored = WebDavSyncService.DecryptDocument(encrypted, "strong-pass-123");
+        Assert.Equal(25, restored.QuotaSettings.DailyBudgetUsd);
+        Assert.Equal(300, restored.QuotaSettings.MonthlyBudgetUsd);
+        Assert.True(restored.QuotaSettings.EnableCopilotQuota);
+        Assert.Equal(15, restored.QuotaSettings.SeatRules["chatgpt"].DailyBudgetUsd);
+
+        // 篡改 iterations 降级或 CPU DoS 必须被拒绝
+        string downgraded = encrypted.Replace("100000", "1");
+        Assert.Throws<InvalidDataException>(() => WebDavSyncService.DecryptDocument(downgraded, "strong-pass-123"));
+        string dosPayload = encrypted.Replace("100000", "50000000");
+        Assert.Throws<InvalidDataException>(() => WebDavSyncService.DecryptDocument(dosPayload, "strong-pass-123"));
+    }
+
+    [Fact]
+    public void AuditFix_SecurityGuards_BlockEmptyHost_MalformedIpv6_NonHttpOrigin_AndCrlfHost()
+    {
+        Assert.False(LoopbackSecurityGuard.IsAllowedRequest(null, "GET", null, isApiRoute: true));
+        Assert.False(LoopbackSecurityGuard.IsAllowedRequest("", "GET", null, isApiRoute: true));
+        Assert.False(LoopbackSecurityGuard.IsAllowedRequest("[::1]evil.com", "GET", null, isApiRoute: true));
+        Assert.False(LoopbackSecurityGuard.IsAllowedRequest("127.0.0.1:17880", "POST", "file://127.0.0.1", isApiRoute: true));
+        Assert.True(LoopbackSecurityGuard.IsAllowedRequest("[::1]:17880", "POST", "http://[::1]:17880", isApiRoute: true));
+
+        Assert.True(TlsSniInspector.IsValidHostname("api.openai.com"));
+        Assert.False(TlsSniInspector.IsValidHostname("api.openai.com\r\nX-Injected: 1"));
+        Assert.False(TlsSniInspector.IsValidHostname("evil host"));
+    }
+
+    [Fact]
+    public void AuditFix_CodexSeatAlias_AndResetSince_WorkEndToEndForChatGptAndCustomRules()
+    {
+        var now = new DateTimeOffset(2026, 11, 30, 12, 0, 0, TimeSpan.FromHours(8));
+        var resetCutoff = now.AddHours(-1);
+        var entries = new List<UsageLogEntry>
+        {
+            new()
+            {
+                Id = "old-1",
+                Timestamp = now.AddHours(-3),
+                AppName = "Claude Code",
+                Model = "claude-sonnet-4",
+                EffectiveInputTokens = 50000,
+                OutputTokens = 5000,
+                IsPriced = true,
+                CostUsd = 10.0
+            },
+            new()
+            {
+                Id = "new-1",
+                Timestamp = now.AddMinutes(-15),
+                AppName = "Claude Code",
+                Model = "claude-sonnet-4",
+                EffectiveInputTokens = 1000,
+                OutputTokens = 500,
+                IsPriced = true,
+                CostUsd = 1.5
+            }
+        };
+
+        var doc = new HubStateDocument
+        {
+            Seats =
+            [
+                new AppSeat { Id = "chatgpt", Name = "ChatGPT", LocalPort = 17892, Enabled = true },
+                new AppSeat { Id = "claude", Name = "Claude", LocalPort = 17891, Enabled = true }
+            ],
+            QuotaSettings = new QuotaBudgetSettings
+            {
+                SeatRules = new Dictionary<string, SeatQuotaRule>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["claude"] = new SeatQuotaRule
+                    {
+                        BillingMode = "budget_usd",
+                        PrimaryWindowMinutes = 1440,
+                        DailyBudgetUsd = 20,
+                        ResetSince = resetCutoff
+                    }
+                }
+            }
+        };
+
+        var rateLimits = new Dictionary<string, CodexRateLimitSnapshot>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["codex"] = new CodexRateLimitSnapshot
+            {
+                SeatKey = "codex",
+                PlanType = "plus",
+                PrimaryWindowMinutes = 300,
+                PrimaryUsedPercent = 42,
+                Timestamp = now
+            }
+        };
+
+        var svc = new UsageStatsService(new SessionLogScanner(Path.GetTempPath()), new ModelPricingCatalog());
+        var ov = svc.BuildQuotaOverview(doc, [], takeovers: [], nowOverride: now, entriesOverride: entries, rateLimitsOverride: rateLimits);
+
+        // chatgpt 席位必须成功命中 "codex" 原生配额快照
+        var gptCard = Assert.Single(ov.ActiveAgents, a => a.SeatId == "chatgpt");
+        Assert.Equal("native_log", gptCard.SourceKind);
+        Assert.Equal("PLUS", gptCard.PlanBadge);
+        Assert.Contains(gptCard.Windows, w => w.UsedPercent == 42);
+
+        // 自定义预算规则必须尊重 ResetSince（仅计 1.5 美元而非 11.5 美元）
+        var claudeCard = Assert.Single(ov.ActiveAgents, a => a.SeatId == "claude");
+        Assert.Contains(claudeCard.Windows, w => w.UsedDisplay.Contains("$1.50"));
+    }
+
+    [Fact]
+    public void AuditFix_ExternalQuota_InstanceRoot_YamlArray_AndLoggerRedaction()
+    {
+        // 1. 外部配额 CLI 跳过 [INFO] 日志前缀并将小数 utilization 0.42 换算为 42%
+        var now = DateTimeOffset.Now;
+        string noisyOutput = "[INFO] probing account quota...\n{\"plan\":\"pro\",\"windows\":[{\"label\":\"5h\",\"utilization\":0.42}]}";
+        var parsedQuota = ExternalQuotaProviderService.ParseExternalQuotaJson(noisyOutput, "agy", now);
+        Assert.NotNull(parsedQuota);
+        Assert.Single(parsedQuota!.Windows);
+        Assert.Equal(42.0, parsedQuota.Windows[0].UsedPercent);
+
+        // 2. AppInstanceManager 默认 profiles/ 目录允许清理，外部目录仍严格拒绝
+        string defaultProfilePath = Path.Combine(AppInstanceManager.GetDefaultManagedProfilesRoot(), "cursor", "inst-abc12345");
+        Assert.True(AppInstanceManager.IsInsideManagedInstancesRoot(defaultProfilePath));
+        Assert.False(AppInstanceManager.IsInsideManagedInstancesRoot(Path.GetTempPath()));
+
+        // 3. Clash YAML 多行列表（alpn）不拆坏节点 + 折行 Base64 订阅可正常解码
+        string clashYaml = """
+        proxies:
+          - name: HK-HY2
+            type: hysteria2
+            server: hy2.example.com
+            port: 443
+            password: secret
+            alpn:
+              - h3
+              - h2
+        """;
+        var yamlRes = ProxyNodeImporter.Parse(clashYaml, ProxyProtocol.SOCKS5, "test", []);
+        Assert.Equal(1, yamlRes.ValidCount);
+        Assert.Equal("h3,h2", yamlRes.Items[0].Node!.Extra!["alpn"]);
+
+        // 4. 日志脱敏覆盖 trojan:// 单秘钥 URI、Basic Auth 与 CRLF 注入
+        string redacted = HubEventLogger.RedactSecrets("err trojan://my-secret@1.2.3.4:443 Basic dXNlcjpwYXNz\r\nFAKE [INFO]");
+        Assert.DoesNotContain("my-secret", redacted);
+        Assert.DoesNotContain("dXNlcjpwYXNz", redacted);
+        Assert.DoesNotContain("\n", redacted);
+        Assert.DoesNotContain("\r", redacted);
     }
 
     private sealed class DuplexPipeStream : Stream

@@ -1,5 +1,5 @@
 ﻿param(
-  [string]$Version = "0.8.8",
+  [string]$Version = "0.8.9",
   [switch]$SelfContained
 )
 
@@ -37,14 +37,20 @@ if (Test-Path $PublishDir) { Remove-Item $PublishDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $scFlag = if ($SelfContained) { "true" } else { "false" }
+$CliPublishDir = Join-Path $DistDir "publish-cli-win-x64"
+if (Test-Path $CliPublishDir) { Remove-Item $CliPublishDir -Recurse -Force }
+
 dotnet publish $WinProj -c Release -r win-x64 --self-contained $scFlag -o $PublishDir
 if ($LASTEXITCODE -ne 0) {
   throw "dotnet publish 桌面宿主失败，退出码: $LASTEXITCODE"
 }
-dotnet publish $CliProj -c Release -r win-x64 --self-contained false -o $PublishDir
+dotnet publish $CliProj -c Release -r win-x64 --self-contained $scFlag -o $CliPublishDir
 if ($LASTEXITCODE -ne 0) {
   throw "dotnet publish aph CLI 失败，退出码: $LASTEXITCODE"
 }
+# 仅复制 aph CLI 专属产物到主发布目录，避免双项目 publish 到同目录覆盖宿主依赖与 runtimeconfig
+Get-ChildItem -Path $CliPublishDir -Filter "aph.*" | Copy-Item -Destination $PublishDir -Force
+Remove-Item $CliPublishDir -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host "[3/5] 嵌入前端静态资源至发布目录 wwwroot..." -ForegroundColor Cyan
 $TargetWwwRoot = Join-Path $PublishDir "wwwroot"
