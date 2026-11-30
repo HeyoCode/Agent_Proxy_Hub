@@ -1,6 +1,9 @@
-name: Release Rust v2 Preview (Tauri + Rust)
+name: Release Rust v2 (Tauri + Rust)
 
 on:
+  push:
+    tags:
+      - 'v2.*'
   workflow_dispatch:
     inputs:
       version:
@@ -9,7 +12,7 @@ on:
         default: '2.0.0-alpha.1'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows-rust:
@@ -23,13 +26,22 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Frontend Dependencies
-        run: pnpm --dir web install --frozen-lockfile
+      - name: Install & Build Frontend
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
       - name: Run Rust Workspace Tests
         run: cargo test --workspace
       - name: Build Windows Installer (Inno Setup 6)
         shell: pwsh
-        run: ./installer/windows/build-installer-rust.ps1 -Version "${{ github.event.inputs.version }}"
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ver = $env:INPUT_VERSION
+          if (-not $ver) { $ver = $env:REF_NAME.TrimStart('v') }
+          if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') { throw "Invalid version format: $ver" }
+          ./installer/windows/build-installer-rust.ps1 -Version $ver
       - uses: actions/upload-artifact@v4
         with:
           name: windows-rust-v2
@@ -50,17 +62,81 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-      - name: Install Frontend Dependencies
-        run: pnpm --dir web install --frozen-lockfile
+      - name: Install & Build Frontend
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
       - name: Run Rust Workspace Tests
         run: cargo test --workspace
       - name: Build macOS DMG
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
+          VER="${INPUT_VERSION}"
+          if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
+          if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then echo "Invalid version: $VER" >&2; exit 1; fi
           chmod +x installer/macos/build-dmg-rust.sh
-          ./installer/macos/build-dmg-rust.sh aarch64-apple-darwin "${{ github.event.inputs.version }}"
+          ./installer/macos/build-dmg-rust.sh aarch64-apple-darwin "$VER"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-rust-v2
           path: |
             dist/*.dmg
             dist/*.sha256
+
+  publish-release:
+    needs: [build-windows-rust, build-macos-rust]
+    if: startsWith(github.ref, 'refs/tags/v2.')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Prepare Release Notes & Metadata
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          IS_PRE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
+
+          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          CHANGELOG_SECTION=""
+          if [ -f CHANGELOG.md ]; then
+            CHANGELOG_SECTION="$(awk -v ver="[${TAG}]" '
+              index($0, "## " ver) == 1 { flag=1; next }
+              flag && /^## \[/ { exit }
+              flag { print }
+            ' CHANGELOG.md | sed '/^---$/d')"
+          fi
+          if [ -z "$(echo "${CHANGELOG_SECTION}" | tr -d '[:space:]')" ]; then
+            git fetch origin "refs/tags/${TAG}:refs/tags/${TAG}" --force --tags || true
+            OBJ_TYPE="$(git cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)"
+            if [ "${OBJ_TYPE}" = "tag" ]; then
+              CHANGELOG_SECTION="$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}")"
+            fi
+          fi
+          {
+            if [ -n "$(echo "${CHANGELOG_SECTION}" | tr -d '[:space:]')" ]; then
+              echo "${CHANGELOG_SECTION}"
+              echo ""
+            fi
+            if [ -n "${PREV_TAG}" ]; then
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            fi
+          } > release_notes.md
+          cat release_notes.md
+      - name: Publish GitHub Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          body_path: release_notes.md
+          files: |
+            artifacts/windows-rust-v2/*
+            artifacts/macos-rust-v2/*
