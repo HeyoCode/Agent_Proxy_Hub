@@ -10,6 +10,7 @@ import {
   NodesNavIcon,
   OverviewNavIcon,
   RefreshSpinIcon,
+  SettingsNavIcon,
   ShieldPrivacyIcon,
   SunIcon,
   SystemThemeIcon,
@@ -32,6 +33,7 @@ import { AppsCliView } from './views/AppsCliView';
 import { IsolationView } from './views/IsolationView';
 import { NodesView } from './views/NodesView';
 import { OverviewView } from './views/OverviewView';
+import { SettingsView } from './views/SettingsView';
 import { UsageStatsView } from './views/UsageStatsView';
 import {
   WindowResizeHandles,
@@ -42,11 +44,11 @@ import {
   toggleWindowMaximizeOnDoubleClick
 } from './windowBridge';
 
-type TabKey = 'overview' | 'usage' | 'nodes' | 'apps' | 'isolation';
+type TabKey = 'overview' | 'usage' | 'nodes' | 'apps' | 'isolation' | 'settings';
 
 const FALLBACK_PROJECT = {
   name: 'Agent Proxy Hub',
-  version: '2.1.0',
+  version: '2.2.0',
   repoOwner: 'HeyoCode',
   repoName: 'Agent_Proxy_Hub',
   repoSlug: 'HeyoCode/Agent_Proxy_Hub',
@@ -60,8 +62,9 @@ const TAB_TITLES: Record<TabKey, string> = {
   overview: '控制台',
   usage: '用量统计',
   nodes: '独立线路池',
-  apps: '应用接管与 CLI',
-  isolation: '网卡隔离与熔断'
+  apps: '应用接管与多账号',
+  isolation: '网卡隔离与熔断',
+  settings: '系统设置'
 };
 
 export const App: React.FC = () => {
@@ -69,7 +72,7 @@ export const App: React.FC = () => {
   const initialTab = (query.get('view') as TabKey) || 'overview';
 
   const [tab, setTab] = useState<TabKey>(
-    ['overview', 'usage', 'nodes', 'apps', 'isolation'].includes(initialTab) ? initialTab : 'overview'
+    ['overview', 'usage', 'nodes', 'apps', 'isolation', 'settings'].includes(initialTab) ? initialTab : 'overview'
   );
   const [themePref, setThemePref] = useState<ThemePreference>(() => loadThemePreference());
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(loadThemePreference()));
@@ -375,7 +378,8 @@ export const App: React.FC = () => {
         '2': 'usage',
         '3': 'nodes',
         '4': 'apps',
-        '5': 'isolation'
+        '5': 'isolation',
+        '6': 'settings'
       };
       if (map[e.key]) {
         e.preventDefault();
@@ -423,8 +427,9 @@ export const App: React.FC = () => {
     { key: 'overview', label: '控制台', icon: <OverviewNavIcon /> },
     { key: 'usage', label: '用量统计', icon: <UsageNavIcon /> },
     { key: 'nodes', label: `独立线路 (${overview?.nodes.length ?? 0})`, icon: <NodesNavIcon /> },
-    { key: 'apps', label: '应用接管 & CLI', icon: <AppsNavIcon /> },
-    { key: 'isolation', label: '网卡隔离', icon: <IsolationNavIcon /> }
+    { key: 'apps', label: '应用接管与多账号', icon: <AppsNavIcon /> },
+    { key: 'isolation', label: '网卡隔离与熔断', icon: <IsolationNavIcon /> },
+    { key: 'settings', label: '系统设置 (WebDAV / 偏好)', icon: <SettingsNavIcon /> }
   ];
 
   const activeNavIdx = Math.max(0, navItems.findIndex(item => item.key === tab));
@@ -678,10 +683,25 @@ export const App: React.FC = () => {
                   privacyMode={privacyMode}
                   onReload={reloadOverview}
                   onApplyTakeover={applyTakeoverSnapshot}
+                  onOpenSettings={() => setTab('settings')}
                   onToast={toast}
                 />
               )}
-              {tab === 'isolation' && <IsolationView privacyMode={privacyMode} onReloadOverview={reloadOverview} onToast={toast} />}
+              {tab === 'isolation' && (
+                <IsolationView
+                  privacyMode={privacyMode}
+                  onReloadOverview={reloadOverview}
+                  onOpenSettings={() => setTab('settings')}
+                  onToast={toast}
+                />
+              )}
+              {tab === 'settings' && (
+                <SettingsView
+                  privacyMode={privacyMode}
+                  onReloadOverview={reloadOverview}
+                  onToast={toast}
+                />
+              )}
             </div>
           )}
         </main>

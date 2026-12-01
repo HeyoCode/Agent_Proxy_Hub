@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.2.0";
+    pub const VERSION: &'static str = "2.2.1";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -1480,6 +1480,44 @@ fn default_account_status() -> String {
     "unverified".to_string()
 }
 
+/// 单账号分模型/分窗口实时配额进度条项
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountQuotaBucket {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub label: String,
+    /// 剩余百分比 0..=100
+    #[serde(default)]
+    pub remaining_percent: i32,
+    #[serde(default)]
+    pub reset_at: Option<String>,
+    #[serde(default)]
+    pub reset_hint: Option<String>,
+    /// "ok" | "indigo" | "warn" | "critical"
+    #[serde(default = "default_tone_ok")]
+    pub tone: String,
+}
+
+/// 单账号实时订阅等级与配额快照（支持 Antigravity 及后续多服务商扩展）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountQuotaSnapshot {
+    #[serde(default)]
+    pub plan_tier: Option<String>,
+    #[serde(default)]
+    pub plan_label: Option<String>,
+    #[serde(default)]
+    pub buckets: Vec<AccountQuotaBucket>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub fetched_at: Option<DateTime<FixedOffset>>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// 纳管 AI 多账号持久化模型（敏感字段均经 CredentialVault 加密落盘，列表绝不明文暴露）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1497,6 +1535,12 @@ pub struct ManagedAccount {
     /// 账号接入来源："oauth" | "rt" | "local"
     #[serde(default)]
     pub source: String,
+    /// 订阅类型角标（如 "ULTRA" | "PRO" | "PLUS" | "MAX" | "FREE"），自动识别或手动覆盖
+    #[serde(default)]
+    pub plan_tier: Option<String>,
+    /// 实时分模型配额与用量快照（持久化缓存，刷新账号时自动更新）
+    #[serde(default)]
+    pub quota: Option<AccountQuotaSnapshot>,
     /// OAuth Refresh Token（持久化时加密）
     #[serde(default)]
     pub refresh_token: Option<String>,
@@ -1543,6 +1587,8 @@ impl Default for ManagedAccount {
             display_name: None,
             label: None,
             source: "rt".to_string(),
+            plan_tier: None,
+            quota: None,
             refresh_token: None,
             access_token: None,
             id_token: None,
@@ -1587,6 +1633,11 @@ impl ManagedAccount {
             } else {
                 self.source.clone()
             },
+            plan_tier: self
+                .plan_tier
+                .clone()
+                .or_else(|| self.quota.as_ref().and_then(|q| q.plan_tier.clone())),
+            quota: self.quota.clone(),
             bound_node_id: self.bound_node_id.clone(),
             status: self.status.clone(),
             last_error: self.last_error.clone(),
@@ -1625,6 +1676,8 @@ pub struct AccountPublicDto {
     pub display_name: Option<String>,
     pub label: Option<String>,
     pub source: String,
+    pub plan_tier: Option<String>,
+    pub quota: Option<AccountQuotaSnapshot>,
     pub bound_node_id: Option<String>,
     pub status: String,
     pub last_error: Option<String>,

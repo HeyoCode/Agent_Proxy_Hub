@@ -20,6 +20,7 @@ import {
   toggleWindowMaximizeOnDoubleClick
 } from '../windowBridge';
 import { CustomSelect, SelectOption } from './CustomSelect';
+import { TierBadge, normalizeTierBadge } from './TierBadge';
 import {
   AlertTriangleIcon,
   CheckTinyIcon,
@@ -423,13 +424,25 @@ export const RightInspector: React.FC<Props> = ({
 
   const agyAccounts = overview?.accountPool?.accounts ?? [];
   const agyActiveAccountId = overview?.accountPool?.activeAccountId ?? agyAccounts.find(a => a.isActive)?.id ?? '';
+  const activeAgyAccount = useMemo(
+    () => agyAccounts.find(a => a.isActive) ?? agyAccounts.find(a => a.id === agyActiveAccountId) ?? null,
+    [agyAccounts, agyActiveAccountId]
+  );
   const agyAccountOptions: SelectOption[] = useMemo(() => {
     return agyAccounts.map(a => {
       const n = nodes.find(x => x.id === a.boundNodeId);
+      const norm = normalizeTierBadge(a.planTier || a.quota?.planTier, a.platform);
+      const buckets = a.quota?.buckets ?? [];
+      const minPct = buckets.length > 0 ? Math.min(...buckets.map(b => b.remainingPercent)) : null;
+      const tierShort = norm ? norm.text.replace(/^★\s*/, '') : '';
+      const tag = tierShort && minPct !== null
+        ? `${tierShort} · ${minPct}%`
+        : (tierShort || (minPct !== null ? `${minPct}%` : undefined));
       return {
         value: a.id,
         label: maskEmail(a.email, privacyMode),
         sublabel: `${a.label ? `${a.label} · ` : ''}${n ? n.name : '跟随席位默认'}`,
+        tag,
         dotColor: a.status === 'revoked' ? '#F27973' : (a.isActive ? '#34D399' : '#6C78FF')
       };
     });
@@ -492,6 +505,10 @@ export const RightInspector: React.FC<Props> = ({
   const visibleRadarNodes = selectableNodes.slice(0, RADAR_SLOTS.length);
   const quotaSummary = overview?.quotaSummary ?? null;
   const seatQuotaCard = quotaSummary?.activeAgents.find(a => a.seatId === seat?.id);
+  const isAgySeat = seat?.id === 'agy' || seat?.id === 'antigravity';
+  const effectivePlanTier = isAgySeat
+    ? (activeAgyAccount?.planTier || activeAgyAccount?.quota?.planTier || seatQuotaCard?.planBadge || null)
+    : (seatQuotaCard?.planBadge || null);
   const primarySeatWin = seatQuotaCard?.windows?.[0];
   const boundTrafficPool = quotaSummary?.trafficPools.find(
     p => (bound?.sourceSubscriptionId && p.id === bound.sourceSubscriptionId) || (bound?.group && p.group === bound.group)
@@ -560,10 +577,13 @@ export const RightInspector: React.FC<Props> = ({
         {seat ? (
           <div key={seat.id} className="inspector-swap-anim" style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
-              <div>
-                <h2 style={{ fontSize: 18, fontWeight: 700, color: 'var(--insp-title)', letterSpacing: '-0.02em', lineHeight: 1.25 }}>
-                  {seat.name}
-                </h2>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                  <h2 style={{ fontSize: 18, fontWeight: 700, color: 'var(--insp-title)', letterSpacing: '-0.02em', lineHeight: 1.25 }}>
+                    {seat.name}
+                  </h2>
+                  <TierBadge tier={effectivePlanTier} provider={seat.id} size="sm" />
+                </div>
                 <div className="num" style={{ fontSize: 11.5, color: 'var(--insp-sub)', marginTop: 3 }}>
                   <span className="mono">127.0.0.1:{seat.localPort}</span> · {seat.enabled ? '独立端口监听中' : '已暂停'}
                 </div>
@@ -720,6 +740,132 @@ export const RightInspector: React.FC<Props> = ({
                 </span>
               </div>
             </div>
+
+            {/* 按软件服务商自动适配的订阅与实时用量同步卡 */}
+            {(() => {
+              const agyBuckets = isAgySeat ? (activeAgyAccount?.quota?.buckets ?? []) : [];
+              const hasAgyLiveBuckets = agyBuckets.length > 0;
+              const seatWindows = seatQuotaCard?.windows ?? [];
+              const hasTelemetry = Boolean(
+                seatQuotaCard && (
+                  seatQuotaCard.todayTokens > 0 ||
+                  (seatQuotaCard.todayRequests ?? 0) > 0 ||
+                  seatQuotaCard.creditsBadge
+                )
+              );
+
+              if (!hasAgyLiveBuckets && seatWindows.length === 0 && !hasTelemetry) {
+                return null;
+              }
+
+              const seatLower = seat.id.toLowerCase();
+              const providerTitle = hasAgyLiveBuckets
+                ? (activeAgyAccount?.quota?.planLabel || 'Antigravity 模型配额')
+                : seatLower === 'chatgpt' || seatLower === 'codex'
+                  ? 'Codex / ChatGPT 额度'
+                  : seatLower === 'claude'
+                    ? 'Claude 订阅窗口'
+                    : seatLower === 'cursor'
+                      ? 'Cursor 订阅用量'
+                      : seatLower.includes('copilot') || seatLower === 'vscode'
+                        ? 'Copilot 高级请求'
+                        : `${seat.name} 订阅用量`;
+
+              const sourceLabel = hasAgyLiveBuckets
+                ? 'Cloud Code 实时'
+                : seatQuotaCard?.sourceKind === 'oauth_api'
+                  ? '官方 OAuth'
+                  : seatQuotaCard?.sourceKind === 'external_cli'
+                    ? 'CLI 实时'
+                    : seatQuotaCard?.sourceKind === 'native_log'
+                      ? '会话实测'
+                      : '本地遥测';
+
+              const showFooter = Boolean(
+                seatQuotaCard && (
+                  seatQuotaCard.todayTokens > 0 ||
+                  (seatQuotaCard.todayRequests ?? 0) > 0 ||
+                  seatQuotaCard.creditsBadge
+                )
+              );
+
+              return (
+                <div className="insp-provider-quota">
+                  <div className="ipq-head">
+                    <span className="ipq-provider-tag">{providerTitle}</span>
+                    <span className="ipq-source">{sourceLabel}</span>
+                  </div>
+
+                  {hasAgyLiveBuckets ? (
+                    <div className={`ipq-bars ${agyBuckets.length === 1 ? 'single' : ''}`}>
+                      {agyBuckets.slice(0, 2).map(b => (
+                        <div key={b.key} className="q-metric">
+                          <div className="q-metric-top">
+                            <span className="q-name">{b.label}</span>
+                            <span className={`q-pct ${b.tone}`}>{b.remainingPercent}%</span>
+                          </div>
+                          <div className="q-track">
+                            <div
+                              className={`q-fill ${b.tone}`}
+                              style={{ width: `${Math.max(2, Math.min(100, b.remainingPercent))}%` }}
+                            />
+                          </div>
+                          <div className="q-sub">
+                            <span>{b.remainingPercent <= 15 ? '即将触顶' : '剩余'}</span>
+                            <span className="mono">{b.resetHint ?? '实时'}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : seatWindows.length > 0 ? (
+                    <div className={`ipq-bars ${seatWindows.length === 1 ? 'single' : ''}`}>
+                      {seatWindows.slice(0, 2).map(w => {
+                        const pct = w.usedPercent != null ? Math.max(0, Math.min(100, Math.round(w.usedPercent))) : null;
+                        return (
+                          <div key={w.key} className="q-metric">
+                            <div className="q-metric-top">
+                              <span className="q-name">{w.label}</span>
+                              <span className={`q-pct ${w.tone}`}>
+                                {pct != null ? `${pct}%` : w.usedDisplay}
+                              </span>
+                            </div>
+                            {pct != null && (
+                              <div className="q-track">
+                                <div
+                                  className={`q-fill ${w.tone}`}
+                                  style={{ width: `${Math.max(pct > 0 ? 3 : 0, pct)}%` }}
+                                />
+                              </div>
+                            )}
+                            <div className="q-sub">
+                              <span className="cell-ellipsis">{w.usedDisplay}</span>
+                              <span className="mono">{w.subDisplay ?? (w.isNativeServerPercent ? '官方' : '本地')}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {showFooter && seatQuotaCard && (
+                    <div className="ipq-foot num">
+                      <span>
+                        {seatQuotaCard.todayTokens > 0
+                          ? `今日 ${formatCompactTokens(seatQuotaCard.todayTokens)}${seatQuotaCard.todayRequests ? ` · ${seatQuotaCard.todayRequests} 次` : ''}`
+                          : (seatQuotaCard.creditsBadge ?? '用量同步中')}
+                      </span>
+                      <span style={{ color: seatQuotaCard.todayCacheSavedUsd > 0 ? 'var(--insp-latency-ok)' : 'var(--insp-sub)' }}>
+                        {seatQuotaCard.todayCacheSavedUsd > 0
+                          ? `缓存省 $${seatQuotaCard.todayCacheSavedUsd.toFixed(2)}`
+                          : seatQuotaCard.todayCostUsd > 0
+                            ? `估算 $${seatQuotaCard.todayCostUsd.toFixed(2)}`
+                            : (seatQuotaCard.creditsBadge ?? '')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {(seatQuotaCard || boundTrafficPool) && (() => {
               const ctxTokens = seatQuotaCard?.latestContextTokens ?? 0;

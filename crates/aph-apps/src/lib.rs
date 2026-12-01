@@ -7,11 +7,15 @@ pub mod takeover;
 
 pub use agy_accounts::{
     build_antigravity_credential_payload, build_google_oauth_authorize_url,
-    decode_base32_rfc4648, decode_jwt_email_unverified, exchange_google_auth_code,
-    fetch_google_userinfo, generate_totp_at, generate_totp_now, http_json_over_node,
-    normalize_totp_secret, parse_account_import_batch, parse_antigravity_credential_payload,
-    parse_manual_oauth_callback, read_local_antigravity_credential, refresh_google_access_token,
-    resolve_oauth_client_config, write_local_antigravity_credential, AntigravityTokenBundle,
+    decode_base32_rfc4648, decode_jwt_aud_unverified, decode_jwt_email_unverified,
+    discover_local_antigravity_oauth_candidates, exchange_google_auth_code,
+    fetch_antigravity_plan_and_quota, fetch_google_userinfo, generate_totp_at, generate_totp_now,
+    http_json_over_node, normalize_totp_secret, parse_account_import_batch,
+    parse_antigravity_credential_payload, parse_cloudcode_available_models,
+    parse_cloudcode_load_assist, parse_manual_oauth_callback,
+    read_local_antigravity_credential, refresh_google_access_token,
+    resolve_oauth_client_candidates, resolve_oauth_client_config,
+    write_local_antigravity_credential, AntigravityTokenBundle, DiscoveredOAuthCandidates,
     GoogleUserInfo, OAuthClientConfig, OAuthError, OAuthTokenResponse, ParsedAccountImportItem,
     WINDOWS_CRED_MAX_BYTES,
 };

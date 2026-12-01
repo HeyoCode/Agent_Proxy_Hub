@@ -4,7 +4,9 @@
 //! - 经由 UpstreamConnector::connect_chain 物理网卡直绑 + 独立节点隔离的 Google OAuth 2.0 换码/刷新/用户信息客户端
 //! - Windows Credential Manager (UTF-8 JSON) / macOS Keychain / jetski-standalone-oauth-token / CLI / 1.x state.vscdb 原子读写
 
-use aph_core::{IsolationSettings, ProxyNode};
+use aph_core::{
+    AccountQuotaBucket, AccountQuotaSnapshot, IsolationSettings, ProxyNode,
+};
 use aph_net::UpstreamConnector;
 #[cfg(target_os = "macos")]
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -93,6 +95,7 @@ pub struct GoogleUserInfo {
 #[derive(Debug, Clone)]
 pub enum OAuthError {
     Revoked(String),
+    InvalidClient(String),
     ConfigMissing(String),
     Network(String),
     Protocol(String),
@@ -101,11 +104,21 @@ pub enum OAuthError {
 impl std::fmt::Display for OAuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Revoked(s) | Self::ConfigMissing(s) | Self::Network(s) | Self::Protocol(s) => {
-                write!(f, "{s}")
-            }
+            Self::Revoked(s)
+            | Self::InvalidClient(s)
+            | Self::ConfigMissing(s)
+            | Self::Network(s)
+            | Self::Protocol(s) => write!(f, "{s}"),
         }
     }
+}
+
+/// 本机已安装 Antigravity 自动发现的 OAuth 候选集合（用于免手填开箱即用）
+#[derive(Debug, Clone)]
+pub struct DiscoveredOAuthCandidates {
+    pub client_ids: Vec<String>,
+    pub client_secrets: Vec<String>,
+    pub source_label: String,
 }
 
 impl std::error::Error for OAuthError {}
@@ -519,6 +532,20 @@ pub fn decode_jwt_email_unverified(id_token: &str) -> Option<(String, Option<Str
     Some((email, name))
 }
 
+/// 无网解码 Google id_token JWT 的 aud 字段（用于精确锁定本机 Antigravity 的 OAuth client_id）
+pub fn decode_jwt_aud_unverified(id_token: &str) -> Option<String> {
+    let mut parts = id_token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let bytes = BASE64_URL.decode(payload_b64).ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    val.get("aud")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.ends_with(".apps.googleusercontent.com"))
+        .map(str::to_string)
+}
+
 /// 构造 Antigravity 2.x 统一 UTF-8 JSON 凭据字节；若超出 max_bytes（Windows 2500 B）自动省略 id_token 瘦身
 pub fn build_antigravity_credential_payload(
     bundle: &AntigravityTokenBundle,
@@ -924,6 +951,16 @@ pub fn resolve_oauth_client_config(
     pref_client_id: Option<&str>,
     pref_client_secret: Option<&str>,
 ) -> Result<OAuthClientConfig, OAuthError> {
+    let configs = resolve_oauth_client_candidates(pref_client_id, pref_client_secret, None)?;
+    Ok(configs.into_iter().next().unwrap())
+}
+
+/// 返回按优先级排序的 OAuth Client 候选列表（用户自定义 > 环境变量 > 本机已安装 Antigravity 自动探测）
+pub fn resolve_oauth_client_candidates(
+    pref_client_id: Option<&str>,
+    pref_client_secret: Option<&str>,
+    custom_exe_path: Option<&str>,
+) -> Result<Vec<OAuthClientConfig>, OAuthError> {
     let env_id = std::env::var("APH_AGY_OAUTH_CLIENT_ID").ok();
     let env_sec = std::env::var("APH_AGY_OAUTH_CLIENT_SECRET").ok();
 
@@ -939,57 +976,250 @@ pub fn resolve_oauth_client_config(
         .or_else(|| env_sec.filter(|s| !s.trim().is_empty()));
 
     if let (Some(cid), Some(csec)) = (id, secret) {
-        return Ok(OAuthClientConfig {
+        return Ok(vec![OAuthClientConfig {
             client_id: cid,
             client_secret: csec,
             token_endpoint_override: None,
             userinfo_endpoint_override: None,
-        });
+        }]);
     }
 
-    if let Some((cid, csec)) = discover_local_antigravity_oauth_client() {
-        return Ok(OAuthClientConfig {
-            client_id: cid,
-            client_secret: csec,
-            token_endpoint_override: None,
-            userinfo_endpoint_override: None,
-        });
+    if let Some(found) = discover_local_antigravity_oauth_candidates(custom_exe_path) {
+        let mut pairs = Vec::new();
+        for cid in &found.client_ids {
+            for csec in &found.client_secrets {
+                pairs.push(OAuthClientConfig {
+                    client_id: cid.clone(),
+                    client_secret: csec.clone(),
+                    token_endpoint_override: None,
+                    userinfo_endpoint_override: None,
+                });
+            }
+        }
+        if !pairs.is_empty() {
+            return Ok(pairs);
+        }
     }
 
     Err(OAuthError::ConfigMissing(
-        "未自动发现本机 Antigravity OAuth Client 凭据。请在「设置 / 账号池高级配置」中填写 OAuth Client ID 与 Secret（将加密存储于本地 state.json），或设置环境变量 APH_AGY_OAUTH_CLIENT_ID / APH_AGY_OAUTH_CLIENT_SECRET。".to_string(),
+        "未在本机检测到已安装的 Antigravity 客户端，请先安装 Antigravity 或在「系统设置 → 高级选项」中填写自定义 OAuth 凭据。".to_string(),
     ))
 }
 
-/// 尝试从本机已安装的 Antigravity / Gemini CLI 本地资源中无害只读探测公开桌面客户端配置
-fn discover_local_antigravity_oauth_client() -> Option<(String, String)> {
-    let mut candidate_files: Vec<PathBuf> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        candidate_files.push(home.join(".gemini").join("oauth_client.json"));
-        candidate_files.push(home.join(".agent-proxy-hub").join("agy_oauth_client.json"));
+static DISCOVERED_OAUTH_CACHE: once_cell::sync::Lazy<std::sync::Mutex<Option<DiscoveredOAuthCandidates>>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+
+/// 仅扫描已安装 Antigravity 本地文件（流式分块读取，不占大内存），免除普通用户手动填写 Client ID/Secret
+pub fn discover_local_antigravity_oauth_candidates(
+    custom_exe_path: Option<&str>,
+) -> Option<DiscoveredOAuthCandidates> {
+    if let Ok(guard) = DISCOVERED_OAUTH_CACHE.lock() {
+        if let Some(ref cached) = *guard {
+            return Some(cached.clone());
+        }
     }
-    for path in candidate_files {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let cid = val
-                    .get("client_id")
-                    .or_else(|| val.get("clientId"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let csec = val
-                    .get("client_secret")
-                    .or_else(|| val.get("clientSecret"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let (Some(id), Some(sec)) = (cid, csec) {
-                    return Some((id.to_string(), sec.to_string()));
+
+    // 1. 优先检查本地显式 JSON 文件（如 ~/.gemini/oauth_client.json）
+    if let Some(home) = dirs::home_dir() {
+        for path in [
+            home.join(".gemini").join("oauth_client.json"),
+            home.join(".agent-proxy-hub").join("agy_oauth_client.json"),
+        ] {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let cid = val
+                        .get("client_id")
+                        .or_else(|| val.get("clientId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let csec = val
+                        .get("client_secret")
+                        .or_else(|| val.get("clientSecret"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let (Some(id), Some(sec)) = (cid, csec) {
+                        let res = DiscoveredOAuthCandidates {
+                            client_ids: vec![id.to_string()],
+                            client_secrets: vec![sec.to_string()],
+                            source_label: "本地 oauth_client.json".to_string(),
+                        };
+                        if let Ok(mut g) = DISCOVERED_OAUTH_CACHE.lock() {
+                            *g = Some(res.clone());
+                        }
+                        return Some(res);
+                    }
                 }
             }
         }
     }
-    None
+
+    // 2. 定位本机已安装的 Antigravity 资源目录
+    let mut base_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(custom) = custom_exe_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(parent) = Path::new(custom).parent() {
+            base_dirs.push(parent.to_path_buf());
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            base_dirs.push(local.join("Programs").join("Antigravity"));
+            base_dirs.push(local.join("Antigravity"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            base_dirs.push(PathBuf::from(pf).join("Antigravity"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        base_dirs.push(PathBuf::from("/Applications/Antigravity.app/Contents"));
+        if let Some(home) = dirs::home_dir() {
+            base_dirs.push(home.join("Applications/Antigravity.app/Contents"));
+        }
+    }
+
+    let mut client_ids: Vec<String> = Vec::new();
+    let mut client_secrets: Vec<String> = Vec::new();
+
+    // 若本机已有登录凭据且含 id_token，优先锁定其 aud 作为第一候选 client_id
+    if let Ok(Some(local_bundle)) = read_local_antigravity_credential(None, true) {
+        if let Some(aud) = local_bundle
+            .id_token
+            .as_deref()
+            .and_then(decode_jwt_aud_unverified)
+        {
+            client_ids.push(aud);
+        }
+    }
+
+    let mut matched_install = false;
+    for dir in base_dirs {
+        let res_dir = if dir.join("resources").is_dir() {
+            dir.join("resources")
+        } else if dir.join("Resources").is_dir() {
+            dir.join("Resources")
+        } else {
+            continue;
+        };
+
+        let asar = res_dir.join("app.asar");
+        if asar.is_file() {
+            let (ids, secs) = scan_file_for_google_oauth_tokens(&asar);
+            for id in ids {
+                if !client_ids.contains(&id) {
+                    client_ids.push(id);
+                }
+            }
+            for sec in secs {
+                if !client_secrets.contains(&sec) {
+                    client_secrets.push(sec);
+                }
+            }
+            matched_install = true;
+        }
+
+        let ls_candidates = [
+            res_dir.join("bin").join("language_server.exe"),
+            res_dir.join("bin").join("language_server"),
+            res_dir.join("bin").join("language_server_macos_arm"),
+        ];
+        for ls_bin in ls_candidates {
+            if ls_bin.is_file() {
+                let (ids, secs) = scan_file_for_google_oauth_tokens(&ls_bin);
+                for id in ids {
+                    if !client_ids.contains(&id) {
+                        client_ids.push(id);
+                    }
+                }
+                for sec in secs {
+                    if !client_secrets.contains(&sec) {
+                        client_secrets.push(sec);
+                    }
+                }
+                matched_install = true;
+                break;
+            }
+        }
+        if matched_install && !client_ids.is_empty() && !client_secrets.is_empty() {
+            break;
+        }
+    }
+
+    if client_ids.is_empty() || client_secrets.is_empty() {
+        return None;
+    }
+
+    // 限制候选规模防误扫
+    client_ids.truncate(4);
+    client_secrets.truncate(4);
+
+    let res = DiscoveredOAuthCandidates {
+        client_ids,
+        client_secrets,
+        source_label: "已自动适配本机 Antigravity 客户端".to_string(),
+    };
+    if let Ok(mut g) = DISCOVERED_OAUTH_CACHE.lock() {
+        *g = Some(res.clone());
+    }
+    Some(res)
+}
+
+fn scan_file_for_google_oauth_tokens(path: &Path) -> (Vec<String>, Vec<String>) {
+    use std::io::Read;
+    static CID_RE: once_cell::sync::Lazy<regex::bytes::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::bytes::Regex::new(r"\d{10,14}-[a-z0-9]{20,40}\.apps\.googleusercontent\.com").unwrap()
+    });
+    static CSEC_RE: once_cell::sync::Lazy<regex::bytes::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::bytes::Regex::new(r"GOCSPX-[A-Za-z0-9_-]{20,40}").unwrap()
+    });
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut ids = Vec::new();
+    let mut secs = Vec::new();
+    let chunk_size = 1024 * 1024; // 1 MB 流式扫描，峰值内存极低
+    let overlap = 128;
+    let mut buf = vec![0u8; chunk_size + overlap];
+    let mut carry = 0usize;
+
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..carry + chunk_size]) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let valid_len = carry + n;
+        let slice = &buf[..valid_len];
+
+        for m in CID_RE.find_iter(slice) {
+            if let Ok(s) = std::str::from_utf8(m.as_bytes()) {
+                let s = s.to_string();
+                if !ids.contains(&s) {
+                    ids.push(s);
+                }
+            }
+        }
+        for m in CSEC_RE.find_iter(slice) {
+            if let Ok(s) = std::str::from_utf8(m.as_bytes()) {
+                let s = s.to_string();
+                if !secs.contains(&s) {
+                    secs.push(s);
+                }
+            }
+        }
+
+        if valid_len > overlap {
+            buf.copy_within(valid_len - overlap..valid_len, 0);
+            carry = overlap;
+        } else {
+            carry = valid_len;
+        }
+    }
+    (ids, secs)
 }
 
 /// 构造标准 Google OAuth 2.0 授权 URL（离线获取 Refresh Token + 32 字节 CSRF state）
@@ -1223,6 +1453,13 @@ fn parse_oauth_token_response(status: u16, body: &str) -> Result<OAuthTokenRespo
                 "Refresh Token 已失效 (invalid_grant: {err_desc})"
             )));
         }
+        if err_code.eq_ignore_ascii_case("invalid_client")
+            || err_code.eq_ignore_ascii_case("unauthorized_client")
+        {
+            return Err(OAuthError::InvalidClient(format!(
+                "OAuth Client 不匹配 ({err_code}: {err_desc})"
+            )));
+        }
         return Err(OAuthError::Protocol(format!(
             "Google OAuth 返回 HTTP {status} ({err_code}): {err_desc}"
         )));
@@ -1383,6 +1620,276 @@ pub async fn fetch_google_userinfo(
     })
 }
 
+// ==================== 5. Google Cloud Code / Antigravity 实时订阅等级与模型配额查询 ====================
+
+const CLOUDCODE_ENDPOINTS: &[&str] = &[
+    "https://daily-cloudcode-pa.sandbox.googleapis.com",
+    "https://cloudcode-pa.googleapis.com",
+];
+
+fn normalize_google_plan_tier(raw_id: Option<&str>, raw_name: Option<&str>) -> Option<(String, String)> {
+    let combined = format!(
+        "{} {}",
+        raw_id.unwrap_or(""),
+        raw_name.unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    if combined.trim().is_empty() {
+        return None;
+    }
+    if combined.contains("ultra") {
+        return Some(("ULTRA".to_string(), "Google AI Ultra".to_string()));
+    }
+    if combined.contains("pro") {
+        return Some(("PRO".to_string(), "Google AI Pro".to_string()));
+    }
+    if combined.contains("enterprise") {
+        return Some(("ENTERPRISE".to_string(), "Google Enterprise".to_string()));
+    }
+    if combined.contains("standard") || combined.contains("free") || combined.contains("legacy") {
+        return Some(("FREE".to_string(), "Google Free Tier".to_string()));
+    }
+    let clean = raw_id
+        .or(raw_name)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((clean.to_uppercase(), clean.to_string()))
+}
+
+/// 解析 loadCodeAssist 响应，提取 (plan_tier, plan_label, project_id)
+pub fn parse_cloudcode_load_assist(body: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return (None, None, None);
+    };
+    let paid = val.get("paidTier").and_then(Value::as_object);
+    let current = val.get("currentTier").and_then(Value::as_object);
+
+    let tier = paid
+        .and_then(|o| {
+            normalize_google_plan_tier(
+                o.get("id").and_then(Value::as_str),
+                o.get("name").and_then(Value::as_str),
+            )
+        })
+        .or_else(|| {
+            current.and_then(|o| {
+                normalize_google_plan_tier(
+                    o.get("id").and_then(Value::as_str),
+                    o.get("name").and_then(Value::as_str),
+                )
+            })
+        });
+
+    let project_id = match val.get("cloudaicompanionProject") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::Object(o)) => o
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    };
+
+    match tier {
+        Some((t, l)) => (Some(t), Some(l), project_id),
+        None => (None, None, project_id),
+    }
+}
+
+fn format_reset_countdown(reset_iso: &str, now_ts: i64) -> Option<String> {
+    let dt = DateTime::parse_from_rfc3339(reset_iso).ok()?;
+    let diff = dt.timestamp() - now_ts;
+    if diff <= 60 {
+        return Some("即将重置".to_string());
+    }
+    let hours = diff / 3600;
+    let mins = (diff % 3600) / 60;
+    if hours >= 24 {
+        let days = hours / 24;
+        Some(format!("{days}d{}h 重置", hours % 24))
+    } else if hours > 0 {
+        Some(format!("{hours}h{mins:02}m 重置"))
+    } else {
+        Some(format!("{mins}m 重置"))
+    }
+}
+
+fn tone_for_remaining_percent(pct: i32) -> String {
+    if pct <= 15 {
+        "critical".to_string()
+    } else if pct <= 35 {
+        "warn".to_string()
+    } else if pct >= 70 {
+        "ok".to_string()
+    } else {
+        "indigo".to_string()
+    }
+}
+
+/// 解析 fetchAvailableModels 响应，按核心模型族汇总最保守剩余配额与重置倒计时
+pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQuotaBucket> {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(models_obj) = val.get("models").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+
+    let mut groups: std::collections::BTreeMap<&'static str, (String, i32, Option<String>, Option<String>)> =
+        std::collections::BTreeMap::new();
+
+    for (model_id, meta) in models_obj {
+        let Some(qi) = meta.get("quotaInfo").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(frac) = qi.get("remainingFraction").and_then(Value::as_f64) else {
+            continue;
+        };
+        let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let reset_at = qi
+            .get("resetTime")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let reset_hint = reset_at
+            .as_deref()
+            .and_then(|iso| format_reset_countdown(iso, now_ts));
+
+        let lower = model_id.to_ascii_lowercase();
+        let display_lower = meta
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let combined = format!("{lower} {display_lower}");
+
+        let (group_key, default_label) = if combined.contains("claude") {
+            ("2_claude", "Claude 4.5")
+        } else if combined.contains("gemini") && combined.contains("pro") {
+            ("1_gemini_pro", "Gemini Pro")
+        } else if combined.contains("gemini") && combined.contains("flash") {
+            ("3_gemini_flash", "Gemini Flash")
+        } else {
+            continue;
+        };
+
+        groups
+            .entry(group_key)
+            .and_modify(|entry| {
+                if pct < entry.1 {
+                    entry.1 = pct;
+                    entry.2 = reset_at.clone();
+                    entry.3 = reset_hint.clone();
+                }
+            })
+            .or_insert_with(|| (default_label.to_string(), pct, reset_at, reset_hint));
+    }
+
+    groups
+        .into_iter()
+        .take(3)
+        .map(|(k, (label, pct, reset_at, reset_hint))| AccountQuotaBucket {
+            key: k.to_string(),
+            label,
+            remaining_percent: pct,
+            reset_at,
+            reset_hint,
+            tone: tone_for_remaining_percent(pct),
+        })
+        .collect()
+}
+
+/// 经由目标账号专属绑定节点查询 Google Cloud Code 实时订阅等级（ULTRA/PRO/FREE）与分模型剩余配额
+pub async fn fetch_antigravity_plan_and_quota(
+    connector: &UpstreamConnector,
+    relay_node: Option<&ProxyNode>,
+    landing_node: &ProxyNode,
+    settings: &IsolationSettings,
+    access_token: &str,
+) -> Option<AccountQuotaSnapshot> {
+    if access_token.trim().is_empty() {
+        return None;
+    }
+    let auth_header = format!("Bearer {}", access_token.trim());
+    let load_body = json!({
+        "metadata": {
+            "ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "GEMINI"
+        }
+    })
+    .to_string();
+
+    let mut plan_tier: Option<String> = None;
+    let mut plan_label: Option<String> = None;
+    let mut project_id: Option<String> = None;
+    let mut active_endpoint: Option<&str> = None;
+
+    for ep in CLOUDCODE_ENDPOINTS {
+        let url = format!("{ep}/v1internal:loadCodeAssist");
+        if let Ok((status, body)) = http_json_over_node(
+            connector,
+            relay_node,
+            landing_node,
+            settings,
+            "POST",
+            &url,
+            &[("Authorization", &auth_header)],
+            Some(("application/json", &load_body)),
+        )
+        .await
+        {
+            if (200..300).contains(&status) {
+                let (t, l, p) = parse_cloudcode_load_assist(&body);
+                plan_tier = t;
+                plan_label = l;
+                project_id = p;
+                active_endpoint = Some(ep);
+                break;
+            }
+        }
+    }
+
+    let mut buckets = Vec::new();
+    let models_ep = active_endpoint.unwrap_or(CLOUDCODE_ENDPOINTS[0]);
+    let models_url = format!("{models_ep}/v1internal:fetchAvailableModels");
+    let models_body = match project_id.as_deref() {
+        Some(pid) => json!({ "project": pid }).to_string(),
+        None => "{}".to_string(),
+    };
+    if let Ok((status, body)) = http_json_over_node(
+        connector,
+        relay_node,
+        landing_node,
+        settings,
+        "POST",
+        &models_url,
+        &[("Authorization", &auth_header)],
+        Some(("application/json", &models_body)),
+    )
+    .await
+    {
+        if (200..300).contains(&status) {
+            buckets = parse_cloudcode_available_models(&body, Utc::now().timestamp());
+        }
+    }
+
+    if plan_tier.is_none() && buckets.is_empty() {
+        return None;
+    }
+
+    Some(AccountQuotaSnapshot {
+        plan_tier,
+        plan_label,
+        buckets,
+        source: "cloudcode_live".to_string(),
+        fetched_at: Some(chrono::Local::now().fixed_offset()),
+        error: None,
+    })
+}
+
 /// 从粘贴的完整回调 URL 或裸授权码中提取 (code, state_opt)
 pub fn parse_manual_oauth_callback(input: &str) -> Result<(String, Option<String>), String> {
     let trimmed = input.trim();
@@ -1509,5 +2016,36 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
             .expect("exists");
         assert_eq!(read_back.refresh_token, bundle.refresh_token);
         assert_eq!(read_back.access_token, bundle.access_token);
+    }
+
+    #[test]
+    fn cloudcode_tier_and_model_quota_parser_extracts_ultra_pro_free_and_buckets() {
+        let load_ultra = r#"{"paidTier":{"id":"g1-ultra-tier","name":"Google AI Ultra"},"cloudaicompanionProject":"proj-123"}"#;
+        let (tier, label, proj) = parse_cloudcode_load_assist(load_ultra);
+        assert_eq!(tier.as_deref(), Some("ULTRA"));
+        assert_eq!(label.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(proj.as_deref(), Some("proj-123"));
+
+        let load_pro = r#"{"currentTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#;
+        assert_eq!(parse_cloudcode_load_assist(load_pro).0.as_deref(), Some("PRO"));
+
+        let load_free = r#"{"currentTier":{"id":"standard-tier"}}"#;
+        assert_eq!(parse_cloudcode_load_assist(load_free).0.as_deref(), Some("FREE"));
+
+        let now = 1_796_180_000i64;
+        let models_json = r#"{
+            "models": {
+                "gemini-3-pro-high": { "quotaInfo": { "remainingFraction": 0.86, "resetTime": "2026-12-02T06:00:00Z" } },
+                "claude-sonnet-4-5": { "quotaInfo": { "remainingFraction": 0.12, "resetTime": "2026-12-02T04:00:00Z" } }
+            }
+        }"#;
+        let buckets = parse_cloudcode_available_models(models_json, now);
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].label, "Gemini Pro");
+        assert_eq!(buckets[0].remaining_percent, 86);
+        assert_eq!(buckets[0].tone, "ok");
+        assert_eq!(buckets[1].label, "Claude 4.5");
+        assert_eq!(buckets[1].remaining_percent, 12);
+        assert_eq!(buckets[1].tone, "critical");
     }
 }

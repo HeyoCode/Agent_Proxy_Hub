@@ -5,15 +5,18 @@ import {
   AccountSecretsDto,
   AccountSwitchStep,
   OverviewResponse,
-  api
+  api,
+  formatCompactTokens
 } from '../api';
 import { CustomSelect, SelectOption } from './CustomSelect';
+import { TierBadge } from './TierBadge';
 import { maskEmail, maskIp } from '../privacy';
 
 interface Props {
   data: OverviewResponse;
   privacyMode?: boolean;
   onReload: () => Promise<void>;
+  onOpenSettings?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -43,12 +46,25 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   data,
   privacyMode = false,
   onReload,
+  onOpenSettings,
   onToast
 }) => {
   const accounts = data.accountPool?.accounts ?? [];
-  const activeEmailTop = data.accountPool?.activeEmail ?? accounts.find(a => a.isActive)?.email ?? null;
+  const activeAcctObj = accounts.find(a => a.isActive) ?? null;
+  const activeEmailTop = data.accountPool?.activeEmail ?? activeAcctObj?.email ?? null;
   const agySeat = data.seats.find(s => s.id === 'agy');
   const agyPort = agySeat?.localPort ?? 17893;
+  const agyQuotaTelemetry = data.quotaSummary?.activeAgents?.find(a => a.seatId === 'agy');
+
+  const tierDistribution = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of accounts) {
+      const t = (a.planTier || a.quota?.planTier || '').trim().toUpperCase();
+      if (!t) continue;
+      counts.set(t, (counts.get(t) ?? 0) + 1);
+    }
+    return Array.from(counts.entries());
+  }, [accounts]);
 
   const [autoRestart, setAutoRestart] = useState(true);
   const [resetUsageAnchor, setResetUsageAnchor] = useState(false);
@@ -97,6 +113,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   // 弹窗 3：编辑单账号备注与密码 / 辅邮 / 2FA 凭据
   const [editAccount, setEditAccount] = useState<AccountPublicDto | null>(null);
   const [editLabel, setEditLabel] = useState('');
+  const [editPlanTier, setEditPlanTier] = useState('');
   const [editPassword, setEditPassword] = useState('');
   const [editClearPassword, setEditClearPassword] = useState(false);
   const [editRecovery, setEditRecovery] = useState('');
@@ -104,18 +121,6 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const [editTotp, setEditTotp] = useState('');
   const [editClearTotp, setEditClearTotp] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
-
-  // 弹窗 4：OAuth Client 高级配置 & WebDAV 账号同步开关
-  const [cfgOpen, setCfgOpen] = useState(false);
-  const [cfgClientId, setCfgClientId] = useState(data.preferences?.agyOauthClientId ?? '');
-  const [cfgClientSecret, setCfgClientSecret] = useState('');
-  const [cfgSyncAccounts, setCfgSyncAccounts] = useState(Boolean(data.preferences?.webDavSyncAccounts));
-  const [savingCfg, setSavingCfg] = useState(false);
-
-  useEffect(() => {
-    setCfgClientId(data.preferences?.agyOauthClientId ?? '');
-    setCfgSyncAccounts(Boolean(data.preferences?.webDavSyncAccounts));
-  }, [data.preferences?.agyOauthClientId, data.preferences?.webDavSyncAccounts]);
 
   // 节点选项（专属出口选择器）
   const nodeOptions: SelectOption[] = useMemo(() => {
@@ -438,6 +443,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   function openEditModal(acct: AccountPublicDto) {
     setEditAccount(acct);
     setEditLabel(acct.label ?? '');
+    setEditPlanTier(acct.planTier ?? '');
     setEditPassword('');
     setEditClearPassword(false);
     setEditRecovery('');
@@ -453,6 +459,8 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     try {
       await api.updateAgyAccount(editAccount.id, {
         label: editLabel,
+        planTier: editPlanTier || undefined,
+        clearPlanTier: !editPlanTier ? true : undefined,
         accountPassword: editPassword ? editPassword : undefined,
         clearPassword: editClearPassword || undefined,
         recoveryEmail: editRecovery ? editRecovery : undefined,
@@ -471,27 +479,6 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     }
   }
 
-  async function handleSaveOAuthCfg(e: React.FormEvent) {
-    e.preventDefault();
-    if (savingCfg) return;
-    setSavingCfg(true);
-    try {
-      await api.updatePreferences({
-        agyOauthClientId: cfgClientId.trim(),
-        agyOauthClientSecret: cfgClientSecret.trim() ? cfgClientSecret.trim() : undefined,
-        webDavSyncAccounts: cfgSyncAccounts
-      });
-      setCfgClientSecret('');
-      setCfgOpen(false);
-      await onReload();
-      onToast('已加密保存 Antigravity OAuth 与账号同步设置');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '保存设置失败');
-    } finally {
-      setSavingCfg(false);
-    }
-  }
-
   return (
     <div className="agy-pool-root">
       {/* 顶部操作与切号策略条 */}
@@ -502,14 +489,29 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             <span className="agy-kpi-val">
               <span className="dot-live" />
               <span>{activeEmailTop ? maskEmail(activeEmailTop, privacyMode) : '未检测到或未入库'}</span>
+              <TierBadge tier={activeAcctObj?.planTier} provider="antigravity" size="sm" />
             </span>
           </div>
-          <div className="agy-kpi">
-            <span className="agy-kpi-label">凭证保险库</span>
-            <span className="agy-kpi-val" style={{ color: 'var(--accent-emerald-text)' }}>
-              DPAPI / AES 密文托管 · {accounts.length} 个
-            </span>
-          </div>
+          {tierDistribution.length > 0 ? (
+            <div className="agy-kpi">
+              <span className="agy-kpi-label">账号池订阅分布</span>
+              <span className="agy-kpi-val" style={{ gap: 5, flexWrap: 'wrap' }}>
+                {tierDistribution.map(([tier, cnt]) => (
+                  <span key={tier} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <TierBadge tier={tier} provider="antigravity" size="sm" />
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>×{cnt}</span>
+                  </span>
+                ))}
+              </span>
+            </div>
+          ) : (
+            <div className="agy-kpi">
+              <span className="agy-kpi-label">凭证保险库</span>
+              <span className="agy-kpi-val" style={{ color: 'var(--accent-emerald-text)' }}>
+                DPAPI / AES 密文托管 · {accounts.length} 个
+              </span>
+            </div>
+          )}
           <div className="agy-kpi">
             <span className="agy-kpi-label">OAuth / 刷 Token 路由</span>
             <span className="agy-kpi-val" style={{ color: 'var(--accent-indigo)' }}>
@@ -541,9 +543,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           >
             {refreshingAll ? '检活中...' : '↻ 全部检活'}
           </button>
-          <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setCfgOpen(true)}>
-            ⚙ OAuth 配置
-          </button>
+          {onOpenSettings && (
+            <button type="button" className="btn-pill btn-soft btn-sm" onClick={onOpenSettings}>
+              ⚙ 同步与设置
+            </button>
+          )}
         </div>
       </div>
 
@@ -645,11 +649,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             const isVaultOpen = openVaultId === acct.id;
             const isBusy = busyId === acct.id;
             const initial = (acct.email?.[0] || 'A').toUpperCase();
+            const buckets = acct.quota?.buckets ?? [];
+            const minRemainingPct = buckets.length > 0 ? Math.min(...buckets.map(b => b.remainingPercent)) : null;
+            const isLowQuota = minRemainingPct !== null && minRemainingPct <= 20;
+            const showActiveTelemetry = acct.isActive && agyQuotaTelemetry && (agyQuotaTelemetry.todayTokens > 0 || (agyQuotaTelemetry.todayRequests ?? 0) > 0);
 
             return (
               <div
                 key={acct.id}
-                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''}`}
+                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''} ${isLowQuota && acct.status !== 'revoked' ? 'is-low' : ''}`}
               >
                 <div className="agy-card-head">
                   <div className="agy-card-id">
@@ -660,8 +668,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       {initial}
                     </div>
                     <div style={{ minWidth: 0 }}>
-                      <div className="agy-email" title={maskEmail(acct.email, privacyMode)}>
-                        {maskEmail(acct.email, privacyMode)}
+                      <div className="agy-email-line">
+                        <div className="agy-email" title={maskEmail(acct.email, privacyMode)}>
+                          {maskEmail(acct.email, privacyMode)}
+                        </div>
+                        <TierBadge tier={acct.planTier || acct.quota?.planTier} provider={acct.platform} size="sm" />
                       </div>
                       <div className="agy-meta-row">
                         {acct.isActive && <span className="agy-pill emerald">● 当前使用中</span>}
@@ -672,8 +683,56 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       </div>
                     </div>
                   </div>
-                  <span className={`agy-pill ${expInfo.tone} mono`}>{expInfo.text}</span>
+                  <span className={`agy-pill ${isLowQuota && acct.status !== 'revoked' ? 'amber' : expInfo.tone} mono`}>
+                    {isLowQuota && acct.status !== 'revoked' ? '配额偏低' : expInfo.text}
+                  </span>
                 </div>
+
+                {/* 账号卡片实时配额与用量信息块 */}
+                {(buckets.length > 0 || showActiveTelemetry) && (
+                  <div className={`acc-quota-box ${isLowQuota ? 'is-warn' : ''}`}>
+                    <div className="acc-quota-head">
+                      <span style={isLowQuota ? { color: 'var(--accent-amber-text)', fontWeight: 600 } : undefined}>
+                        {isLowQuota
+                          ? '⚠ 部分模型配额偏低，建议留意切号'
+                          : (acct.quota?.planLabel || 'Antigravity 实时模型配额')}
+                      </span>
+                      {showActiveTelemetry && agyQuotaTelemetry && (
+                        <span className="mono">
+                          今日 {formatCompactTokens(agyQuotaTelemetry.todayTokens)} · {agyQuotaTelemetry.todayRequests ?? 0} 次
+                        </span>
+                      )}
+                    </div>
+                    {buckets.length > 0 ? (
+                      <div className="acc-quota-grid">
+                        {buckets.slice(0, 2).map(b => (
+                          <div key={b.key} className="q-metric">
+                            <div className="q-metric-top">
+                              <span className="q-name">{b.label}</span>
+                              <span className={`q-pct ${b.tone}`}>{b.remainingPercent}%</span>
+                            </div>
+                            <div className="q-track">
+                              <div className={`q-fill ${b.tone}`} style={{ width: `${Math.max(2, Math.min(100, b.remainingPercent))}%` }} />
+                            </div>
+                            <div className="q-sub">
+                              <span>{b.remainingPercent <= 15 ? '即将触顶' : b.remainingPercent >= 80 ? '配额充裕' : '正常可用'}</span>
+                              <span className="mono">{b.resetHint ?? '实时'}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      showActiveTelemetry && agyQuotaTelemetry && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }}>
+                          <span>本地会话免解密实测用量</span>
+                          <span className="mono" style={{ color: 'var(--accent-emerald-text)' }}>
+                            {agyQuotaTelemetry.todayCacheSavedUsd > 0 ? `缓存省 $${agyQuotaTelemetry.todayCacheSavedUsd.toFixed(2)}` : `估算 $${agyQuotaTelemetry.todayCostUsd.toFixed(2)}`}
+                          </span>
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
 
                 {/* 专属出口线路绑定 */}
                 <div className="agy-binding-row">
@@ -1016,7 +1075,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             </div>
 
             <div className="agy-security-note">
-              🔒 内置 32 字节 CSRF <code>state</code> 校验与 5 分钟自动超时回收；如提示缺少 OAuth Client 凭据，请先点顶部「⚙ OAuth 配置」填写并加密保存。
+              🔒 已自动适配本机 Antigravity 客户端，免手动配置任何密钥；内置 32 字节 CSRF <code>state</code> 校验与 5 分钟自动超时回收，换取的 Token 立即加密写入本地保险库。
             </div>
           </div>
         </div>
@@ -1142,15 +1201,30 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               </button>
             </div>
 
-            <div className="agy-field">
-              <label className="agy-field-label">账号备注</label>
-              <input
-                type="text"
-                className="nordic-input"
-                placeholder="如：主力 Pro 日区"
-                value={editLabel}
-                onChange={e => setEditLabel(e.target.value)}
-              />
+            <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: 10 }}>
+              <div className="agy-field">
+                <label className="agy-field-label">账号备注</label>
+                <input
+                  type="text"
+                  className="nordic-input"
+                  placeholder="如：主力 Pro 日区"
+                  value={editLabel}
+                  onChange={e => setEditLabel(e.target.value)}
+                />
+              </div>
+              <div className="agy-field">
+                <label className="agy-field-label">订阅套餐角标</label>
+                <select
+                  className="nordic-input"
+                  value={editPlanTier}
+                  onChange={e => setEditPlanTier(e.target.value)}
+                >
+                  <option value="">自动识别</option>
+                  <option value="ULTRA">★ ULTRA</option>
+                  <option value="PRO">PRO</option>
+                  <option value="FREE">FREE</option>
+                </select>
+              </div>
             </div>
 
             <div className="agy-field">
@@ -1225,67 +1299,6 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               </button>
               <button type="submit" className="btn-pill btn-primary btn-sm" disabled={savingEdit}>
                 {savingEdit ? '加密保存中...' : '加密保存档案'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* 弹窗 4：OAuth Client 高级配置 & WebDAV 账号同步 opt-in */}
-      {cfgOpen && (
-        <div className="agy-modal-backdrop" onClick={() => setCfgOpen(false)}>
-          <form className="agy-modal-card" onClick={e => e.stopPropagation()} onSubmit={handleSaveOAuthCfg}>
-            <div className="agy-modal-head">
-              <div>
-                <div className="agy-modal-title">Antigravity OAuth 客户端与同步安全配置</div>
-                <div className="agy-modal-sub">
-                  源码不硬编码任何私有 Secret；此处填写的 OAuth Client 凭据将经本地 DPAPI / AES-GCM 加密保存在 state.json。
-                </div>
-              </div>
-              <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setCfgOpen(false)}>
-                关闭
-              </button>
-            </div>
-
-            <div className="agy-field">
-              <label className="agy-field-label">OAuth Client ID</label>
-              <input
-                type="text"
-                className="nordic-input mono"
-                placeholder="xxxx.apps.googleusercontent.com"
-                value={cfgClientId}
-                onChange={e => setCfgClientId(e.target.value)}
-              />
-            </div>
-
-            <div className="agy-field">
-              <label className="agy-field-label">
-                OAuth Client Secret {data.preferences?.hasAgyOauthClientSecret ? '(已加密保存)' : ''}
-              </label>
-              <input
-                type="password"
-                className="nordic-input mono"
-                placeholder={data.preferences?.hasAgyOauthClientSecret ? '留空保持已保存的 Secret 不变' : '输入对应 Desktop OAuth Client Secret'}
-                value={cfgClientSecret}
-                onChange={e => setCfgClientSecret(e.target.value)}
-              />
-            </div>
-
-            <label className="agy-inline-switch">
-              <input
-                type="checkbox"
-                checked={cfgSyncAccounts}
-                onChange={e => setCfgSyncAccounts(e.target.checked)}
-              />
-              <span>允许 WebDAV 加密备份同步 AI 账号与密码/2FA 库（默认关闭）</span>
-            </label>
-
-            <div className="agy-modal-footer">
-              <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setCfgOpen(false)}>
-                取消
-              </button>
-              <button type="submit" className="btn-pill btn-primary btn-sm" disabled={savingCfg}>
-                {savingCfg ? '保存中...' : '保存配置'}
               </button>
             </div>
           </form>

@@ -4,11 +4,13 @@ use crate::coordinator::{build_effective_seats, HubCoordinator, OAuthSessionReco
 use crate::requests::*;
 use crate::server::open_url_in_default_browser;
 use aph_apps::{
-    build_google_oauth_authorize_url, decode_jwt_email_unverified, exchange_google_auth_code,
-    fetch_google_userinfo, generate_totp_now, normalize_totp_secret, parse_account_import_batch,
-    parse_manual_oauth_callback, read_local_antigravity_credential, refresh_google_access_token,
-    resolve_oauth_client_config, write_local_antigravity_credential, AntigravityTokenBundle,
-    OAuthClientConfig, OAuthError,
+    build_google_oauth_authorize_url, decode_jwt_email_unverified,
+    discover_local_antigravity_oauth_candidates, exchange_google_auth_code,
+    fetch_antigravity_plan_and_quota, fetch_google_userinfo, generate_totp_now,
+    normalize_totp_secret, parse_account_import_batch, parse_manual_oauth_callback,
+    read_local_antigravity_credential, refresh_google_access_token,
+    resolve_oauth_client_candidates, write_local_antigravity_credential, AntigravityTokenBundle,
+    OAuthClientConfig, OAuthError, OAuthTokenResponse,
 };
 use aph_core::{
     new_short_hex, utc_now_fixed, AccountSecretsDto, HubEventLogger, IsolationSettings,
@@ -40,25 +42,35 @@ fn err_json(status: StatusCode, msg: impl Into<String>) -> ApiResult {
     (status, Json(json!({ "message": msg.into() })))
 }
 
-fn resolve_oauth_cfg(coord: &HubCoordinator) -> Result<OAuthClientConfig, OAuthError> {
-    let (cid, csec) = {
+fn resolve_oauth_candidates(coord: &HubCoordinator) -> Result<Vec<OAuthClientConfig>, OAuthError> {
+    let (cid, csec, custom_exe) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let exe = d
+            .seats
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case("agy"))
+            .and_then(|s| s.custom_executable_path.clone());
         (
             d.preferences.agy_oauth_client_id.clone(),
             d.preferences.agy_oauth_client_secret.clone(),
+            exe,
         )
     };
-    let mut cfg = match resolve_oauth_client_config(cid.as_deref(), csec.as_deref()) {
+    let mut list = match resolve_oauth_client_candidates(
+        cid.as_deref(),
+        csec.as_deref(),
+        custom_exe.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             if let Ok(guard) = coord.oauth_endpoint_override.lock() {
                 if guard.is_some() {
-                    OAuthClientConfig {
+                    vec![OAuthClientConfig {
                         client_id: "test-client-id".to_string(),
                         client_secret: "test-client-secret".to_string(),
                         token_endpoint_override: None,
                         userinfo_endpoint_override: None,
-                    }
+                    }]
                 } else {
                     return Err(e);
                 }
@@ -69,14 +81,113 @@ fn resolve_oauth_cfg(coord: &HubCoordinator) -> Result<OAuthClientConfig, OAuthE
     };
     if let Ok(guard) = coord.oauth_endpoint_override.lock() {
         if let Some((ref tok_ep, ref ui_ep)) = *guard {
-            cfg.token_endpoint_override = Some(tok_ep.clone());
-            cfg.userinfo_endpoint_override = Some(ui_ep.clone());
+            for c in &mut list {
+                c.token_endpoint_override = Some(tok_ep.clone());
+                c.userinfo_endpoint_override = Some(ui_ep.clone());
+            }
         }
     }
-    Ok(cfg)
+    Ok(list)
+}
+
+fn resolve_oauth_cfg(coord: &HubCoordinator) -> Result<OAuthClientConfig, OAuthError> {
+    let list = resolve_oauth_candidates(coord)?;
+    Ok(list.into_iter().next().unwrap())
+}
+
+fn cache_verified_oauth_pair_if_auto(coord: &HubCoordinator, cfg: &OAuthClientConfig) {
+    if cfg.token_endpoint_override.is_some() {
+        return;
+    }
+    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+    let has_saved = d
+        .preferences
+        .agy_oauth_client_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && d.preferences
+            .agy_oauth_client_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    if !has_saved {
+        d.preferences.agy_oauth_client_id = Some(cfg.client_id.clone());
+        d.preferences.agy_oauth_client_secret = Some(cfg.client_secret.clone());
+        d.preferences.has_agy_oauth_client_secret = true;
+        let _ = coord.store.save(&d);
+    }
+}
+
+async fn refresh_token_auto_match(
+    coord: &HubCoordinator,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    candidates: &[OAuthClientConfig],
+    rt: &str,
+) -> Result<(OAuthTokenResponse, OAuthClientConfig), OAuthError> {
+    let mut last_err = OAuthError::ConfigMissing("未找到可用 OAuth 客户端配置".to_string());
+    for cfg in candidates {
+        match refresh_google_access_token(&coord.connector, relay, landing, iso, cfg, rt).await {
+            Ok(tok) => {
+                cache_verified_oauth_pair_if_auto(coord, cfg);
+                return Ok((tok, cfg.clone()));
+            }
+            Err(OAuthError::InvalidClient(msg)) => {
+                last_err = OAuthError::InvalidClient(msg);
+                continue;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Err(last_err)
+}
+
+async fn exchange_code_auto_match(
+    coord: &HubCoordinator,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    candidates: &[OAuthClientConfig],
+    code: &str,
+    redirect_uri: &str,
+) -> Result<(OAuthTokenResponse, OAuthClientConfig), OAuthError> {
+    let mut last_err = OAuthError::ConfigMissing("未找到可用 OAuth 客户端配置".to_string());
+    for cfg in candidates {
+        match exchange_google_auth_code(&coord.connector, relay, landing, iso, cfg, code, redirect_uri).await {
+            Ok(tok) => {
+                cache_verified_oauth_pair_if_auto(coord, cfg);
+                return Ok((tok, cfg.clone()));
+            }
+            Err(OAuthError::InvalidClient(msg)) => {
+                last_err = OAuthError::InvalidClient(msg);
+                continue;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Err(last_err)
 }
 
 /// 解析目标账号或 agy 席位使用的 (landing_node, relay_node, isolation)
+async fn best_effort_fetch_agy_quota(
+    coord: &HubCoordinator,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    access_token: Option<&str>,
+) -> Option<aph_core::AccountQuotaSnapshot> {
+    if coord
+        .oauth_endpoint_override
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some())
+    {
+        return None;
+    }
+    let tok = access_token.map(str::trim).filter(|s| !s.is_empty())?;
+    fetch_antigravity_plan_and_quota(&coord.connector, relay, landing, iso, tok).await
+}
+
 fn resolve_account_route(
     coord: &HubCoordinator,
     preferred_node_id: Option<&str>,
@@ -153,6 +264,16 @@ fn upsert_account_locked(
         if incoming.expiry_timestamp > 0 {
             a.expiry_timestamp = incoming.expiry_timestamp;
         }
+        if incoming
+            .plan_tier
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            a.plan_tier = incoming.plan_tier;
+        }
+        if incoming.quota.is_some() {
+            a.quota = incoming.quota;
+        }
         // 关键保护：重新导入 RT 或重新 OAuth 时保留已有密码/辅邮/2FA/绑定节点，仅在新值非空时覆盖
         if incoming
             .account_password
@@ -198,16 +319,39 @@ fn upsert_account_locked(
 // ==================== 1. 列出账号池 ====================
 
 pub async fn api_list_agy_accounts(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
-    let summary = {
+    let (summary, has_saved, custom_exe) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
-        coord.build_account_pool_summary(&d)
+        let saved = d
+            .preferences
+            .agy_oauth_client_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && d.preferences
+                .agy_oauth_client_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let exe = d
+            .seats
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case("agy"))
+            .and_then(|s| s.custom_executable_path.clone());
+        (coord.build_account_pool_summary(&d), saved, exe)
     };
-    let oauth_configured = resolve_oauth_cfg(&coord).is_ok();
+    let discovered = discover_local_antigravity_oauth_candidates(custom_exe.as_deref());
+    let oauth_configured = has_saved || discovered.is_some() || resolve_oauth_cfg(&coord).is_ok();
+    let oauth_source_label = if has_saved {
+        "已自动加密缓存本机/自定义授权配置".to_string()
+    } else if let Some(ref d) = discovered {
+        d.source_label.clone()
+    } else {
+        "未检测到本机 Antigravity 客户端".to_string()
+    };
     ok_json(json!({
         "totalCount": summary.total_count,
         "activeAccountId": summary.active_account_id,
         "activeEmail": summary.active_email,
         "oauthConfigured": oauth_configured,
+        "oauthSourceLabel": oauth_source_label,
         "accounts": summary.accounts,
     }))
 }
@@ -260,10 +404,10 @@ pub async fn api_import_agy_rt(
     }
 
     let skip_verify = req.skip_verify.unwrap_or(false);
-    let oauth_cfg = if skip_verify {
+    let oauth_candidates = if skip_verify {
         None
     } else {
-        match resolve_oauth_cfg(&coord) {
+        match resolve_oauth_candidates(&coord) {
             Ok(c) => Some(c),
             Err(e) => {
                 return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string());
@@ -306,18 +450,18 @@ pub async fn api_import_agy_rt(
         }
 
         let (email, display_name, access_token, id_token, expiry_ts, status, last_error) =
-            if let Some(ref cfg) = oauth_cfg {
-                match refresh_google_access_token(
-                    &coord.connector,
+            if let Some(ref candidates) = oauth_candidates {
+                match refresh_token_auto_match(
+                    &coord,
                     relay.as_ref(),
                     &landing,
                     &iso,
-                    cfg,
+                    candidates,
                     &rt,
                 )
                 .await
                 {
-                    Ok(tok) => {
+                    Ok((tok, cfg)) => {
                         let exp = Utc::now().timestamp() + tok.expires_in;
                         let jwt_hint = tok.id_token.as_deref().and_then(decode_jwt_email_unverified);
                         let ui = fetch_google_userinfo(
@@ -325,7 +469,7 @@ pub async fn api_import_agy_rt(
                             relay.as_ref(),
                             &landing,
                             &iso,
-                            cfg,
+                            &cfg,
                             &tok.access_token,
                         )
                         .await
@@ -392,6 +536,15 @@ pub async fn api_import_agy_rt(
             _ => None,
         };
 
+        let quota_snap = best_effort_fetch_agy_quota(
+            &coord,
+            relay.as_ref(),
+            &landing,
+            &iso,
+            access_token.as_deref(),
+        )
+        .await;
+
         let acct = ManagedAccount {
             id: format!("acct_{}", new_short_hex(8)),
             platform: "antigravity".to_string(),
@@ -399,6 +552,8 @@ pub async fn api_import_agy_rt(
             display_name,
             label: merged_label,
             source: "rt".to_string(),
+            plan_tier: quota_snap.as_ref().and_then(|q| q.plan_tier.clone()),
+            quota: quota_snap,
             refresh_token: Some(rt),
             access_token,
             id_token,
@@ -510,6 +665,23 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
             .and_then(|s| s.bound_node_id.clone())
     };
 
+    let quota_snap = if !bundle.access_token.trim().is_empty() {
+        if let Ok((landing, relay, iso)) = resolve_account_route(&coord, None) {
+            best_effort_fetch_agy_quota(
+                &coord,
+                relay.as_ref(),
+                &landing,
+                &iso,
+                Some(&bundle.access_token),
+            )
+            .await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let incoming = ManagedAccount {
         id: format!("acct_{}", new_short_hex(8)),
         platform: "antigravity".to_string(),
@@ -517,6 +689,8 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
         display_name,
         label: Some("本机捕获账号".to_string()),
         source: "local".to_string(),
+        plan_tier: quota_snap.as_ref().and_then(|q| q.plan_tier.clone()),
+        quota: quota_snap,
         refresh_token: Some(bundle.refresh_token),
         access_token: if bundle.access_token.is_empty() {
             None
@@ -629,6 +803,17 @@ pub async fn api_update_agy_account(
         };
     }
 
+    if req.clear_plan_tier.unwrap_or(false) {
+        acct.plan_tier = None;
+    } else if let Some(tier) = req.plan_tier {
+        let trimmed = tier.trim();
+        acct.plan_tier = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_uppercase())
+        };
+    }
+
     if req.clear_bound_node.unwrap_or(false) {
         acct.bound_node_id = None;
     } else if let Some(node_id) = req.bound_node_id {
@@ -701,7 +886,7 @@ pub async fn api_refresh_agy_account(
     State(coord): State<Arc<HubCoordinator>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult {
-    let oauth_cfg = match resolve_oauth_cfg(&coord) {
+    let oauth_candidates = match resolve_oauth_candidates(&coord) {
         Ok(c) => c,
         Err(e) => return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string()),
     };
@@ -722,8 +907,8 @@ pub async fn api_refresh_agy_account(
         Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
     };
 
-    match refresh_google_access_token(&coord.connector, relay.as_ref(), &landing, &iso, &oauth_cfg, &rt).await {
-        Ok(tok) => {
+    match refresh_token_auto_match(&coord, relay.as_ref(), &landing, &iso, &oauth_candidates, &rt).await {
+        Ok((tok, oauth_cfg)) => {
             let exp = Utc::now().timestamp() + tok.expires_in;
             let ui = fetch_google_userinfo(
                 &coord.connector,
@@ -735,6 +920,14 @@ pub async fn api_refresh_agy_account(
             )
             .await
             .ok();
+            let quota_snap = best_effort_fetch_agy_quota(
+                &coord,
+                relay.as_ref(),
+                &landing,
+                &iso,
+                Some(&tok.access_token),
+            )
+            .await;
             let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
             let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) else {
                 return err_json(StatusCode::NOT_FOUND, "账号已被删除");
@@ -744,6 +937,12 @@ pub async fn api_refresh_agy_account(
                 acct.id_token = tok.id_token;
             }
             acct.expiry_timestamp = exp;
+            if let Some(q) = quota_snap {
+                if q.plan_tier.is_some() {
+                    acct.plan_tier = q.plan_tier.clone();
+                }
+                acct.quota = Some(q);
+            }
             if let Some(u) = ui {
                 acct.email = u.email;
                 if u.display_name.is_some() {
@@ -846,12 +1045,12 @@ pub async fn api_switch_agy_account(
         }
     }
 
-    // Step 2: 经目标专属节点刷新 Access Token（若已有未过期 Token 且未配置 OAuth Client 则降级复用现有 Token）
+    // Step 2: 经目标专属节点刷新 Access Token（自动适配本机 Antigravity 授权组件；未发现时若已有 Token 则降级复用）
     let now_ts = Utc::now().timestamp();
-    let fresh_bundle = match resolve_oauth_cfg(&coord) {
-        Ok(cfg) => {
-            match refresh_google_access_token(&coord.connector, relay.as_ref(), &landing, &iso, &cfg, &rt).await {
-                Ok(tok) => {
+    let fresh_bundle = match resolve_oauth_candidates(&coord) {
+        Ok(candidates) => {
+            match refresh_token_auto_match(&coord, relay.as_ref(), &landing, &iso, &candidates, &rt).await {
+                Ok((tok, _cfg)) => {
                     let exp_ts = now_ts + tok.expires_in;
                     let expiry_rfc = (Utc::now() + ChronoDuration::seconds(tok.expires_in)).to_rfc3339();
                     target_acct.access_token = Some(tok.access_token.clone());
@@ -1136,15 +1335,15 @@ async fn complete_oauth_exchange(
     };
     let _ = expected_state;
 
-    let oauth_cfg = resolve_oauth_cfg(&coord).map_err(|e| e.to_string())?;
+    let oauth_candidates = resolve_oauth_candidates(&coord).map_err(|e| e.to_string())?;
     let (landing, relay, iso) = resolve_account_route(&coord, bound_node_id.as_deref())?;
 
-    let tok = exchange_google_auth_code(
-        &coord.connector,
+    let (tok, oauth_cfg) = exchange_code_auto_match(
+        &coord,
         relay.as_ref(),
         &landing,
         &iso,
-        &oauth_cfg,
+        &oauth_candidates,
         &code,
         &redirect_uri,
     )
@@ -1178,6 +1377,15 @@ async fn complete_oauth_exchange(
         .and_then(|u| u.display_name)
         .or_else(|| jwt_hint.and_then(|(_, n)| n));
 
+    let quota_snap = best_effort_fetch_agy_quota(
+        &coord,
+        relay.as_ref(),
+        &landing,
+        &iso,
+        Some(&tok.access_token),
+    )
+    .await;
+
     let incoming = ManagedAccount {
         id: format!("acct_{}", new_short_hex(8)),
         platform: "antigravity".to_string(),
@@ -1185,6 +1393,8 @@ async fn complete_oauth_exchange(
         display_name,
         label,
         source: "oauth".to_string(),
+        plan_tier: quota_snap.as_ref().and_then(|q| q.plan_tier.clone()),
+        quota: quota_snap,
         refresh_token: Some(rt),
         access_token: Some(tok.access_token),
         id_token: tok.id_token,

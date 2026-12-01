@@ -21,6 +21,7 @@ interface Props {
   privacyMode?: boolean;
   onReload: () => Promise<void>;
   onApplyTakeover?: (seatId: string, updatedSeat?: AppSeat, seatTakeovers?: SeatTakeoverStatus[]) => void;
+  onOpenSettings?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -31,6 +32,7 @@ export const AppsCliView: React.FC<Props> = ({
   privacyMode = false,
   onReload,
   onApplyTakeover,
+  onOpenSettings,
   onToast
 }) => {
   const [cliTab, setCliTab] = useState<'ps' | 'zsh' | 'ssh' | 'claude' | 'agy'>(data.os === 'mac' ? 'zsh' : 'ps');
@@ -338,6 +340,7 @@ export const AppsCliView: React.FC<Props> = ({
           data={data}
           privacyMode={privacyMode}
           onReload={onReload}
+          onOpenSettings={onOpenSettings}
           onToast={onToast}
         />
       ) : (

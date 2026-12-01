@@ -1,24 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import {
-  HubUiPreferences,
   IsolationSettings,
   NetworkAdapterInfo,
   SidecarEngineStatus,
-  StorageStatsDto,
-  api,
-  formatBytes
+  api
 } from '../api';
 import { RefreshSpinIcon } from '../components/Icons';
-import { maskGeneric, maskIp } from '../privacy';
-import { sendWindowCommand } from '../windowBridge';
+import { maskIp } from '../privacy';
 
 interface Props {
   privacyMode: boolean;
   onReloadOverview: () => Promise<void>;
+  onOpenSettings?: () => void;
   onToast: (msg: string) => void;
 }
 
-export const IsolationView: React.FC<Props> = React.memo(({ privacyMode, onReloadOverview, onToast }) => {
+export const IsolationView: React.FC<Props> = React.memo(({ privacyMode, onReloadOverview, onOpenSettings, onToast }) => {
   const [settings, setSettings] = useState<IsolationSettings | null>(null);
   const [adapters, setAdapters] = useState<NetworkAdapterInfo[]>([]);
   const [sidecar, setSidecar] = useState<SidecarEngineStatus | null>(null);
@@ -29,49 +26,12 @@ export const IsolationView: React.FC<Props> = React.memo(({ privacyMode, onReloa
   const [importSha256, setImportSha256] = useState('');
   const [importingSb, setImportingSb] = useState(false);
 
-  const [prefs, setPrefs] = useState<HubUiPreferences>({
-    closeAction: 'minimize_to_tray',
-    trayLeftClickAction: 'toggle_flyout',
-    miniCardEnabled: false
-  });
-  const [wdUrl, setWdUrl] = useState('');
-  const [wdUser, setWdUser] = useState('');
-  const [wdPass, setWdPass] = useState('');
-  const [wdPhrase, setWdPhrase] = useState('');
-  const [wdBusy, setWdBusy] = useState(false);
-  const [storageStats, setStorageStats] = useState<StorageStatsDto | null>(null);
-  const [cleaningStorage, setCleaningStorage] = useState(false);
-  const [ipqsKeyInput, setIpqsKeyInput] = useState('');
-  const [savingIpqs, setSavingIpqs] = useState(false);
-  const [ipApiIsKeyInput, setIpApiIsKeyInput] = useState('');
-  const [savingIpApiIs, setSavingIpApiIs] = useState(false);
-
   async function load() {
-    const [res, prefRes, stRes] = await Promise.all([
-      api.getIsolation(),
-      api.getPreferences(),
-      api.getMaintenanceStats()
-    ]);
+    const res = await api.getIsolation();
     setSettings(res.settings);
     setAdapters(res.adapters);
     if (res.sidecarEngine) setSidecar(res.sidecarEngine);
     setCustomPathInput(res.settings.customSingBoxPath ?? '');
-    setPrefs(prefRes);
-    setWdUrl(prefRes.webDavUrl ?? '');
-    setWdUser(prefRes.webDavUsername ?? '');
-    setStorageStats(stRes);
-  }
-
-  async function handleCleanupStorage() {
-    if (cleaningStorage) return;
-    setCleaningStorage(true);
-    try {
-      const res = await api.cleanupMaintenance();
-      setStorageStats(res.stats);
-      onToast(res.message);
-    } finally {
-      setCleaningStorage(false);
-    }
   }
 
   async function handleImportOfflineSingBox() {
@@ -90,81 +50,6 @@ export const IsolationView: React.FC<Props> = React.memo(({ privacyMode, onReloa
       onToast(err instanceof Error ? err.message : '离线导入 sing-box 失败');
     } finally {
       setImportingSb(false);
-    }
-  }
-
-  async function savePreferences(partial: Partial<HubUiPreferences>, tip: string) {
-    const updated = await api.updatePreferences(partial);
-    setPrefs(updated);
-    sendWindowCommand({ type: 'window:preferencesSync' });
-    await onReloadOverview();
-    onToast(tip);
-  }
-
-  async function handleSaveWebDavMeta() {
-    setWdBusy(true);
-    try {
-      const updated = await api.updatePreferences({
-        webDavUrl: wdUrl.trim(),
-        webDavUsername: wdUser.trim(),
-        ...(wdPass ? { webDavPassword: wdPass } : {}),
-        ...(wdPhrase ? { webDavSyncPassphrase: wdPhrase } : {})
-      });
-      setPrefs(updated);
-      setWdPass('');
-      setWdPhrase('');
-      onToast('已加密保存 WebDAV 同步凭据');
-    } finally {
-      setWdBusy(false);
-    }
-  }
-
-  async function handleTestWebDav() {
-    setWdBusy(true);
-    try {
-      const res = await api.testWebDav({
-        webDavUrl: wdUrl.trim() || undefined,
-        webDavUsername: wdUser.trim() || undefined,
-        webDavPassword: wdPass || undefined
-      });
-      onToast(res.message);
-    } finally {
-      setWdBusy(false);
-    }
-  }
-
-  async function handlePushWebDav() {
-    setWdBusy(true);
-    try {
-      const res = await api.pushWebDav({
-        webDavUrl: wdUrl.trim() || undefined,
-        webDavUsername: wdUser.trim() || undefined,
-        webDavPassword: wdPass || undefined,
-        passphrase: wdPhrase || undefined
-      });
-      if (res.lastWebDavSyncAt) {
-        setPrefs(p => ({ ...p, lastWebDavSyncAt: res.lastWebDavSyncAt }));
-      }
-      onToast(res.message);
-    } finally {
-      setWdBusy(false);
-    }
-  }
-
-  async function handlePullWebDav() {
-    setWdBusy(true);
-    try {
-      const res = await api.pullWebDav({
-        webDavUrl: wdUrl.trim() || undefined,
-        webDavUsername: wdUser.trim() || undefined,
-        webDavPassword: wdPass || undefined,
-        passphrase: wdPhrase || undefined
-      });
-      await load();
-      await onReloadOverview();
-      onToast(res.message);
-    } finally {
-      setWdBusy(false);
     }
   }
 
@@ -420,149 +305,6 @@ export const IsolationView: React.FC<Props> = React.memo(({ privacyMode, onReloa
             <span className="nordic-slider" />
           </label>
         </div>
-        <div className="soft-divider" />
-
-        <div style={{ padding: '14px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-          <div>
-            <div style={{ fontWeight: 600, fontSize: 13 }}>允许后台外网探测（自动更新与纯净度情报）</div>
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-              默认开启；关闭后进入零外联隐私模式，停止自动检查 GitHub 更新与外网 IP 纯净度查询（不影响本地代理转发与日志统计）
-            </div>
-          </div>
-          <label className="nordic-switch">
-            <input
-              type="checkbox"
-              checked={settings?.externalNetworkEnabled ?? true}
-              onChange={e => updateToggle({ externalNetworkEnabled: e.target.checked }, '后台外网探测总开关')}
-            />
-            <span className="nordic-slider" />
-          </label>
-        </div>
-        <div className="soft-divider" />
-
-        <div style={{ padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <div style={{ fontWeight: 600, fontSize: 12.5 }}>可选深度情报源：IPQualityScore (IPQS) API Key</div>
-            <span className={`pill-tag pill-tag--xs ${settings?.hasIpqsApiKey ? 'tag-emerald' : 'tag-neutral'}`}>
-              {settings?.hasIpqsApiKey ? '已 AES-GCM 加密配置' : '默认零 Key 公开源'}
-            </span>
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            留空默认使用 proxycheck.io + 阿里 DoH PTR + PeeringDB + RIPEstat 零 Key 多源交叉验证；填入自有 IPQS Key 可叠加 FraudScore 多源放大评分（密钥加密落盘、绝不明文回传）。
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              className="clean-input mono"
-              type="password"
-              style={{ height: 30, fontSize: 11.5 }}
-              placeholder={settings?.hasIpqsApiKey ? '已加密保存，重新输入可替换' : '输入 IPQS API Key（可选）'}
-              value={ipqsKeyInput}
-              onChange={e => setIpqsKeyInput(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn-pill btn-indigo btn-sm"
-              disabled={savingIpqs || !ipqsKeyInput.trim()}
-              onClick={async () => {
-                setSavingIpqs(true);
-                try {
-                  const res = await api.updateIsolation({ ipqsApiKey: ipqsKeyInput.trim() });
-                  setSettings(res.settings);
-                  setIpqsKeyInput('');
-                  await onReloadOverview();
-                  onToast('已加密保存 IPQS API Key，下次纯净度体检自动生效');
-                } finally {
-                  setSavingIpqs(false);
-                }
-              }}
-            >
-              保存
-            </button>
-            {settings?.hasIpqsApiKey && (
-              <button
-                type="button"
-                className="btn-pill btn-soft btn-sm"
-                disabled={savingIpqs}
-                onClick={async () => {
-                  setSavingIpqs(true);
-                  try {
-                    const res = await api.updateIsolation({ ipqsApiKey: '__CLEAR__' });
-                    setSettings(res.settings);
-                    await onReloadOverview();
-                    onToast('已清除 IPQS API Key，恢复免费公开源模式');
-                  } finally {
-                    setSavingIpqs(false);
-                  }
-                }}
-              >
-                清除
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="soft-divider" />
-
-        <div style={{ padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <div style={{ fontWeight: 600, fontSize: 12.5 }}>可选双 ISP 情报源：ipapi.is 完整版 API Key</div>
-            <span className={`pill-tag pill-tag--xs ${settings?.hasIpApiIsKey ? 'tag-emerald' : 'tag-neutral'}`}>
-              {settings?.hasIpApiIsKey ? '已 AES-GCM 加密配置' : '可选（免费注册 1000 次/日）'}
-            </span>
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            ipapi.is 免费无 Key 档已隐藏 ASN 类型与双 ISP 字段；填入免费注册的 Key 后可精确识别双 ISP 住宅与 abuser_score。
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              className="clean-input mono"
-              type="password"
-              style={{ height: 30, fontSize: 11.5 }}
-              placeholder={settings?.hasIpApiIsKey ? '已加密保存，重新输入可替换' : '输入 ipapi.is API Key（可选）'}
-              value={ipApiIsKeyInput}
-              onChange={e => setIpApiIsKeyInput(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn-pill btn-indigo btn-sm"
-              disabled={savingIpApiIs || !ipApiIsKeyInput.trim()}
-              onClick={async () => {
-                setSavingIpApiIs(true);
-                try {
-                  const res = await api.updateIsolation({ ipApiIsKey: ipApiIsKeyInput.trim() });
-                  setSettings(res.settings);
-                  setIpApiIsKeyInput('');
-                  await onReloadOverview();
-                  onToast('已加密保存 ipapi.is API Key，下次纯净度体检自动生效');
-                } finally {
-                  setSavingIpApiIs(false);
-                }
-              }}
-            >
-              保存
-            </button>
-            {settings?.hasIpApiIsKey && (
-              <button
-                type="button"
-                className="btn-pill btn-soft btn-sm"
-                disabled={savingIpApiIs}
-                onClick={async () => {
-                  setSavingIpApiIs(true);
-                  try {
-                    const res = await api.updateIsolation({ ipApiIsKey: '__CLEAR__' });
-                    setSettings(res.settings);
-                    await onReloadOverview();
-                    onToast('已清除 ipapi.is API Key');
-                  } finally {
-                    setSavingIpApiIs(false);
-                  }
-                }}
-              >
-                清除
-              </button>
-            )}
-          </div>
-        </div>
       </div>
 
       {/* L2 sing-box 现代高抗干扰协议扩展引擎卡片（跨两列展示） */}
@@ -678,155 +420,26 @@ export const IsolationView: React.FC<Props> = React.memo(({ privacyMode, onReloa
         )}
       </div>
 
-      {/* 桌面交互偏好与跨机器 WebDAV 加密同步卡片 */}
-      <div className="surface-card surface-card-pad" style={{ gridColumn: 'span 2' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
-          <div>
-            <div className="card-title-sm">桌面客户端交互偏好 &amp; WebDAV 跨机器加密同步</div>
-            <div className="card-subtitle-sm">
-              本地采用 PBKDF2-SHA256 + AES-256-GCM 加密后上传至您的私有 WebDAV 网盘，云端零明文存储节点密码与订阅地址
-            </div>
-          </div>
-          {prefs.lastWebDavSyncAt && (
-            <span className="pill-tag tag-emerald num">
-              最近同步：{new Date(prefs.lastWebDavSyncAt).toLocaleString('zh-CN', { hour12: false })}
-            </span>
-          )}
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: 18 }}>
-          <div style={{ background: 'var(--bg-subtle)', borderRadius: 12, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <strong style={{ fontSize: 12.5 }}>桌面窗口与悬浮监控偏好</strong>
-            <div>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>主窗口右上角「关闭」按钮行为</div>
-              <select
-                className="clean-input"
-                value={prefs.closeAction}
-                onChange={e => savePreferences({ closeAction: e.target.value as 'minimize_to_tray' | 'exit' }, '已更新窗口关闭行为')}
-              >
-                <option value="minimize_to_tray">最小化到系统托盘（保持后台代理常驻）</option>
-                <option value="exit">直接彻底退出程序</option>
-              </select>
-            </div>
-            <div>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>系统托盘图标「左键单击」动作</div>
-              <select
-                className="clean-input"
-                value={prefs.trayLeftClickAction}
-                onChange={e => savePreferences({ trayLeftClickAction: e.target.value as 'toggle_flyout' | 'show_main' | 'toggle_mini' }, '已更新托盘点击动作')}
-              >
-                <option value="toggle_flyout">呼出托盘快捷开关面板</option>
-                <option value="show_main">直接拉起主控制台窗口</option>
-                <option value="toggle_mini">切换置顶极简悬浮监控卡片</option>
-              </select>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
-              <span style={{ fontSize: 12 }}>置顶极简悬浮监控窗（Always-on-Top）</span>
-              <label className="nordic-switch">
-                <input
-                  type="checkbox"
-                  checked={prefs.miniCardEnabled}
-                  onChange={e => savePreferences({ miniCardEnabled: e.target.checked }, e.target.checked ? '已开启置顶悬浮监控窗' : '已关闭置顶悬浮监控窗')}
-                />
-                <span className="nordic-slider" />
-              </label>
-            </div>
-          </div>
-
-          <div style={{ background: 'var(--bg-subtle)', borderRadius: 12, padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <strong style={{ fontSize: 12.5 }}>WebDAV 零明文加密同步（坚果云 / Nextcloud / Alist）</strong>
-            <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 1fr', gap: 8 }}>
-              <input
-                className="clean-input mono"
-                placeholder="WebDAV 目录 URL（如 https://dav.jianguoyun.com/dav/）"
-                value={privacyMode && wdUrl ? maskGeneric(wdUrl, true) : wdUrl}
-                readOnly={privacyMode}
-                onChange={e => setWdUrl(e.target.value)}
-              />
-              <input
-                className="clean-input"
-                placeholder="WebDAV 用户名"
-                value={privacyMode && wdUser ? maskGeneric(wdUser, true) : wdUser}
-                readOnly={privacyMode}
-                onChange={e => setWdUser(e.target.value)}
-              />
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <input
-                type="password"
-                className="clean-input"
-                placeholder={prefs.hasWebDavPassword ? '已加密保存应用密码（留空沿用）' : 'WebDAV 应用密码'}
-                value={wdPass}
-                onChange={e => setWdPass(e.target.value)}
-              />
-              <input
-                type="password"
-                className="clean-input"
-                placeholder={prefs.hasSyncPassphrase ? '已设置 AES-GCM 主口令（留空沿用）' : '同步加密主口令（至少 4 位）'}
-                value={wdPhrase}
-                onChange={e => setWdPhrase(e.target.value)}
-              />
-            </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handleSaveWebDavMeta}>保存配置</button>
-              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handleTestWebDav}>测试连通</button>
-              <button type="button" className="btn-pill btn-indigo btn-sm" disabled={wdBusy} onClick={handlePushWebDav}>AES-GCM 加密上传</button>
-              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handlePullWebDav}>拉取解密恢复</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* 本地存储维护与 aph CLI 命令行自动化 */}
-      <div className="surface-card surface-card-pad" style={{ gridColumn: 'span 2' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
-          <div>
-            <div className="card-title-sm">本地存储维护 &amp; 独立命令行工具 (<span className="mono">aph</span>)</div>
-            <div className="card-subtitle-sm">
-              一键安全清理失效接管备份与临时缓存文件（绝对保留 <span className="mono">state.json / vault.key</span> 与多开数据），并通过 <span className="mono">aph</span> 脚本自动化控制本网关
-            </div>
-          </div>
-          <button
-            type="button"
-            className="btn-pill btn-indigo btn-sm"
-            disabled={cleaningStorage}
-            onClick={handleCleanupStorage}
-          >
-            {cleaningStorage ? '清理中...' : '安全清理失效备份与临时文件'}
+      {onOpenSettings && (
+        <div
+          className="surface-card surface-card-pad"
+          style={{
+            gridColumn: 'span 2',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            padding: '12px 18px'
+          }}
+        >
+          <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+            WebDAV 跨机加密同步、桌面窗口/托盘偏好、Antigravity 授权适配、风控情报 Key 与本地存储清理已集中至左侧独立「系统设置」页。
+          </span>
+          <button type="button" className="btn-pill btn-soft btn-sm" onClick={onOpenSettings}>
+            前往 ⚙ 系统设置 →
           </button>
         </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: 18 }}>
-          <div style={{ background: 'var(--bg-subtle)', borderRadius: 12, padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-              <span style={{ color: 'var(--text-muted)' }}>配置根目录</span>
-              <span className="mono" style={{ fontSize: 11 }}>{storageStats?.hubDir ?? '~/.agent-proxy-hub'}</span>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginTop: 4 }}>
-              <div>
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>总占用</div>
-                <div className="num" style={{ fontWeight: 700, fontSize: 13 }}>{formatBytes(storageStats?.totalBytes ?? 0)}</div>
-              </div>
-              <div>
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>备份文件</div>
-                <div className="num" style={{ fontWeight: 700, fontSize: 13 }}>{storageStats?.takeoverBackupCount ?? 0}</div>
-              </div>
-              <div>
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>临时残片</div>
-                <div className="num" style={{ fontWeight: 700, fontSize: 13 }}>{storageStats?.tempFileCount ?? 0}</div>
-              </div>
-              <div>
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>多开目录</div>
-                <div className="num" style={{ fontWeight: 700, fontSize: 13 }}>{storageStats?.profileCount ?? 0}</div>
-              </div>
-            </div>
-          </div>
-
-          <div className="code-surface" style={{ fontSize: 11.5, padding: '10px 14px' }}>
-            {`# aph 自动化命令行工具（支持 --json 输出，自动绕过外部系统代理）\naph status --json\naph bind cursor <nodeId> --fallback <backupNodeId>\naph takeover windsurf on && aph verify --all`}
-          </div>
-        </div>
-      </div>
+      )}
     </div>
   );
 });

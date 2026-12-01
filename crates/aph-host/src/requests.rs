@@ -386,6 +386,10 @@ pub struct AccountUpdateRequest {
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
+    pub plan_tier: Option<String>,
+    #[serde(default)]
+    pub clear_plan_tier: Option<bool>,
+    #[serde(default)]
     pub bound_node_id: Option<String>,
     #[serde(default)]
     pub clear_bound_node: Option<bool>,

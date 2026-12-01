@@ -156,6 +156,24 @@ export interface HubUiPreferences {
   seatSortMode?: 'frequency' | 'manual';
 }
 
+export interface AccountQuotaBucket {
+  key: string;
+  label: string;
+  remainingPercent: number;
+  resetAt?: string | null;
+  resetHint?: string | null;
+  tone: 'ok' | 'indigo' | 'warn' | 'critical' | string;
+}
+
+export interface AccountQuotaSnapshot {
+  planTier?: string | null;
+  planLabel?: string | null;
+  buckets: AccountQuotaBucket[];
+  source: string;
+  fetchedAt?: string | null;
+  error?: string | null;
+}
+
 export interface AccountPublicDto {
   id: string;
   platform: string;
@@ -163,6 +181,8 @@ export interface AccountPublicDto {
   displayName?: string | null;
   label?: string | null;
   source: 'oauth' | 'rt' | 'local' | string;
+  planTier?: string | null;
+  quota?: AccountQuotaSnapshot | null;
   boundNodeId?: string | null;
   status: 'active' | 'valid' | 'revoked' | 'unverified' | string;
   lastError?: string | null;
@@ -878,6 +898,7 @@ export const api = {
       activeAccountId?: string | null;
       activeEmail?: string | null;
       oauthConfigured: boolean;
+      oauthSourceLabel?: string;
       accounts: AccountPublicDto[];
     }>('/api/accounts/antigravity'),
   previewAgyImport: (rawText: string) =>
@@ -912,6 +933,8 @@ export const api = {
     }),
   updateAgyAccount: (id: string, body: {
     label?: string;
+    planTier?: string;
+    clearPlanTier?: boolean;
     boundNodeId?: string;
     clearBoundNode?: boolean;
     accountPassword?: string;
