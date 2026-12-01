@@ -33,6 +33,8 @@ export interface ProxyNode {
   enabled: boolean;
   status: 'online' | 'offline' | 'unverified';
   latencyMs?: number | null;
+  jitterMs?: number | null;
+  lossRatePct?: number | null;
   exitIp: string;
   ispSummary: string;
   aiReachability: string[];
@@ -103,6 +105,7 @@ export interface AppSeat {
   boundNodeId?: string | null;
   relayNodeId?: string | null;
   fallbackNodeId?: string | null;
+  devSplitNodeId?: string | null;
   enabled: boolean;
   killSwitchEnabled: boolean;
   allowSameGroupFailover: boolean;
@@ -330,6 +333,23 @@ export interface ProjectMetadataDto {
   cloneUrl: string;
   author: string;
   description: string;
+}
+
+export interface SeatRiskCheckItem {
+  key: string;
+  title: string;
+  status: 'ok' | 'warn' | 'critical';
+  summary: string;
+  detail: string;
+  advice: string;
+}
+
+export interface SeatRiskCheckResult {
+  seatId: string;
+  seatName: string;
+  overall: 'ok' | 'warn' | 'critical';
+  checkedAt: string;
+  checks: SeatRiskCheckItem[];
 }
 
 export interface OverviewResponse {
@@ -752,6 +772,7 @@ export const api = {
     boundNodeId?: string;
     relayNodeId?: string;
     fallbackNodeId?: string;
+    devSplitNodeId?: string;
     killSwitchEnabled?: boolean;
     expectedCountryCode?: string;
     customNoProxy?: string;
@@ -819,6 +840,8 @@ export const api = {
     ),
   verifySeatTunnel: (id: string) =>
     requestJson<TunnelVerificationResult>(`/api/seats/${id}/verify-tunnel`, { method: 'POST' }, 10500),
+  runSeatRiskCheck: (id: string) =>
+    requestJson<SeatRiskCheckResult>(`/api/seats/${id}/risk-check`, { method: 'POST' }, 15000),
   getIsolation: () =>
     requestJson<{
       settings: IsolationSettings;

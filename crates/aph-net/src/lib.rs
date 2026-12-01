@@ -20,9 +20,12 @@ pub use crypto::{
     ShadowsocksAeadStream,
 };
 pub use dns::{build_dns_query, parse_dns_response, CleanDnsResolver, LoopbackSecurityGuard};
-pub use health::{ExitProbeResult, NodeHealthChecker, SilentPatrolSummary};
+pub use health::{
+    record_stability_sample, ExitProbeResult, NodeHealthChecker, SeatAuditProbeReport,
+    SilentPatrolSummary,
+};
 pub use importer::{looks_like_clash_yaml, ProxyNodeImporter, SubscriptionFetchResult};
-pub use mixed_proxy::{rewrite_http_proxy_header, MixedProxyServer};
+pub use mixed_proxy::{is_dev_split_eligible_domain, rewrite_http_proxy_header, MixedProxyServer};
 pub use nic::PhysicalNicManager;
 pub use purity::{
     compute_timezone_mismatch_hint, is_private_or_loopback, NodePurityAnalyzer, PurityRawSignals,

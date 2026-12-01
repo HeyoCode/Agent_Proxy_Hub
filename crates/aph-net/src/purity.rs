@@ -166,6 +166,8 @@ pub struct PurityRawSignals {
     pub is_tor: bool,
     pub is_abuser: bool,
     pub abuser_score_ratio: f64,
+    pub spamhaus_listed: bool,
+    pub spamhaus_code: Option<String>,
     pub ipqs_fraud_score: Option<i32>,
     pub proxy_check_risk: Option<i32>,
     pub proxy_check_type: Option<String>,
@@ -257,9 +259,10 @@ impl NodePurityAnalyzer {
         }
 
         let http = &*SHARED_INTEL_HTTP;
-        let (pc_json, ptr_res, ipapi_json, ipqs_score) = tokio::join!(
+        let (pc_json, ptr_res, spamhaus_res, ipapi_json, ipqs_score) = tokio::join!(
             fetch_proxycheck(http, ip),
             lookup_ptr_via_doh(http, ip_addr),
+            lookup_spamhaus_zen_via_doh(http, ip_addr),
             async {
                 match ipapi_key {
                     Some(k) => fetch_ipapi_is(http, ip, k).await,
@@ -292,6 +295,11 @@ impl NodePurityAnalyzer {
             if let Some(s) = src {
                 signals.data_sources.push(s);
             }
+        }
+        if let Some((listed, code)) = spamhaus_res {
+            signals.spamhaus_listed = listed;
+            signals.spamhaus_code = code;
+            signals.data_sources.push("Spamhaus DNSBL".to_string());
         }
         if let Some(fs) = ipqs_score {
             signals.ipqs_fraud_score = Some(fs);
@@ -500,6 +508,15 @@ impl NodePurityAnalyzer {
         if s.is_abuser {
             free_penalty += 12;
             risk_flags.push("历史滥用标记".to_string());
+        }
+        if s.spamhaus_listed {
+            free_penalty += 12;
+            let tag = s
+                .spamhaus_code
+                .as_deref()
+                .map(|c| format!("Spamhaus 黑名单 ({c})"))
+                .unwrap_or_else(|| "Spamhaus 黑名单".to_string());
+            risk_flags.push(tag);
         }
         if s.is_proxy || s.is_vpn {
             free_penalty += 10;
@@ -893,6 +910,27 @@ impl NodePurityAnalyzer {
                 }
             }
 
+            if let Some(loss) = bound.loss_rate_pct {
+                if loss >= 20.0 {
+                    if level == "ok" {
+                        level = "warn";
+                    }
+                    reasons.push(format!(
+                        "近期验真丢包/超时率达 {loss:.0}%，晚高峰易断流触发风控重试，建议准备备用线路"
+                    ));
+                }
+            }
+            if let Some(jitter) = bound.jitter_ms {
+                if jitter >= 150 {
+                    if level == "ok" {
+                        level = "warn";
+                    }
+                    reasons.push(format!(
+                        "当前链路延迟抖动偏高 (±{jitter}ms)，长对话流式传输易中断"
+                    ));
+                }
+            }
+
             if seat.enabled {
                 let ip_key = bound.exit_ip.trim().to_lowercase();
                 if let Some(co_seats) = exit_ip_to_seats.get(&ip_key) {
@@ -1070,6 +1108,8 @@ fn copy_intel_fields(src: &PurityRawSignals, dst: &mut PurityRawSignals) {
     dst.is_tor = src.is_tor;
     dst.is_abuser = src.is_abuser;
     dst.abuser_score_ratio = src.abuser_score_ratio;
+    dst.spamhaus_listed = src.spamhaus_listed;
+    dst.spamhaus_code = src.spamhaus_code.clone();
     dst.ipqs_fraud_score = src.ipqs_fraud_score;
     dst.proxy_check_risk = src.proxy_check_risk;
     dst.proxy_check_type = src.proxy_check_type.clone();
@@ -1395,6 +1435,64 @@ async fn query_doh_ptr_endpoint(http: &Client, url: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 免费零 Key 查询 Spamhaus ZEN DNSBL（仅将真实 SBL/CSS/XBL/DROP 判为黑名单，绝不误伤家宽动态池 PBL 127.0.0.10-11 或公共解析器限流码 127.255.255.*）
+async fn lookup_spamhaus_zen_via_doh(
+    http: &Client,
+    ip: IpAddr,
+) -> Option<(bool, Option<String>)> {
+    let IpAddr::V4(v4) = ip else {
+        return None;
+    };
+    let b = v4.octets();
+    let qname = format!("{}.{}.{}.{}.zen.spamhaus.org", b[3], b[2], b[1], b[0]);
+    let url = format!("https://dns.google/resolve?name={qname}&type=A");
+    let resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        http.get(url).header(ACCEPT, "application/dns-json").send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root: Value = resp.json().await.ok()?;
+    let status = root.get("Status").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if status == 3 {
+        // NXDOMAIN：未在 Spamhaus 任何列表中命中
+        return Some((false, None));
+    }
+    let Some(answers) = root.get("Answer").and_then(|v| v.as_array()) else {
+        return None;
+    };
+    let mut codes = Vec::new();
+    for item in answers {
+        let Some(data) = get_str(item, "data") else {
+            continue;
+        };
+        let d = data.trim();
+        // 过滤公共解析器限流/策略拒绝返回码（127.255.255.252 / 254 / 255）
+        if d.starts_with("127.255.255.") {
+            return None;
+        }
+        match d {
+            "127.0.0.2" => codes.push("SBL"),
+            "127.0.0.3" => codes.push("CSS"),
+            "127.0.0.4" | "127.0.0.5" | "127.0.0.6" | "127.0.0.7" => codes.push("XBL"),
+            "127.0.0.9" => codes.push("DROP"),
+            // 127.0.0.10 / 127.0.0.11 为 PBL 家宽动态池，属于正常 ISP 特征，不计为黑名单
+            _ => {}
+        }
+    }
+    if codes.is_empty() {
+        Some((false, None))
+    } else {
+        codes.sort_unstable();
+        codes.dedup();
+        Some((true, Some(codes.join("+"))))
+    }
 }
 
 async fn fetch_ipqs_fraud_score(http: &Client, api_key: &str, ip: &str) -> Option<i32> {

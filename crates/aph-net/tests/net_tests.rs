@@ -324,7 +324,47 @@ fn sidecar_schema_and_zip_slip_guard() {
     assert_eq!(ports.get("wg1"), Some(&18020));
     let v: serde_json::Value = serde_json::from_str(&json_112).unwrap();
     assert!(v.get("endpoints").is_some(), "1.12+ WireGuard 应置于 endpoints");
-    assert_eq!(v["dns"]["servers"][0]["type"], "udp");
+    assert_eq!(v["dns"]["servers"][0]["type"], "https", "节点域名解析必须走加密 DoH");
+
+    // SS-2022 + multiplex 节点必须自动路由至 sing-box Sidecar 并透传 h2mux/padding
+    let mut ss_extra = HashMap::new();
+    ss_extra.insert("multiplex".to_string(), "true".to_string());
+    ss_extra.insert("mux_protocol".to_string(), "h2mux".to_string());
+    ss_extra.insert("mux_padding".to_string(), "true".to_string());
+    let ss2022 = ProxyNode {
+        id: "ss2022".to_string(),
+        name: "美西家宽 SS2022".to_string(),
+        protocol: ProxyProtocol::SHADOWSOCKS,
+        host: "us-res.example.com".to_string(),
+        port: 443,
+        method: Some("2022-blake3-aes-128-gcm".to_string()),
+        password: Some("BASE64_KEY_16B==".to_string()),
+        extra: Some(ss_extra),
+        ..ProxyNode::default()
+    };
+    assert!(ss2022.requires_sidecar_engine(), "SS-2022 必须自动路由至 sing-box Sidecar");
+    let (ss_json, ss_ports) = build_bridge_config_json(
+        &[ss2022],
+        Some("Ethernet"),
+        &IsolationSettings::default(),
+        18030,
+        None,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(ss_ports.get("ss2022"), Some(&18030));
+    let sv: serde_json::Value = serde_json::from_str(&ss_json).unwrap();
+    let ss_out = sv["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["type"] == "shadowsocks")
+        .expect("应生成 shadowsocks 出站");
+    assert_eq!(ss_out["method"], "2022-blake3-aes-128-gcm");
+    assert_eq!(ss_out["multiplex"]["enabled"], true);
+    assert_eq!(ss_out["multiplex"]["protocol"], "h2mux");
+    assert_eq!(ss_out["multiplex"]["padding"], true);
 
     // 构造恶意 Zip-Slip 压缩包，必须被严格拒绝
     let dir = TempDir::new().unwrap();
@@ -437,4 +477,20 @@ async fn mixed_proxy_server_loopback_forwarding_and_killswitch() {
     assert!(ks_snap.kill_switch_blocked_count >= 1);
 
     proxy.shutdown();
+}
+
+#[test]
+fn dev_split_domain_matching_locks_ai_and_splits_dev_resources() {
+    assert!(is_dev_split_eligible_domain("github.com"));
+    assert!(is_dev_split_eligible_domain("objects.githubusercontent.com"));
+    assert!(is_dev_split_eligible_domain("registry.npmjs.org"));
+    assert!(is_dev_split_eligible_domain("crates.io"));
+    assert!(is_dev_split_eligible_domain("marketplace.visualstudio.com"));
+    assert!(!is_dev_split_eligible_domain("api.openai.com"));
+    assert!(!is_dev_split_eligible_domain("chatgpt.com"));
+    assert!(!is_dev_split_eligible_domain("api.anthropic.com"));
+    assert!(!is_dev_split_eligible_domain("claude.ai"));
+    assert!(!is_dev_split_eligible_domain("challenges.cloudflare.com"));
+    assert!(!is_dev_split_eligible_domain("evilgithub.com"));
+    assert!(!is_dev_split_eligible_domain("8.8.8.8"));
 }

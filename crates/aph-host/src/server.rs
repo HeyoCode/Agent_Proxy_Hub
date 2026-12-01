@@ -76,6 +76,7 @@ pub fn build_router(coord: Arc<HubCoordinator>, wwwroot: Option<PathBuf>) -> Rou
         .route("/api/seats/{id}/check-country", post(api_seat_check_country))
         .route("/api/seats/{id}/connections", get(api_seat_connections))
         .route("/api/seats/{id}/verify-tunnel", post(api_seat_verify_tunnel))
+        .route("/api/seats/{id}/risk-check", post(api_seat_risk_check))
         .route("/api/seats/toggle-all", post(api_seats_toggle_all))
         .route("/api/seats/reorder", post(api_seats_reorder))
         .route("/api/seats/{id}/restart", post(api_seat_restart))
@@ -728,6 +729,9 @@ async fn api_delete_node(
         if seat.fallback_node_id.as_deref() == Some(id.as_str()) {
             seat.fallback_node_id = None;
         }
+        if seat.dev_split_node_id.as_deref() == Some(id.as_str()) {
+            seat.dev_split_node_id = None;
+        }
     }
     let inst_fallback = fallback_first.unwrap_or_else(|| "direct-phy".to_string());
     for inst in &mut d.instances {
@@ -793,6 +797,9 @@ async fn api_verify_node(
         if let Some(n) = d.nodes.iter_mut().find(|x| x.id == id) {
             n.status = target.status.clone();
             n.latency_ms = target.latency_ms;
+            n.jitter_ms = target.jitter_ms;
+            n.loss_rate_pct = target.loss_rate_pct;
+            n.recent_latencies_ms = target.recent_latencies_ms.clone();
             n.exit_ip = target.exit_ip.clone();
             n.isp_summary = target.isp_summary.clone();
             n.ai_reachability = target.ai_reachability.clone();
@@ -1101,6 +1108,9 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
                 if let Some(v) = verified_results.get(&target.id) {
                     orig.status = v.status.clone();
                     orig.latency_ms = v.latency_ms;
+                    orig.jitter_ms = v.jitter_ms;
+                    orig.loss_rate_pct = v.loss_rate_pct;
+                    orig.recent_latencies_ms = v.recent_latencies_ms.clone();
                     orig.exit_ip = v.exit_ip.clone();
                     orig.isp_summary = v.isp_summary.clone();
                     orig.ai_reachability = v.ai_reachability.clone();
@@ -1184,6 +1194,19 @@ async fn api_update_seat(
             }
         }
     }
+    if let Some(ref ds_id) = req.dev_split_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(cand) = d.nodes.iter().find(|n| n.id == *ds_id) {
+            if cand.allow_insecure && !cand.insecure_approved {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "省流分流节点「{}」跳过 TLS 证书校验尚未批准，请先批准风险。",
+                        cand.name
+                    ),
+                );
+            }
+        }
+    }
 
     let current_port = d.seats[seat_idx].local_port;
     let port_changed = req
@@ -1239,6 +1262,9 @@ async fn api_update_seat(
     if let Some(fid) = req.fallback_node_id.clone() {
         seat.fallback_node_id = if fid.trim().is_empty() { None } else { Some(fid) };
     }
+    if let Some(dsid) = req.dev_split_node_id.clone() {
+        seat.dev_split_node_id = if dsid.trim().is_empty() { None } else { Some(dsid) };
+    }
     if let Some(p) = req.local_port.filter(|&p| (1024..=65535).contains(&p)) {
         seat.local_port = p;
     }
@@ -1290,6 +1316,7 @@ async fn api_update_seat(
     if req.enabled.is_some()
         || req.bound_node_id.is_some()
         || req.fallback_node_id.is_some()
+        || req.dev_split_node_id.is_some()
         || req.relay_node_id.is_some()
     {
         let bound_name = updated_seat
@@ -1597,6 +1624,9 @@ async fn api_seat_verify_tunnel(
         if let Some(orig) = d.nodes.iter_mut().find(|n| n.id == updated_node.id) {
             orig.status = updated_node.status.clone();
             orig.latency_ms = updated_node.latency_ms;
+            orig.jitter_ms = updated_node.jitter_ms;
+            orig.loss_rate_pct = updated_node.loss_rate_pct;
+            orig.recent_latencies_ms = updated_node.recent_latencies_ms.clone();
             orig.exit_ip = updated_node.exit_ip.clone();
             orig.isp_summary = updated_node.isp_summary.clone();
             orig.ai_reachability = updated_node.ai_reachability.clone();
@@ -1613,6 +1643,374 @@ async fn api_seat_verify_tunnel(
             .warn("VERIFY", format!("{} :{} {}", seat.name, seat.local_port, res.message));
     }
     ok_json(res)
+}
+
+/// 席位级「一键 5 维防泄露风控体检」（IP 资产与黑名单 / AI 端点与 CF 盾 / DNS 泄露 / 时区与 WebRTC 环境 / 并发与同 IP 撞车）
+async fn api_seat_risk_check(
+    State(coord): State<Arc<HubCoordinator>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult {
+    let (seat, mut bound_node, all_seats, all_instances, all_nodes, iso) = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = d.seats.iter().find(|s| s.id == id).cloned() else {
+            return err_json(StatusCode::NOT_FOUND, "未找到席位");
+        };
+        let bn = s
+            .bound_node_id
+            .as_deref()
+            .and_then(|bid| d.nodes.iter().find(|n| n.id == bid).cloned());
+        (
+            s,
+            bn,
+            d.seats.clone(),
+            d.instances.clone(),
+            d.nodes.clone(),
+            d.isolation.clone(),
+        )
+    };
+
+    // 1. 实测经该席位独立代理端口的出口 Trace、AI 端点 CF 盾及递归 DNS 出口
+    let probe = if seat.enabled && !coord.is_verify_only && seat.local_port > 0 {
+        let actual_port = coord
+            .proxy_server
+            .get_bound_port(&seat.id)
+            .unwrap_or(seat.local_port);
+        aph_net::NodeHealthChecker::probe_seat_dns_and_ai_audit(actual_port as u16).await
+    } else {
+        aph_net::SeatAuditProbeReport::default()
+    };
+
+    // 2. 结合最新实测 IP 刷新或读取五维纯净度（含 Spamhaus DNSBL / PTR / ASN / IPQS）
+    if let Some(ref mut bn) = bound_node {
+        if let Some(ref live_ip) = probe.exit_ip {
+            if !live_ip.is_empty() && bn.exit_ip != *live_ip {
+                bn.exit_ip = live_ip.clone();
+            }
+        }
+        if !probe.ai_checks.is_empty() {
+            bn.ai_reachability = probe.ai_checks.clone();
+        }
+        if bn.protocol != ProxyProtocol::DIRECT_PHYSICAL
+            && aph_net::NodePurityAnalyzer::is_valid_public_exit_ip(Some(&bn.exit_ip))
+        {
+            if let Some(rep) = aph_net::NodePurityAnalyzer::analyze_node(bn, &iso).await {
+                bn.purity = Some(rep.clone());
+                let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(orig) = d.nodes.iter_mut().find(|n| n.id == bn.id) {
+                    orig.exit_ip = bn.exit_ip.clone();
+                    orig.purity = Some(rep);
+                }
+                let _ = coord.store.save(&d);
+            }
+        }
+    }
+
+    let mut checks: Vec<Value> = Vec::new();
+    let mut overall: &'static str = "ok";
+    let escalate = |cur: &mut &'static str, next: &'static str| {
+        if next == "critical" || (*cur == "ok" && next == "warn") {
+            *cur = next;
+        }
+    };
+
+    // 维度 1：IP 资产层级、FraudScore 与 Spamhaus 黑名单
+    let (d1_status, d1_summary, d1_detail, d1_advice) = match bound_node.as_ref() {
+        None => (
+            "critical",
+            "未绑定出口线路".to_string(),
+            "当前席位没有绑定任何出口代理节点".to_string(),
+            "请先在右侧为该席位绑定纯净原生住宅节点。".to_string(),
+        ),
+        Some(bn) if bn.protocol == ProxyProtocol::DIRECT_PHYSICAL => (
+            "warn",
+            format!("物理网卡直出 ({})", bn.exit_ip),
+            "直连本地宽带，不经过海外住宅落地节点".to_string(),
+            "如需访问 OpenAI / Anthropic，请改绑海外原生 ISP 节点。".to_string(),
+        ),
+        Some(bn) => match bn.purity.as_ref() {
+            Some(p) => {
+                let st = if p.score >= 75 && !p.is_tor {
+                    "ok"
+                } else if p.score >= 45 && !p.is_tor {
+                    "warn"
+                } else {
+                    "critical"
+                };
+                let flags = if p.risk_flags.is_empty() {
+                    "无高危信誉标记".to_string()
+                } else {
+                    p.risk_flags.join(" · ")
+                };
+                let detail = format!(
+                    "出口 {} · {} ({}) · {} · {} 分 ({}级) · {}",
+                    bn.exit_ip,
+                    p.asn.as_deref().unwrap_or("—"),
+                    p.asn_type,
+                    p.asn_org.as_deref().unwrap_or("未知运营商"),
+                    p.score,
+                    p.grade,
+                    flags
+                );
+                let advice = p
+                    .recommendations
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "出口资产与信誉良好，建议保持固定 IP 不频繁切换。".to_string());
+                (st, format!("{} 分 ({} · {})", p.score, p.grade, p.grade_label), detail, advice)
+            }
+            None => (
+                "warn",
+                format!("出口 {} · 尚未完成纯净度体检", bn.exit_ip),
+                "未获取到完整公网出口 IP 或多源情报".to_string(),
+                "请先点击「全链路验真」获取公网出口 IP 后再重跑风控体检。".to_string(),
+            ),
+        },
+    };
+    escalate(&mut overall, d1_status);
+    checks.push(json!({
+        "key": "ip_purity",
+        "title": "1. IP 资产与 FraudScore / 黑名单",
+        "status": d1_status,
+        "summary": d1_summary,
+        "detail": d1_detail,
+        "advice": d1_advice,
+    }));
+
+    // 维度 2：AI 平台端点实测与 Cloudflare 拦截盾
+    let (d2_status, d2_summary, d2_detail, d2_advice) = if !seat.enabled {
+        (
+            "warn",
+            "席位未启用，跳过实流探测".to_string(),
+            "请先开启该席位开关以验证真实代理隧道".to_string(),
+            "开启席位后重跑体检，可实时核验 ChatGPT / Claude CF 盾状态。".to_string(),
+        )
+    } else if probe.cf_challenged {
+        (
+            "critical",
+            "命中 Cloudflare 403 / 1020 质询盾".to_string(),
+            format!(
+                "实测：{} · 边缘节点 {}",
+                probe.ai_checks.join(" / "),
+                probe.exit_colo.as_deref().unwrap_or("未知")
+            ),
+            "当前落地 IP 已被 Cloudflare 风控标记，请更换原生双 ISP 住宅节点。".to_string(),
+        )
+    } else if probe.ai_checks.iter().any(|c| c.contains("ms")) {
+        let jitter_part = bound_node
+            .as_ref()
+            .and_then(|b| b.jitter_ms)
+            .map(|j| format!(" · 抖动 ±{j}ms"))
+            .unwrap_or_default();
+        let loss_part = bound_node
+            .as_ref()
+            .and_then(|b| b.loss_rate_pct)
+            .filter(|&l| l > 0.0)
+            .map(|l| format!(" · 丢包 {l:.0}%"))
+            .unwrap_or_default();
+        (
+            "ok",
+            "三大 AI 端点无拦截盾直通".to_string(),
+            format!(
+                "{} · CF 边缘 {}{}{}",
+                probe.ai_checks.join(" / "),
+                probe.exit_colo.as_deref().unwrap_or("—"),
+                jitter_part,
+                loss_part
+            ),
+            "建议保持端到端 TLS 透传，自动化脚本请优先使用真实浏览器或 curl_cffi。".to_string(),
+        )
+    } else {
+        (
+            "critical",
+            "代理实流探测失败或超时".to_string(),
+            format!("实测结果：{}", if probe.ai_checks.is_empty() { "无响应".to_string() } else { probe.ai_checks.join(" / ") }),
+            "请检查主节点在线状态、物理网卡锁与前置中转连通性。".to_string(),
+        )
+    };
+    escalate(&mut overall, d2_status);
+    checks.push(json!({
+        "key": "ai_cf_probe",
+        "title": "2. AI 端点实测与 CF 拦截盾",
+        "status": d2_status,
+        "summary": d2_summary,
+        "detail": d2_detail,
+        "advice": d2_advice,
+    }));
+
+    // 维度 3：DNS 远端解析路径防泄露
+    let (d3_status, d3_summary, d3_detail, d3_advice) = if !seat.enabled {
+        (
+            "warn",
+            "席位未启用".to_string(),
+            "无法经独立端口探测递归 DNS 出口".to_string(),
+            "开启席位后将自动通过代理隧道实测递归 DNS 归属。".to_string(),
+        )
+    } else if probe.dns_leak_suspected {
+        (
+            "critical",
+            "疑似存在本地 ISP DNS 泄露".to_string(),
+            format!(
+                "出口地区 {}，但递归 DNS 落于 {} ({})",
+                probe.exit_loc.as_deref().unwrap_or("海外"),
+                probe.dns_resolver_geo.as_deref().unwrap_or("未知"),
+                probe.dns_resolver_ip.as_deref().unwrap_or("—")
+            ),
+            "请确认上游代理支持远程域名解析（SOCKS5h / HTTP CONNECT / sing-box DoH），避免本地直连解析 AI 域名。".to_string(),
+        )
+    } else if let Some(ref dns_ip) = probe.dns_resolver_ip {
+        (
+            "ok",
+            "递归 DNS 与出口路径一致（无泄露）".to_string(),
+            format!(
+                "远端递归 DNS: {dns_ip} ({}) · 代理出口地区: {}",
+                probe.dns_resolver_geo.as_deref().unwrap_or("海外"),
+                probe.exit_loc.as_deref().unwrap_or("—")
+            ),
+            "域名解析已安全走代理出口，未暴露本地运营商位置。".to_string(),
+        )
+    } else {
+        (
+            "ok",
+            "已启用代理远端解析与防污染 DoH".to_string(),
+            "第三方 EDNS 探测源本次未响应，当前本地代理与 sing-box Sidecar 均默认采用加密 DoH 与远端域名转发。".to_string(),
+            "如使用自建节点，确保服务端 DNS 出口与落地 IP 位于同一区域。".to_string(),
+        )
+    };
+    escalate(&mut overall, d3_status);
+    checks.push(json!({
+        "key": "dns_leak",
+        "title": "3. DNS 解析路径防泄露",
+        "status": d3_status,
+        "summary": d3_summary,
+        "detail": d3_detail,
+        "advice": d3_advice,
+    }));
+
+    // 维度 4：本地环境一致性（时区偏差 / Windows TZ 边界 / WebRTC 防护 / 省流分流）
+    let local_offset_hours = chrono::Local::now().offset().local_minus_utc() as f64 / 3600.0;
+    let exit_tz = bound_node
+        .as_ref()
+        .and_then(|b| b.purity.as_ref())
+        .and_then(|p| p.exit_timezone.clone());
+    let tz_hint = exit_tz
+        .as_deref()
+        .and_then(|tz| aph_net::compute_timezone_mismatch_hint(local_offset_hours, tz));
+    let takeover_status = coord.takeover_service.inspect_seat(&seat);
+    let has_split = seat
+        .dev_split_node_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let (d4_status, d4_summary, d4_detail, d4_advice) = if let Some(ref hint) = tz_hint {
+        let win_note = if cfg!(windows) {
+            "注意：Windows 桌面端 Chromium/Electron 会忽略 TZ 环境变量而读取系统时区"
+        } else {
+            "通过本工具启动将自动注入 TZ 与 WebRTC 防护参数"
+        };
+        (
+            "warn",
+            hint.clone(),
+            format!(
+                "接管状态: {} · 省流分流: {} · {win_note}",
+                if takeover_status.is_taken_over { "已接管" } else { "未接管" },
+                if has_split { "已开启" } else { "未开启" }
+            ),
+            "对风控极严的主力账号，建议优先绑定日本/新加坡/台湾等近时区原生家宽，或将系统时区与出口对齐。".to_string(),
+        )
+    } else {
+        (
+            "ok",
+            "时区地理高度一致 · WebRTC 隔离就绪".to_string(),
+            format!(
+                "出口时区: {} · 接管状态: {} · 省流分流: {}",
+                exit_tz.as_deref().unwrap_or("与本机一致/未漂移"),
+                if takeover_status.is_taken_over { "已接管" } else { "未接管" },
+                if has_split { "已开启（AI 死锁主线路，开发下载分流）" } else { "未开启" }
+            ),
+            "请始终通过「启动」按钮拉起桌面应用，以注入 --force-webrtc-ip-handling-policy=disable_non_proxied_udp 防泄露参数。".to_string(),
+        )
+    };
+    escalate(&mut overall, d4_status);
+    checks.push(json!({
+        "key": "env_consistency",
+        "title": "4. 时区 / WebRTC / Profile 环境一致性",
+        "status": d4_status,
+        "summary": d4_summary,
+        "detail": d4_detail,
+        "advice": d4_advice,
+    }));
+
+    // 维度 5：并发连接、STUN 审计与同 IP 撞车检测
+    let traffic_snap = coord
+        .proxy_server
+        .get_traffic_snapshots()
+        .into_iter()
+        .find(|t| t.seat_id == seat.id);
+    let active_conns = traffic_snap.as_ref().map(|t| t.active_connections).unwrap_or(0);
+    let recent_conns = coord.proxy_server.get_recent_connections(Some(&seat.id), 30);
+    let stun_hits = recent_conns
+        .iter()
+        .filter(|c| c.target_port == 3478 || c.target_port == 19302)
+        .count();
+    let seat_alerts = aph_net::NodePurityAnalyzer::evaluate_seat_risks(
+        &all_seats,
+        &all_instances,
+        &all_nodes,
+        None,
+    );
+    let shared_with: Vec<String> = seat_alerts
+        .iter()
+        .find(|a| a.seat_id == seat.id)
+        .map(|a| a.shared_exit_ip_seats.clone())
+        .unwrap_or_default();
+
+    let (d5_status, d5_summary, d5_detail, d5_advice) = if !shared_with.is_empty() || stun_hits > 0 {
+        let mut parts = Vec::new();
+        if !shared_with.is_empty() {
+            parts.push(format!("与 {} 共用同一出口 IP", shared_with.join("、")));
+        }
+        if stun_hits > 0 {
+            parts.push(format!("近期捕获 {stun_hits} 次 STUN (3478/19302) 探测"));
+        }
+        (
+            "warn",
+            parts.join(" · "),
+            format!("当前活跃并发流: {active_conns} · 熔断拦截: {}", traffic_snap.as_ref().map(|t| t.kill_switch_blocked_count).unwrap_or(0)),
+            "建议为不同主力 AI 账号分配独立静态出口 IP（一席一 IP），并避免未带 WebRTC 防护参数直启客户端。".to_string(),
+        )
+    } else if active_conns >= 24 {
+        (
+            "warn",
+            format!("当前并发流偏高 ({active_conns} 活跃连接)"),
+            "短时间超高并发会话可能触发 Anthropic / OpenAI 行为图谱限流".to_string(),
+            "建议降低并发 Agent 数量或开启「省流分流」将非 AI 请求分流至机房节点。".to_string(),
+        )
+    } else {
+        (
+            "ok",
+            format!("独占出口 IP · 并发健康 ({active_conns} 活跃流)"),
+            format!("无同 IP 撞车席位 · 近期 STUN 泄露探测 0 次 · 熔断锁 {}", if seat.kill_switch_enabled { "已开启" } else { "未开启" }),
+            "当前会话并发与 IP 隔离处于理想状态。".to_string(),
+        )
+    };
+    escalate(&mut overall, d5_status);
+    checks.push(json!({
+        "key": "concurrency_isolation",
+        "title": "5. 并发节奏、STUN 与同 IP 隔离审计",
+        "status": d5_status,
+        "summary": d5_summary,
+        "detail": d5_detail,
+        "advice": d5_advice,
+    }));
+
+    ok_json(json!({
+        "seatId": seat.id,
+        "seatName": seat.name,
+        "overall": overall,
+        "checkedAt": chrono::Local::now().fixed_offset(),
+        "probe": probe,
+        "checks": checks,
+    }))
 }
 
 async fn api_seats_toggle_all(

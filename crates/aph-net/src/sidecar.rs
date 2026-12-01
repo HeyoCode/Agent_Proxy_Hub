@@ -979,12 +979,14 @@ pub fn build_bridge_config_json(
     }
     outbounds.push(Value::Object(direct_out));
 
+    // 节点服务器域名解析优先走绑定物理网卡的加密 DoH（避免明文 UDP 53 污染与窥探）
     let dns_server = if modern_schema {
         let mut obj = Map::new();
-        obj.insert("type".to_string(), json!("udp"));
+        obj.insert("type".to_string(), json!("https"));
         obj.insert("tag".to_string(), json!("clean-dns"));
         obj.insert("server".to_string(), json!(clean_dns_ip));
-        obj.insert("server_port".to_string(), json!(53));
+        obj.insert("server_port".to_string(), json!(443));
+        obj.insert("path".to_string(), json!("/dns-query"));
         if let Some(nic) = bound_interface_name.filter(|s| !s.trim().is_empty()) {
             obj.insert("bind_interface".to_string(), json!(nic));
         }
@@ -992,7 +994,7 @@ pub fn build_bridge_config_json(
     } else {
         json!({
             "tag": "clean-dns",
-            "address": clean_dns_ip,
+            "address": format!("https://{clean_dns_ip}/dns-query"),
             "detour": "direct"
         })
     };
@@ -1374,10 +1376,89 @@ fn build_singbox_outbound(
                 }
             }
         }
+        ProxyProtocol::SHADOWSOCKS => {
+            obj.insert("type".to_string(), json!("shadowsocks"));
+            obj.insert(
+                "method".to_string(),
+                json!(node.method.as_deref().unwrap_or("2022-blake3-aes-128-gcm")),
+            );
+            obj.insert(
+                "password".to_string(),
+                json!(node.password.as_deref().unwrap_or("")),
+            );
+            if let Some(plugin) = get_extra_ci(extra, &["plugin"]) {
+                obj.insert("plugin".to_string(), json!(plugin));
+                if let Some(opts) = get_extra_ci(extra, &["plugin-opts", "plugin_opts"]) {
+                    obj.insert("plugin_opts".to_string(), json!(opts));
+                }
+            }
+            if let Some(mux) = build_multiplex_value(extra) {
+                obj.insert("multiplex".to_string(), mux);
+            }
+        }
+        ProxyProtocol::TROJAN => {
+            obj.insert("type".to_string(), json!("trojan"));
+            obj.insert(
+                "password".to_string(),
+                json!(node.password.as_deref().unwrap_or("")),
+            );
+            let mut tls = Map::new();
+            tls.insert("enabled".to_string(), json!(true));
+            tls.insert(
+                "server_name".to_string(),
+                json!(node.sni.as_deref().unwrap_or(&node.host)),
+            );
+            tls.insert(
+                "insecure".to_string(),
+                json!(node.allow_insecure && node.insecure_approved),
+            );
+            if let Some(fp) = get_extra_ci(extra, &["fp"]) {
+                tls.insert(
+                    "utls".to_string(),
+                    json!({ "enabled": true, "fingerprint": fp }),
+                );
+            }
+            if let Some(alpn) = build_alpn_vec(extra) {
+                tls.insert("alpn".to_string(), json!(alpn));
+            }
+            obj.insert("tls".to_string(), Value::Object(tls));
+            if let Some(mux) = build_multiplex_value(extra) {
+                obj.insert("multiplex".to_string(), mux);
+            }
+        }
         _ => {}
     }
 
+    // 为 VLESS 等支持多路复用的出站补充 multiplex 透传（支持 h2mux / padding 抗流量分析）
+    if node.protocol == ProxyProtocol::VLESS && !obj.contains_key("multiplex") {
+        if let Some(mux) = build_multiplex_value(extra) {
+            obj.insert("multiplex".to_string(), mux);
+        }
+    }
+
     Value::Object(obj)
+}
+
+fn build_multiplex_value(extra: &HashMap<String, String>) -> Option<Value> {
+    let raw = get_extra_ci(extra, &["multiplex", "mux", "smux"])?;
+    if !(raw == "1" || raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("h2mux")) {
+        return None;
+    }
+    let protocol = get_extra_ci(extra, &["mux_protocol", "mux-protocol", "muxProtocol"])
+        .unwrap_or("h2mux");
+    let padding = get_extra_ci(extra, &["mux_padding", "mux-padding", "padding"])
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+    let max_streams = get_extra_ci(extra, &["mux_max_streams", "max-streams", "max_streams"])
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&n| n > 0 && n <= 64)
+        .unwrap_or(8);
+    Some(json!({
+        "enabled": true,
+        "protocol": protocol,
+        "max_streams": max_streams,
+        "padding": padding
+    }))
 }
 
 #[cfg(windows)]

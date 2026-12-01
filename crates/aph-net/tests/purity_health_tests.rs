@@ -237,3 +237,58 @@ async fn health_checker_guards_and_local_seat_verification() {
 
     proxy.shutdown();
 }
+
+#[test]
+fn purity_spamhaus_penalty_and_stability_jitter_metrics() {
+    let signals = PurityRawSignals {
+        exit_ip: "73.120.45.10".to_string(),
+        asn: Some("AS7922".to_string()),
+        asn_org: Some("Comcast".to_string()),
+        asn_type_raw: Some("isp".to_string()),
+        company_type_raw: Some("isp".to_string()),
+        country_code: Some("US".to_string()),
+        asn_country_code: Some("US".to_string()),
+        spamhaus_listed: true,
+        spamhaus_code: Some("SBL+XBL".to_string()),
+        data_sources: vec!["ipapi.is".to_string(), "Spamhaus DNSBL".to_string()],
+        ..PurityRawSignals::default()
+    };
+    let rep = NodePurityAnalyzer::compute_purity_report(&signals, None);
+    assert!(
+        rep.risk_flags.iter().any(|f| f.contains("Spamhaus 黑名单 (SBL+XBL)")),
+        "命中 Spamhaus SBL+XBL 必须标注风险标志: {:?}",
+        rep.risk_flags
+    );
+    let rep_dim = rep.dimensions.iter().find(|d| d.key == "reputation").unwrap();
+    assert!(rep_dim.score <= 13, "Spamhaus 黑名单应扣除 12 分信誉分");
+
+    let mut node = ProxyNode {
+        id: "n-jitter".to_string(),
+        name: "高抖动测试线".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        exit_ip: "1.2.3.4".to_string(),
+        ..ProxyNode::default()
+    };
+    record_stability_sample(&mut node, Some(80), true);
+    record_stability_sample(&mut node, Some(120), true);
+    record_stability_sample(&mut node, Some(450), true);
+    record_stability_sample(&mut node, None, false);
+    assert_eq!(node.loss_rate_pct, Some(25.0));
+    assert!(node.jitter_ms.unwrap_or(0) >= 150);
+
+    let seat = AppSeat {
+        id: "claude".to_string(),
+        name: "Claude".to_string(),
+        bound_node_id: Some("n-jitter".to_string()),
+        enabled: true,
+        ..AppSeat::default()
+    };
+    let alerts = NodePurityAnalyzer::evaluate_seat_risks(&[seat], &[], &[node], None);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.reasons.iter().any(|r| r.contains("丢包") || r.contains("抖动"))),
+        "高丢包/高抖动节点应触发席位风险告警: {:?}",
+        alerts
+    );
+}

@@ -215,6 +215,9 @@ impl MixedProxyServer {
                 if let Some(id) = s.fallback_node_id.as_deref().filter(|x| !x.trim().is_empty()) {
                     needed_ids.insert(id);
                 }
+                if let Some(id) = s.dev_split_node_id.as_deref().filter(|x| !x.trim().is_empty()) {
+                    needed_ids.insert(id);
+                }
             }
             let needed_l2: Vec<ProxyNode> = nodes
                 .iter()
@@ -1128,6 +1131,88 @@ async fn try_recover_sni_from_initial_packet(
     )
 }
 
+/// AI 核心认证与推理域名（任何情况下严禁省流分流，强制死锁主纯净住宅线路）
+const AI_CORE_LOCKED_SUFFIXES: &[&str] = &[
+    "openai.com",
+    "chatgpt.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "googleapis.com",
+    "google.com",
+    "gstatic.com",
+    "cursor.sh",
+    "cursor.com",
+    "codeium.com",
+    "windsurf.com",
+    "perplexity.ai",
+    "x.ai",
+    "grok.com",
+    "auth0.com",
+    "stripe.com",
+    "challenges.cloudflare.com",
+];
+
+/// 非 AI 认证/推理的高带宽开发与包管理域名（开启席位「省流智能分流」后自动走廉价机房节点）
+const DEV_SPLIT_DOMAIN_SUFFIXES: &[&str] = &[
+    "github.com",
+    "githubusercontent.com",
+    "githubassets.com",
+    "github.io",
+    "npmjs.org",
+    "npmjs.com",
+    "yarnpkg.com",
+    "pypi.org",
+    "pythonhosted.org",
+    "crates.io",
+    "rust-lang.org",
+    "marketplace.visualstudio.com",
+    "vsassets.io",
+    "open-vsx.org",
+    "docker.io",
+    "docker.com",
+    "ghcr.io",
+    "gcr.io",
+    "quay.io",
+    "huggingface.co",
+    "hf.co",
+    "brew.sh",
+    "golang.org",
+    "maven.org",
+    "nuget.org",
+    "packagist.org",
+    "rubygems.org",
+    "debian.org",
+    "ubuntu.com",
+    "alpinelinux.org",
+];
+
+fn host_matches_suffix(host_lower: &str, suffix: &str) -> bool {
+    host_lower == suffix
+        || (host_lower.len() > suffix.len()
+            && host_lower.ends_with(suffix)
+            && host_lower.as_bytes()[host_lower.len() - suffix.len() - 1] == b'.')
+}
+
+/// 判断目标域名是否允许命中「省流智能分流」（AI 核心域名永远锁定返回 false）
+pub fn is_dev_split_eligible_domain(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || clean.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if AI_CORE_LOCKED_SUFFIXES
+        .iter()
+        .any(|s| host_matches_suffix(&clean, s))
+    {
+        return false;
+    }
+    DEV_SPLIT_DOMAIN_SUFFIXES
+        .iter()
+        .any(|s| host_matches_suffix(&clean, s))
+}
+
 struct DialResult {
     stream: Option<BoxedStream>,
     route_summary: String,
@@ -1141,7 +1226,18 @@ async fn dial_upstream_or_block(
     target_port: u16,
 ) -> DialResult {
     let seat = st.seat.read().unwrap().clone();
-    let (iso, relay_node, candidates) = {
+    let is_stun_port = target_port == 3478 || target_port == 19302;
+    if is_stun_port {
+        HubEventLogger::default_logger().warn(
+            "AUDIT",
+            format!(
+                "{} 检测到 WebRTC STUN 探测连接 ({target_host}:{target_port})，建议确认已开启 WebRTC 防泄露参数。",
+                seat.name
+            ),
+        );
+    }
+
+    let (iso, relay_node, dev_split_hit, candidates) = {
         let cfg = server.config.read().unwrap();
         let relay = seat
             .relay_node_id
@@ -1160,10 +1256,25 @@ async fn dial_upstream_or_block(
             .filter(|s| !s.trim().is_empty())
             .and_then(|fid| cfg.nodes.iter().find(|n| n.id == fid && n.enabled))
             .cloned();
+        let dev_split_node = if is_dev_split_eligible_domain(target_host) {
+            seat.dev_split_node_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|did| cfg.nodes.iter().find(|n| n.id == did && n.enabled))
+                .cloned()
+        } else {
+            None
+        };
 
         let mut list: Vec<ProxyNode> = Vec::new();
+        let split_active = dev_split_node.is_some();
+        if let Some(ds) = dev_split_node {
+            list.push(ds);
+        }
         if let Some(ref p) = primary {
-            list.push(p.clone());
+            if !list.iter().any(|x| x.id == p.id) {
+                list.push(p.clone());
+            }
         }
         if let Some(fb) = explicit_fb {
             if !list.iter().any(|x| x.id == fb.id) {
@@ -1183,7 +1294,7 @@ async fn dial_upstream_or_block(
                 }
             }
         }
-        (cfg.isolation.clone(), relay, list)
+        (cfg.isolation.clone(), relay, split_active, list)
     };
 
     let kill_switch = seat.kill_switch_enabled || iso.global_kill_switch;
@@ -1232,12 +1343,13 @@ async fn dial_upstream_or_block(
     let bounded: Vec<ProxyNode> = candidates.into_iter().take(3).collect();
     let has_backup = bounded.len() > 1;
 
-    for node in &bounded {
+    for (idx, node) in bounded.iter().enumerate() {
+        let is_this_dev_split = dev_split_hit && idx == 0;
         if node.allow_insecure && !node.insecure_approved {
             saw_unapproved_tls = true;
             continue;
         }
-        let use_relay = relay_node.as_ref().is_some_and(|r| r.id != node.id);
+        let use_relay = !is_this_dev_split && relay_node.as_ref().is_some_and(|r| r.id != node.id);
         if use_relay {
             if let Some(ref r) = relay_node {
                 if r.allow_insecure && !r.insecure_approved {
@@ -1265,12 +1377,19 @@ async fn dial_upstream_or_block(
 
         match tokio::time::timeout(timeout_dur, dial_fut).await {
             Ok(Ok(stream)) => {
-                let route_name = if use_relay {
+                let mut route_name = if is_this_dev_split {
+                    format!("[省流分流] {}", node.name)
+                } else if use_relay {
                     format!("{} → {}", relay_node.as_ref().unwrap().name, node.name)
                 } else {
                     node.name.clone()
                 };
-                *st.last_effective_node_name.write().unwrap() = Some(route_name.clone());
+                if is_stun_port {
+                    route_name.push_str(" · STUN 探测");
+                }
+                if !is_this_dev_split {
+                    *st.last_effective_node_name.write().unwrap() = Some(route_name.clone());
+                }
                 return DialResult {
                     stream: Some(stream),
                     route_summary: route_name,

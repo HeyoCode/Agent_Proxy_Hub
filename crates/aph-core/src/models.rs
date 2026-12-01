@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.0.0";
+    pub const VERSION: &'static str = "2.1.0";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -192,6 +192,9 @@ pub struct ProxyNode {
     // 验真与运行状态
     pub status: String,
     pub latency_ms: Option<i32>,
+    pub jitter_ms: Option<i32>,
+    pub loss_rate_pct: Option<f64>,
+    pub recent_latencies_ms: Vec<i32>,
     pub exit_ip: String,
     pub isp_summary: String,
     pub ai_reachability: Vec<String>,
@@ -220,6 +223,9 @@ impl Default for ProxyNode {
             enabled: true,
             status: default_node_status(),
             latency_ms: None,
+            jitter_ms: None,
+            loss_rate_pct: None,
+            recent_latencies_ms: Vec::new(),
             exit_ip: default_exit_ip(),
             isp_summary: default_isp_summary(),
             ai_reachability: default_ai_reachability(),
@@ -231,14 +237,46 @@ impl Default for ProxyNode {
 
 impl ProxyNode {
     /// 是否需要 L2 sing-box 懒加载扩展引擎承载
+    /// （VLESS / Hysteria2 / TUIC / WireGuard，以及 Shadowsocks-2022 / 插件 / Multiplex 节点）
     pub fn requires_sidecar_engine(&self) -> bool {
-        matches!(
+        if matches!(
             self.protocol,
             ProxyProtocol::VLESS
                 | ProxyProtocol::HYSTERIA2
                 | ProxyProtocol::TUIC
                 | ProxyProtocol::WIREGUARD
-        )
+        ) {
+            return true;
+        }
+        let has_mux = self.extra.as_ref().is_some_and(|m| {
+            m.iter().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("multiplex")
+                    || k.eq_ignore_ascii_case("mux")
+                    || k.eq_ignore_ascii_case("smux"))
+                    && (v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("h2mux"))
+            })
+        });
+        if self.protocol == ProxyProtocol::SHADOWSOCKS {
+            let method = self
+                .method
+                .as_deref()
+                .unwrap_or("aes-256-gcm")
+                .trim()
+                .to_ascii_lowercase();
+            let is_native_aead = matches!(
+                method.as_str(),
+                "aes-256-gcm" | "aes-128-gcm" | "chacha20-ietf-poly1305"
+            );
+            let has_plugin = self
+                .extra
+                .as_ref()
+                .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case("plugin")));
+            return !is_native_aead || has_plugin || has_mux;
+        }
+        if self.protocol == ProxyProtocol::TROJAN && has_mux {
+            return true;
+        }
+        false
     }
 
     pub fn engine_kind(&self) -> &'static str {
@@ -341,6 +379,9 @@ impl ProxyNode {
             enabled: self.enabled,
             status: self.status.clone(),
             latency_ms: self.latency_ms,
+            jitter_ms: self.jitter_ms,
+            loss_rate_pct: self.loss_rate_pct,
+            recent_latencies_ms: self.recent_latencies_ms.clone(),
             exit_ip: self.exit_ip.clone(),
             isp_summary: self.isp_summary.clone(),
             ai_reachability: self.ai_reachability.clone(),
@@ -390,6 +431,12 @@ struct ProxyNodeWire {
     status: String,
     #[serde(default)]
     latency_ms: Option<i32>,
+    #[serde(default)]
+    jitter_ms: Option<i32>,
+    #[serde(default)]
+    loss_rate_pct: Option<f64>,
+    #[serde(default)]
+    recent_latencies_ms: Vec<i32>,
     #[serde(default = "default_exit_ip")]
     exit_ip: String,
     #[serde(default = "default_isp_summary")]
@@ -432,6 +479,9 @@ impl Serialize for ProxyNode {
             enabled: self.enabled,
             status: self.status.clone(),
             latency_ms: self.latency_ms,
+            jitter_ms: self.jitter_ms,
+            loss_rate_pct: self.loss_rate_pct,
+            recent_latencies_ms: self.recent_latencies_ms.clone(),
             exit_ip: self.exit_ip.clone(),
             isp_summary: self.isp_summary.clone(),
             ai_reachability: self.ai_reachability.clone(),
@@ -468,6 +518,9 @@ impl<'de> Deserialize<'de> for ProxyNode {
             enabled: w.enabled,
             status: w.status,
             latency_ms: w.latency_ms,
+            jitter_ms: w.jitter_ms,
+            loss_rate_pct: w.loss_rate_pct,
+            recent_latencies_ms: w.recent_latencies_ms,
             exit_ip: w.exit_ip,
             isp_summary: w.isp_summary,
             ai_reachability: w.ai_reachability,
@@ -508,6 +561,9 @@ pub struct AppSeat {
     pub relay_node_id: Option<String>,
     #[serde(default)]
     pub fallback_node_id: Option<String>,
+    /// 开发资源省流分流节点（GitHub / npm / PyPI / 插件商店等走机房，AI 域名死锁主住宅线路）
+    #[serde(default)]
+    pub dev_split_node_id: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_true")]
@@ -551,6 +607,7 @@ impl Default for AppSeat {
             bound_node_id: None,
             relay_node_id: None,
             fallback_node_id: None,
+            dev_split_node_id: None,
             enabled: true,
             kill_switch_enabled: true,
             allow_same_group_failover: true,
@@ -641,6 +698,7 @@ impl ManagedAppInstance {
             bound_node_id: Some(self.bound_node_id.clone()),
             relay_node_id: None,
             fallback_node_id: None,
+            dev_split_node_id: base_seat.dev_split_node_id.clone(),
             enabled: self.enabled,
             kill_switch_enabled: self.kill_switch_enabled,
             allow_same_group_failover: true,

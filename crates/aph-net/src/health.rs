@@ -347,7 +347,9 @@ impl NodeHealthChecker {
 
                 let any_ok = claude_res.0 || gpt_res.0 || agy_res.0 || exit_res.ip.is_some();
                 node.status = if any_ok { "online" } else { "offline" }.to_string();
-                node.latency_ms = latencies.into_iter().min().map(|m| m.max(1));
+                let best_lat = latencies.into_iter().min().map(|m| m.max(1));
+                node.latency_ms = best_lat;
+                record_stability_sample(node, best_lat, any_ok);
                 node.exit_ip = exit_res
                     .ip
                     .unwrap_or_else(|| if any_ok { node.host.clone() } else { "—".to_string() });
@@ -362,6 +364,7 @@ impl NodeHealthChecker {
             Err(_) => {
                 node.status = "offline".to_string();
                 node.latency_ms = None;
+                record_stability_sample(node, None, false);
                 node.exit_ip = "—".to_string();
                 node.isp_summary = build_summary(false, None, Some(node));
                 node.ai_reachability = vec!["连接超时".to_string()];
@@ -580,6 +583,7 @@ impl NodeHealthChecker {
             if !has_relay || any_ok {
                 bn.status = if any_ok { "online" } else { "offline" }.to_string();
                 bn.latency_ms = best_ms;
+                record_stability_sample(bn, best_ms, any_ok);
                 if bn.protocol != ProxyProtocol::DIRECT_PHYSICAL {
                     bn.exit_ip = final_exit_ip.clone();
                     bn.isp_summary = build_summary(any_ok, loc.as_deref(), Some(bn));
@@ -929,6 +933,167 @@ async fn read_bounded_text<R: tokio::io::AsyncRead + Unpin>(
         }
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+/// 席位级一键防泄露体检探测结果（出口 Trace + AI 平台 CF 挑战 + 递归 DNS 出口）
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatAuditProbeReport {
+    pub exit_ip: Option<String>,
+    pub exit_loc: Option<String>,
+    pub exit_colo: Option<String>,
+    pub dns_resolver_ip: Option<String>,
+    pub dns_resolver_geo: Option<String>,
+    pub dns_leak_suspected: bool,
+    pub ai_checks: Vec<String>,
+    pub cf_challenged: bool,
+}
+
+impl NodeHealthChecker {
+    /// 经席位本地独立代理执行 AI 端点 + ChatGPT Trace + 远端递归 DNS 出口防泄露实测
+    pub async fn probe_seat_dns_and_ai_audit(local_port: u16) -> SeatAuditProbeReport {
+        let mut report = SeatAuditProbeReport::default();
+        let proxy_url = format!("http://127.0.0.1:{local_port}");
+        let Ok(proxy) = reqwest::Proxy::all(&proxy_url) else {
+            return report;
+        };
+        let Ok(http) = reqwest::Client::builder()
+            .proxy(proxy)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(7))
+            .user_agent(format!("AgentProxyHub/{}", ProjectMetadata::VERSION))
+            .build()
+        else {
+            return report;
+        };
+
+        let (trace_res, edns_res, claude_res, gpt_res, agy_res) = tokio::join!(
+            async {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    http.get("https://chatgpt.com/cdn-cgi/trace").send(),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => resp.text().await.ok(),
+                    _ => None,
+                }
+            },
+            async {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    http.get("https://edns.ip-api.com/json").send(),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) if resp.status().is_success() => {
+                        resp.json::<serde_json::Value>().await.ok()
+                    }
+                    _ => None,
+                }
+            },
+            probe_http_head_via_local_proxy(&http, "Claude", "https://api.anthropic.com/"),
+            probe_http_head_via_local_proxy(&http, "ChatGPT", "https://chatgpt.com/"),
+            probe_http_head_via_local_proxy(
+                &http,
+                "AGY",
+                "https://generativelanguage.googleapis.com/"
+            ),
+        );
+
+        if let Some(body) = trace_res {
+            let (ip, loc) = parse_cf_trace(&body);
+            report.exit_ip = ip;
+            report.exit_loc = loc;
+            for line in body.lines() {
+                if let Some(c) = line.trim().strip_prefix("colo=") {
+                    if !c.trim().is_empty() {
+                        report.exit_colo = Some(c.trim().to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(edns) = edns_res {
+            if let Some(dns_obj) = edns.get("dns") {
+                report.dns_resolver_ip = dns_obj
+                    .get("ip")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                report.dns_resolver_geo = dns_obj
+                    .get("geo")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            if let (Some(loc), Some(geo)) = (
+                report.exit_loc.as_deref(),
+                report.dns_resolver_geo.as_deref(),
+            ) {
+                let geo_lower = geo.to_ascii_lowercase();
+                if !loc.eq_ignore_ascii_case("CN")
+                    && (geo_lower.starts_with("china") || geo_lower.contains("china -"))
+                {
+                    report.dns_leak_suspected = true;
+                }
+            }
+        }
+
+        for (label, ok, ms, challenged) in [claude_res, gpt_res, agy_res] {
+            if challenged {
+                report.cf_challenged = true;
+                report.ai_checks.push(format!("{label} CF盾"));
+            } else if ok {
+                report.ai_checks.push(format!("{label} {ms}ms"));
+            } else {
+                report.ai_checks.push(format!("{label} ✕"));
+            }
+        }
+
+        report
+    }
+}
+
+/// 维护最近 10 次健康探测历史样本，实时计算链路抖动 (Jitter) 与近期丢包/失败率 (%)
+pub fn record_stability_sample(node: &mut ProxyNode, latency_ms: Option<i32>, ok: bool) {
+    let sample = if ok {
+        latency_ms.unwrap_or(1).max(1)
+    } else {
+        -1
+    };
+    node.recent_latencies_ms.push(sample);
+    if node.recent_latencies_ms.len() > 10 {
+        let excess = node.recent_latencies_ms.len() - 10;
+        node.recent_latencies_ms.drain(0..excess);
+    }
+    let total = node.recent_latencies_ms.len();
+    if total == 0 {
+        node.loss_rate_pct = None;
+        node.jitter_ms = None;
+        return;
+    }
+    let failed = node.recent_latencies_ms.iter().filter(|&&v| v <= 0).count();
+    let loss = ((failed as f64 / total as f64) * 1000.0).round() / 10.0;
+    node.loss_rate_pct = Some(loss);
+
+    let ok_vals: Vec<i32> = node
+        .recent_latencies_ms
+        .iter()
+        .copied()
+        .filter(|&v| v > 0)
+        .collect();
+    if ok_vals.len() >= 2 {
+        let mean = ok_vals.iter().map(|&v| v as f64).sum::<f64>() / ok_vals.len() as f64;
+        let mut devs: Vec<f64> = ok_vals.iter().map(|&v| (v as f64 - mean).abs()).collect();
+        devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = ((devs.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(devs.len() - 1);
+        node.jitter_ms = Some(devs[idx].round() as i32);
+    }
 }
 
 fn build_summary(any_ok: bool, loc: Option<&str>, node: Option<&ProxyNode>) -> String {

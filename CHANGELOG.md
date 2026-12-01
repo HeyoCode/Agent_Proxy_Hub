@@ -2,6 +2,22 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.1.0] - 2026-12-01
+
+### 🛡️ 防风控深度升级：席位省流智能分流、SS-2022/DoH/Multiplex 与一键 5 维防泄露体检
+- **席位内「省流智能分流」与 WebRTC STUN 审计**：
+  - 每个 AI 席位新增可选「省流分流」节点（`devSplitNodeId`），硬编码锁定 OpenAI / ChatGPT / Anthropic / Claude / Google / Cursor / Cloudflare 挑战等 AI 核心与认证域名永远死锁在主纯净住宅线路，而将 GitHub、npm、PyPI、crates.io、VS Code/Cursor 插件商店、Docker/HuggingFace 等大流量开发下载自动分流至选定机房线路，显著节省昂贵家宽流量并加速依赖拉取。
+  - 代理层穿透审计自动检测并标记 WebRTC STUN 探测连接（`3478` / `19302`），辅助及时发现未带防泄露参数直启客户端的风险。
+- **现代代理协议与抗流量分析补全**：
+  - **Shadowsocks-2022 自动桥接**：`2022-blake3-aes-128-gcm` / `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`、带插件 SS 或启用 `smux`/`multiplex` 的节点自动路由至 `sing-box` Sidecar 承载，并完整支持 Clash YAML 导入与 `h2mux` + `padding: true` 抗包长分析透传。
+  - **加密 DoH 节点解析**：`sing-box` Sidecar 解析代理服务器域名由明文 UDP 53 升级为绑定物理网卡的加密 DoH（`https://{ip}/dns-query`），杜绝本地运营商 DNS 污染与窥探。
+- **零 Key Spamhaus 黑名单 + 链路抖动滑窗 + 席位「一键 5 维防泄露风控体检」**：
+  - 纯净度引擎新增免费零 Key **Spamhaus ZEN DNSBL**（DoH 毫秒级交叉核验，精确命中 SBL/CSS/XBL/DROP 扣分，过滤公共解析器限流码且绝不误伤家宽动态池 PBL）。
+  - 节点验真维护最近 10 次样本滑窗，实时计算 **P95 抖动（`jitterMs`）与近期丢包/失败率（`lossRatePct`）**，高丢包或高抖动自动触发席位风险告警。
+  - 右侧检视栏新增 **「一键 5 维防泄露风控体检」**（`POST /api/seats/:id/risk-check`），一次实测呈现 ① IP 资产与 Spamhaus/FraudScore；② AI 平台端点与 CF 盾；③ 代理递归 DNS 出口防泄露；④ 时区/WebRTC/Windows `TZ` 边界一致性；⑤ 并发流、STUN 与同 IP 撞车审计；全套 **37 项 Rust 自动化测试**全部通过。
+
+---
+
 ## [v2.0.0] - 2026-11-30
 
 ### 🚀 Tauri v2 + Rust 原生架构正式版（零 .NET 依赖，极致轻快低耗）

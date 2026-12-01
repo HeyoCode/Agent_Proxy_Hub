@@ -392,6 +392,9 @@ impl HubCoordinator {
                                         {
                                             existing.status = un.status;
                                             existing.latency_ms = un.latency_ms;
+                                            existing.jitter_ms = un.jitter_ms;
+                                            existing.loss_rate_pct = un.loss_rate_pct;
+                                            existing.recent_latencies_ms = un.recent_latencies_ms;
                                             existing.exit_ip = un.exit_ip;
                                             existing.isp_summary = un.isp_summary;
                                             existing.ai_reachability = un.ai_reachability;

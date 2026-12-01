@@ -1196,6 +1196,22 @@ fn build_node_from_clash_map(
             let mut node = build_node(ProxyProtocol::SHADOWSOCKS, server, port, None, Some(pass), name_opt, group);
             let c_lower = cipher.to_lowercase();
             node.method = Some(c_lower.clone());
+            let mut extra = HashMap::new();
+            if let Some(plugin) = get_ci(m, "plugin") {
+                extra.insert("plugin".to_string(), plugin.to_string());
+            }
+            if get_ci(m, "smux.enabled").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1") {
+                extra.insert("multiplex".to_string(), "true".to_string());
+                if let Some(proto) = get_ci(m, "smux.protocol") {
+                    extra.insert("mux_protocol".to_string(), proto.to_string());
+                }
+                if let Some(pad) = get_ci(m, "smux.padding") {
+                    extra.insert("mux_padding".to_string(), pad.to_string());
+                }
+            }
+            if !extra.is_empty() {
+                node.extra = Some(extra);
+            }
             node.isp_summary = format!("Shadowsocks · {c_lower}");
             Ok(node)
         }

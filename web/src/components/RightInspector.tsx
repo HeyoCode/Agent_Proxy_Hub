@@ -6,6 +6,7 @@ import {
   ProjectMetadataDto,
   ProxyNode,
   RecentConnectionEntry,
+  SeatRiskCheckResult,
   SeatTakeoverStatus,
   api,
   formatBytes,
@@ -85,6 +86,8 @@ export const RightInspector: React.FC<Props> = ({
   const [togglingSeatId, setTogglingSeatId] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
   const [checkingCountry, setCheckingCountry] = useState(false);
+  const [checkingRisk, setCheckingRisk] = useState(false);
+  const [riskReport, setRiskReport] = useState<SeatRiskCheckResult | null>(null);
   const [showConnections, setShowConnections] = useState(false);
   const [recentConns, setRecentConns] = useState<RecentConnectionEntry[]>([]);
   const [lastCountryCheck, setLastCountryCheck] = useState<CountryCheckRecord | null>(null);
@@ -98,6 +101,10 @@ export const RightInspector: React.FC<Props> = ({
   const snap = overview?.trafficSnapshots.find(t => t.seatId === seat?.id);
   const takeover = overview?.seatTakeovers?.find(t => t.seatId === seat?.id);
   const isDoubleHopRoute = Boolean(relay && bound && snap?.effectiveNodeName === `${relay.name} → ${bound.name}`);
+
+  useEffect(() => {
+    setRiskReport(null);
+  }, [seat?.id]);
 
   useEffect(() => {
     if (!seat?.id) return;
@@ -199,6 +206,64 @@ export const RightInspector: React.FC<Props> = ({
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : '设置备用线路失败');
+    }
+  }
+
+  const devSplitOptions: SelectOption[] = useMemo(() => {
+    const base: SelectOption[] = [
+      {
+        value: '',
+        label: '关闭（全走主线路）',
+        sublabel: '全部流量走主节点；开启后 GitHub/npm/插件商店自动分流机房省流',
+        dotColor: '#64748B'
+      }
+    ];
+    for (const n of selectableNodes) {
+      if (n.id === seat?.boundNodeId) continue;
+      base.push({
+        value: n.id,
+        label: n.name,
+        sublabel: `${n.protocol} · 仅承载开发下载，AI 域名永远锁定主线路`,
+        tag: n.requiresSidecarEngine ? 'L2' : 'L1',
+        dotColor: n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8')
+      });
+    }
+    return base;
+  }, [selectableNodes, seat?.boundNodeId]);
+
+  async function handleBindDevSplit(devSplitNodeId: string) {
+    if (!seat) return;
+    try {
+      await api.updateSeat(seat.id, { devSplitNodeId });
+      await onReload();
+      if (!devSplitNodeId) {
+        onToast(`${seat.name} 已关闭省流智能分流`);
+      } else {
+        const target = nodes.find(n => n.id === devSplitNodeId);
+        onToast(`${seat.name} 省流分流已指向「${target?.name ?? devSplitNodeId}」（AI 域名仍锁死主线路）`);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '设置省流分流节点失败');
+    }
+  }
+
+  async function handleRunRiskCheck() {
+    if (!seat || checkingRisk) return;
+    const targetSeatId = seat.id;
+    setCheckingRisk(true);
+    try {
+      onToast(`正在为 ${seat.name} 执行 5 维防泄露风控体检...`);
+      const res = await api.runSeatRiskCheck(targetSeatId);
+      if (selectedSeatId === targetSeatId) {
+        setRiskReport(res);
+      }
+      await onReload();
+      const label = res.overall === 'ok' ? '全项健康' : (res.overall === 'warn' ? '存在优化项' : '检出高危风险');
+      onToast(`${seat.name} 5 维防泄露体检完成：${label}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '风控体检执行失败');
+    } finally {
+      setCheckingRisk(false);
     }
   }
 
@@ -632,6 +697,21 @@ export const RightInspector: React.FC<Props> = ({
                 />
               </div>
 
+              <div className="spec-row">
+                <span className="spec-key" title="AI 认证与推理域名永远锁死主住宅线路，GitHub / npm / PyPI / 插件商店等大流量自动走廉价机房节点">
+                  省流分流
+                </span>
+                <CustomSelect
+                  variant="light"
+                  size="sm"
+                  minMenuWidth={252}
+                  value={seat.devSplitNodeId ?? ''}
+                  options={devSplitOptions}
+                  onChange={handleBindDevSplit}
+                  ariaLabel="为开发下载资源选择省流分流节点"
+                />
+              </div>
+
               {snap?.effectiveNodeName && bound && snap.effectiveNodeName !== bound.name && (
                 <div
                   className={isDoubleHopRoute ? 'insp-route-banner' : 'insp-drift-banner'}
@@ -709,9 +789,14 @@ export const RightInspector: React.FC<Props> = ({
                 <span
                   className="spec-val num"
                   style={{ color: bound?.status === 'offline' ? 'var(--insp-latency-err)' : (bound?.latencyMs ? 'var(--insp-latency-ok)' : 'var(--insp-latency-idle)') }}
+                  title={
+                    bound?.jitterMs != null || bound?.lossRatePct != null
+                      ? `历史抖动: ±${bound.jitterMs ?? 0}ms · 近期丢包/失败率: ${bound.lossRatePct ?? 0}%`
+                      : undefined
+                  }
                 >
                   {bound?.latencyMs
-                    ? `${bound.latencyMs} ms · 在线`
+                    ? `${bound.latencyMs} ms${bound.jitterMs ? ` · ±${bound.jitterMs}` : ''}${bound.lossRatePct && bound.lossRatePct > 0 ? ` · 丢${bound.lossRatePct}%` : ' · 在线'}`
                     : (bound?.status === 'offline' ? '连接超时' : '待验真')}
                 </span>
               </div>
@@ -763,6 +848,83 @@ export const RightInspector: React.FC<Props> = ({
                 <span>{verifying ? '验真中' : (seat.enabled ? '全链路验真' : '出口验真')}</span>
               </button>
             </div>
+
+            <button
+              type="button"
+              className="btn-pill btn-sm"
+              disabled={checkingRisk}
+              style={{
+                width: '100%',
+                marginTop: 2,
+                background: 'var(--insp-mode-bg)',
+                color: 'var(--insp-val)',
+                border: '1px solid var(--insp-border)'
+              }}
+              title="一键执行 5 维防泄露风控体检：IP 资产与 Spamhaus 黑名单 / CF 拦截盾 / DNS 泄露 / 时区与 WebRTC / 并发与同 IP 撞车"
+              onClick={() => void handleRunRiskCheck()}
+            >
+              {checkingRisk ? <RefreshSpinIcon size={12} spinning /> : <GlobeGuardIcon size={12} />}
+              <span>{checkingRisk ? '正在执行 5 维防泄露体检...' : '一键 5 维防泄露风控体检'}</span>
+            </button>
+
+            {riskReport && (
+              <div
+                style={{
+                  borderRadius: 10,
+                  border: '1px solid var(--insp-border)',
+                  background: 'var(--insp-mode-bg)',
+                  padding: '8px 9px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11 }}>
+                  <span style={{ fontWeight: 700, color: 'var(--insp-val)' }}>
+                    风控体检报告 · {riskReport.overall === 'ok' ? '健康' : (riskReport.overall === 'warn' ? '需留意' : '高危')}
+                  </span>
+                  <button
+                    type="button"
+                    style={{ border: 'none', background: 'transparent', color: 'var(--insp-sub)', fontSize: 10.5, cursor: 'pointer', padding: 0 }}
+                    onClick={() => setRiskReport(null)}
+                  >
+                    收起
+                  </button>
+                </div>
+                {riskReport.checks.map(item => {
+                  const dotColor = item.status === 'ok' ? '#34D399' : (item.status === 'warn' ? '#FBBF24' : '#F27973');
+                  return (
+                    <div
+                      key={item.key}
+                      style={{
+                        borderRadius: 7,
+                        padding: '5px 7px',
+                        background: 'rgba(10, 14, 30, 0.24)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 2
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 10.5 }}>
+                        <span style={{ fontWeight: 600, color: 'var(--insp-val)' }}>{item.title}</span>
+                        <span style={{ color: dotColor, fontWeight: 700, flexShrink: 0 }}>
+                          {item.status === 'ok' ? '通过' : (item.status === 'warn' ? '提醒' : '高危')}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 10.5, color: dotColor, lineHeight: 1.35 }}>{item.summary}</div>
+                      <div style={{ fontSize: 10, color: 'var(--insp-sub)', lineHeight: 1.35 }}>
+                        {privacyMode ? item.detail.replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, m => maskIp(m, true)) : item.detail}
+                      </div>
+                      {item.status !== 'ok' && (
+                        <div style={{ fontSize: 10, color: 'var(--insp-val)', opacity: 0.88, lineHeight: 1.35 }}>
+                          建议：{item.advice}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {/* 近期穿透连接实流审计（零正文隐私，仅域名/路由/字节） */}
             <div>

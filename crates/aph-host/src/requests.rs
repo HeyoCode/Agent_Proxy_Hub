@@ -100,6 +100,8 @@ pub struct SeatUpdateRequest {
     pub sort_order: Option<i32>,
     #[serde(default)]
     pub fallback_node_id: Option<String>,
+    #[serde(default)]
+    pub dev_split_node_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
