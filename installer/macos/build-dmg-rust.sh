@@ -3,15 +3,23 @@ set -euo pipefail
 
 # 在 macOS 上构建 Tauri v2 + Rust 原生 Agent Proxy Hub.app 与 .dmg（零 .NET 运行时依赖）
 TARGET="${1:-aarch64-apple-darwin}"
-VERSION="${2:-2.1.0}"
+VERSION="${2:-2.2.0}"
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/AgentProxyHub.app"
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 
-echo "[1/4] 编译 React Cult UI 前端..."
-pnpm --dir "$ROOT_DIR/web" build
+if [ "${SKIP_WEB_BUILD:-0}" = "1" ]; then
+  echo "[1/4] 已设置 SKIP_WEB_BUILD=1，复用已编译前端产物..."
+  if [ ! -f "$ROOT_DIR/src/AgentProxyHub.Host/wwwroot/index.html" ]; then
+    echo "错误：未找到已编译前端产物 $ROOT_DIR/src/AgentProxyHub.Host/wwwroot/index.html" >&2
+    exit 1
+  fi
+else
+  echo "[1/4] 编译 React Cult UI 前端..."
+  pnpm --dir "$ROOT_DIR/web" build
+fi
 
 echo "[2/4] 编译 Rust Release 桌面端与 aph CLI ($TARGET)..."
 cargo build --release --target "$TARGET" -p agent-proxy-hub -p aph-cli

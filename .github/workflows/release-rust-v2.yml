@@ -9,10 +9,16 @@ on:
       version:
         description: 'Release version (without v prefix)'
         required: true
-        default: '2.1.0'
+        default: '2.2.0'
 
 permissions:
   contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI 一次性构建禁用增量产物，减少缓存体积并加快编译；测试态关闭 debuginfo 不影响测试覆盖与 release 产物品质
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   build-windows-rust:
@@ -25,7 +31,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: 'aph-rust-v2-win'
+          cache-on-failure: true
       - name: Install & Build Frontend
         run: |
           pnpm --dir web install --frozen-lockfile
@@ -41,7 +53,7 @@ jobs:
           $ver = $env:INPUT_VERSION
           if (-not $ver) { $ver = $env:REF_NAME.TrimStart('v') }
           if ($ver -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') { throw "Invalid version format: $ver" }
-          ./installer/windows/build-installer-rust.ps1 -Version $ver
+          ./installer/windows/build-installer-rust.ps1 -Version $ver -SkipWebBuild
       - uses: actions/upload-artifact@v4
         with:
           name: windows-rust-v2
@@ -59,9 +71,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: 'aph-rust-v2-mac'
+          cache-on-failure: true
       - name: Install & Build Frontend
         run: |
           pnpm --dir web install --frozen-lockfile
@@ -71,6 +89,7 @@ jobs:
       - name: Build macOS DMG
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
+          SKIP_WEB_BUILD: '1'
         run: |
           VER="${INPUT_VERSION}"
           if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi

@@ -1,5 +1,6 @@
 ﻿param(
-  [string]$Version = "2.1.0",
+  [string]$Version = "2.2.0",
+  [switch]$SkipWebBuild,
   [switch]$SkipInstaller
 )
 
@@ -13,10 +14,17 @@ $DistDir = Join-Path $RepoRoot "dist"
 $PublishDir = Join-Path $DistDir "publish-rust-win-x64"
 $IssPath = Join-Path $PSScriptRoot "AgentProxyHub.rust.iss"
 
-Write-Host "[1/5] 编译 React 前端静态资源..." -ForegroundColor Cyan
-pnpm --dir $WebDir build
-if ($LASTEXITCODE -ne 0) {
-  throw "前端编译 (pnpm build) 失败，退出码: $LASTEXITCODE"
+if ($SkipWebBuild) {
+  Write-Host "[1/5] 已指定 -SkipWebBuild，复用已编译前端产物 $HostWwwRoot" -ForegroundColor Yellow
+  if (-not (Test-Path (Join-Path $HostWwwRoot "index.html"))) {
+    throw "未找到已编译前端产物: $HostWwwRoot\index.html"
+  }
+} else {
+  Write-Host "[1/5] 编译 React 前端静态资源..." -ForegroundColor Cyan
+  pnpm --dir $WebDir build
+  if ($LASTEXITCODE -ne 0) {
+    throw "前端编译 (pnpm build) 失败，退出码: $LASTEXITCODE"
+  }
 }
 
 Write-Host "[2/5] 编译 Rust Release 桌面主程序 (AgentProxyHub.exe) 与 CLI (aph.exe)..." -ForegroundColor Cyan
