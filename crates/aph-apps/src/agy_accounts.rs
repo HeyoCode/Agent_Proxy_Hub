@@ -232,7 +232,9 @@ pub fn generate_totp_now(secret: &str) -> Result<(String, u32), String> {
 
 fn looks_like_refresh_token(s: &str) -> bool {
     let t = s.trim();
-    t.starts_with("1//") && t.len() >= 20 && !t.chars().any(char::is_whitespace)
+    (t.starts_with("1//") || t.starts_with("1/"))
+        && t.len() >= 20
+        && !t.chars().any(char::is_whitespace)
 }
 
 fn looks_like_email(s: &str) -> bool {
@@ -290,10 +292,32 @@ fn parse_json_account_obj(obj: &serde_json::Map<String, Value>, idx: usize) -> P
     );
     let raw_totp = json_str_any(
         obj,
-        &["totp_secret", "totpSecret", "2fa", "two_fa", "twoFa", "fa2", "otp_secret", "secret"],
+        &[
+            "two_factor_secret",
+            "twoFactorSecret",
+            "two_factor",
+            "twoFactor",
+            "totp_secret",
+            "totpSecret",
+            "totp",
+            "2fa",
+            "two_fa",
+            "twoFa",
+            "fa2",
+            "otp_secret",
+            "otpSecret",
+            "mfa_secret",
+            "mfaSecret",
+            "secret",
+        ],
     );
     let totp = raw_totp.and_then(|s| normalize_totp_secret(&s).ok().or(Some(s)));
     let label = json_str_any(obj, &["label", "name", "remark", "note"]);
+    let pending_oauth = obj
+        .get("pending_oauth")
+        .or_else(|| obj.get("pendingOauth"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let valid = rt.as_deref().is_some_and(looks_like_refresh_token);
     ParsedAccountImportItem {
@@ -307,6 +331,8 @@ fn parse_json_account_obj(obj: &serde_json::Map<String, Value>, idx: usize) -> P
         valid,
         error: if valid {
             None
+        } else if pending_oauth {
+            Some("该条目处于 pending_oauth 待授权状态，尚无 Refresh Token（已跳过）".to_string())
         } else {
             Some("JSON 条目缺少有效的 Refresh Token（须以 1// 开头）".to_string())
         },
@@ -1151,9 +1177,9 @@ pub fn discover_local_antigravity_oauth_candidates(
         return None;
     }
 
-    // 限制候选规模防误扫
-    client_ids.truncate(4);
-    client_secrets.truncate(4);
+    // 限制候选规模防误扫（保留足够容量覆盖 app.asar + language_server 中的全部 OAuth 客户端）
+    client_ids.truncate(6);
+    client_secrets.truncate(6);
 
     let res = DiscoveredOAuthCandidates {
         client_ids,
@@ -1166,14 +1192,37 @@ pub fn discover_local_antigravity_oauth_candidates(
     Some(res)
 }
 
-fn scan_file_for_google_oauth_tokens(path: &Path) -> (Vec<String>, Vec<String>) {
-    use std::io::Read;
+fn scan_bytes_for_google_oauth_tokens(slice: &[u8], ids: &mut Vec<String>, secs: &mut Vec<String>) {
     static CID_RE: once_cell::sync::Lazy<regex::bytes::Regex> = once_cell::sync::Lazy::new(|| {
         regex::bytes::Regex::new(r"\d{10,14}-[a-z0-9]{20,40}\.apps\.googleusercontent\.com").unwrap()
     });
+    // Google OAuth Client Secret 固定为 "GOCSPX-" + 28 位 Base64URL 字符（总长严格 35 字节）。
+    // Go 二进制（language_server）字符串表无 '\0' 分隔，必须使用精确长度 {28}，
+    // 否则贪婪匹配会吞并紧邻的下一个字符串（如 "https"、"cloudcode-pa"）导致 invalid_client。
     static CSEC_RE: once_cell::sync::Lazy<regex::bytes::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::bytes::Regex::new(r"GOCSPX-[A-Za-z0-9_-]{20,40}").unwrap()
+        regex::bytes::Regex::new(r"GOCSPX-[A-Za-z0-9_-]{28}").unwrap()
     });
+
+    for m in CID_RE.find_iter(slice) {
+        if let Ok(s) = std::str::from_utf8(m.as_bytes()) {
+            let s = s.to_string();
+            if !ids.contains(&s) {
+                ids.push(s);
+            }
+        }
+    }
+    for m in CSEC_RE.find_iter(slice) {
+        if let Ok(s) = std::str::from_utf8(m.as_bytes()) {
+            let s = s.to_string();
+            if !secs.contains(&s) {
+                secs.push(s);
+            }
+        }
+    }
+}
+
+fn scan_file_for_google_oauth_tokens(path: &Path) -> (Vec<String>, Vec<String>) {
+    use std::io::Read;
 
     let Ok(mut file) = fs::File::open(path) else {
         return (Vec::new(), Vec::new());
@@ -1195,22 +1244,7 @@ fn scan_file_for_google_oauth_tokens(path: &Path) -> (Vec<String>, Vec<String>) 
         let valid_len = carry + n;
         let slice = &buf[..valid_len];
 
-        for m in CID_RE.find_iter(slice) {
-            if let Ok(s) = std::str::from_utf8(m.as_bytes()) {
-                let s = s.to_string();
-                if !ids.contains(&s) {
-                    ids.push(s);
-                }
-            }
-        }
-        for m in CSEC_RE.find_iter(slice) {
-            if let Ok(s) = std::str::from_utf8(m.as_bytes()) {
-                let s = s.to_string();
-                if !secs.contains(&s) {
-                    secs.push(s);
-                }
-            }
-        }
+        scan_bytes_for_google_oauth_tokens(slice, &mut ids, &mut secs);
 
         if valid_len > overlap {
             buf.copy_within(valid_len - overlap..valid_len, 0);
@@ -1975,14 +2009,25 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
         assert_eq!(items[3].email.as_deref(), Some("only.email@gmail.com"));
         assert_eq!(items[3].totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
 
-        // JSON 数组兼容
-        let json_raw = r#"[{"email":"json@gmail.com","refresh_token":"1//0gJsonToken12345678901234567890","password":"JsonPwd!","2fa":"JBSWY3DPEHPK3PXP","recovery_email":"rec@outlook.com"}]"#;
+        // JSON 数组兼容（含 two_factor_secret / account_password / pending_oauth）
+        let json_raw = r#"[
+            {"email":"json@gmail.com","refresh_token":"1//0gJsonToken12345678901234567890","password":"JsonPwd!","2fa":"JBSWY3DPEHPK3PXP","recovery_email":"rec@outlook.com"},
+            {"email":"ng@gmail.com","refresh_token":"1//0gTwoFactorToken12345678901234","two_factor_secret":"gezdgnbvgy3tqojq","account_password":"3kPassWord9d"},
+            {"email":"pending@gmail.com","pending_oauth":true}
+        ]"#;
         let json_items = parse_account_import_batch(json_raw);
-        assert_eq!(json_items.len(), 1);
+        assert_eq!(json_items.len(), 3);
         assert!(json_items[0].valid);
         assert_eq!(json_items[0].account_password.as_deref(), Some("JsonPwd!"));
         assert_eq!(json_items[0].totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
         assert_eq!(json_items[0].recovery_email.as_deref(), Some("rec@outlook.com"));
+
+        assert!(json_items[1].valid);
+        assert_eq!(json_items[1].account_password.as_deref(), Some("3kPassWord9d"));
+        assert_eq!(json_items[1].totp_secret.as_deref(), Some("GEZDGNBVGY3TQOJQ"));
+
+        assert!(!json_items[2].valid);
+        assert!(json_items[2].error.as_deref().unwrap_or("").contains("pending_oauth"));
     }
 
     #[test]
@@ -2047,5 +2092,26 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
         assert_eq!(buckets[1].label, "Claude 4.5");
         assert_eq!(buckets[1].remaining_percent, 12);
         assert_eq!(buckets[1].tone, "critical");
+    }
+
+    #[test]
+    fn go_binary_scanner_extracts_exact_35_char_secret_without_swallowing_adjacent_strings() {
+        // 模拟 Go 二进制 .rdata 字符串表：无 '\0' 分隔，35 字节凭据后紧跟 "https" / "cloudcode-pa"
+        let prefix = ["GOC", "SPX-"].concat();
+        let fake_sec1 = format!("{prefix}AbCdEfGhIjKlMnOpQrStUvWxYz12");
+        let fake_sec2 = format!("{prefix}9876543210_-AbCdEfGhIjKlMnOp");
+        assert_eq!(fake_sec1.len(), 35);
+        assert_eq!(fake_sec2.len(), 35);
+        let buf = format!(
+            "runtime1071006060591-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com{fake_sec1}https{fake_sec2}cloudcode-pa"
+        );
+        let mut ids = Vec::new();
+        let mut secs = Vec::new();
+        scan_bytes_for_google_oauth_tokens(buf.as_bytes(), &mut ids, &mut secs);
+        assert_eq!(
+            ids,
+            vec!["1071006060591-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com"]
+        );
+        assert_eq!(secs, vec![fake_sec1, fake_sec2]);
     }
 }

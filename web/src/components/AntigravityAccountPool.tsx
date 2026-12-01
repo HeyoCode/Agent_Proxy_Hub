@@ -108,6 +108,12 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     credentialCount: number;
     items: AccountImportPreviewItem[];
   } | null>(null);
+  const [rtImportResults, setRtImportResults] = useState<Array<{
+    lineNumber: number;
+    ok: boolean;
+    email?: string | null;
+    message: string;
+  }> | null>(null);
   const [rtImporting, setRtImporting] = useState(false);
 
   // 弹窗 3：编辑单账号备注与密码 / 辅邮 / 2FA 凭据
@@ -419,6 +425,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   async function handleSubmitImportRt() {
     if (!rtText.trim() || rtImporting) return;
     setRtImporting(true);
+    setRtImportResults(null);
     try {
       const res = await api.importAgyRt({
         rawText: rtText,
@@ -427,12 +434,20 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         skipVerify: rtSkipVerify
       });
       await onReload();
-      if (res.importedCount > 0) {
+      if (res.failedCount === 0 && res.importedCount > 0) {
         setRtOpen(false);
         setRtText('');
         setRtPreview(null);
+        setRtImportResults(null);
+      } else {
+        setRtImportResults(res.results ?? []);
       }
-      onToast(`导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条`);
+      const firstErr = (res.results ?? []).find(r => !r.ok)?.message;
+      onToast(
+        firstErr
+          ? `导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条（${firstErr}）`
+          : `导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条`
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : '导入失败');
     } finally {
@@ -1111,9 +1126,30 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 rows={4}
                 placeholder={'1//0g...\nuser@gmail.com----Password123----backup@outlook.com----JBSWY3DPEHPK3PXP----1//0g...'}
                 value={rtText}
-                onChange={e => setRtText(e.target.value)}
+                onChange={e => {
+                  setRtText(e.target.value);
+                  if (rtImportResults) setRtImportResults(null);
+                }}
               />
             </div>
+
+            {rtImportResults && rtImportResults.some(r => !r.ok) && (
+              <div className="agy-parse-preview" style={{ borderColor: 'rgba(242, 121, 115, 0.45)', background: 'rgba(242, 121, 115, 0.08)' }}>
+                <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--accent-coral-text)', marginBottom: 4 }}>
+                  导入失败明细（共 {rtImportResults.filter(r => !r.ok).length} 条失败）
+                </div>
+                {rtImportResults.filter(r => !r.ok).slice(0, 8).map(r => (
+                  <div key={`${r.lineNumber}-${r.message}`} className="agy-parse-row" style={{ alignItems: 'flex-start', gap: 8 }}>
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-primary)', flexShrink: 0 }}>
+                      #{r.lineNumber} {r.email ? maskEmail(r.email, privacyMode) : ''}
+                    </span>
+                    <span style={{ fontSize: 11, color: 'var(--accent-coral-text)', textAlign: 'right', wordBreak: 'break-word' }}>
+                      {r.message}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {rtPreview && rtPreview.items.length > 0 && (
               <div className="agy-parse-preview">

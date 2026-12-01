@@ -126,6 +126,7 @@ async fn refresh_token_auto_match(
     rt: &str,
 ) -> Result<(OAuthTokenResponse, OAuthClientConfig), OAuthError> {
     let mut last_err = OAuthError::ConfigMissing("未找到可用 OAuth 客户端配置".to_string());
+    let mut revoked_err: Option<OAuthError> = None;
     for cfg in candidates {
         match refresh_google_access_token(&coord.connector, relay, landing, iso, cfg, rt).await {
             Ok(tok) => {
@@ -136,10 +137,17 @@ async fn refresh_token_auto_match(
                 last_err = OAuthError::InvalidClient(msg);
                 continue;
             }
+            Err(OAuthError::Revoked(msg)) if candidates.len() > 1 => {
+                // 多候选客户端时，用 Client A 刷新 Client B 签发的 RT 也可能返回 invalid_grant，继续尝试其余候选
+                if revoked_err.is_none() {
+                    revoked_err = Some(OAuthError::Revoked(msg));
+                }
+                continue;
+            }
             Err(other) => return Err(other),
         }
     }
-    Err(last_err)
+    Err(revoked_err.unwrap_or(last_err))
 }
 
 async fn exchange_code_auto_match(
@@ -404,7 +412,7 @@ pub async fn api_import_agy_rt(
     }
 
     let skip_verify = req.skip_verify.unwrap_or(false);
-    let oauth_candidates = if skip_verify {
+    let mut oauth_candidates = if skip_verify {
         None
     } else {
         match resolve_oauth_candidates(&coord) {
@@ -450,7 +458,7 @@ pub async fn api_import_agy_rt(
         }
 
         let (email, display_name, access_token, id_token, expiry_ts, status, last_error) =
-            if let Some(ref candidates) = oauth_candidates {
+            if let Some(ref mut candidates) = oauth_candidates {
                 match refresh_token_auto_match(
                     &coord,
                     relay.as_ref(),
@@ -462,6 +470,15 @@ pub async fn api_import_agy_rt(
                 .await
                 {
                     Ok((tok, cfg)) => {
+                        // 将验证通过的 OAuth 客户端置顶，后续批量条目一次命中无需重复试探
+                        if let Some(pos) = candidates.iter().position(|c| {
+                            c.client_id == cfg.client_id && c.client_secret == cfg.client_secret
+                        }) {
+                            if pos > 0 {
+                                let matched = candidates.remove(pos);
+                                candidates.insert(0, matched);
+                            }
+                        }
                         let exp = Utc::now().timestamp() + tok.expires_in;
                         let jwt_hint = tok.id_token.as_deref().and_then(decode_jwt_email_unverified);
                         let ui = fetch_google_userinfo(
@@ -595,10 +612,25 @@ pub async fn api_import_agy_rt(
     }
 
     coord.bump_revision();
-    HubEventLogger::default_logger().info(
-        "ACCOUNT",
-        format!("Antigravity RT 导入完成：成功 {imported} 条，失败 {failed} 条（路由={}）", landing.name),
-    );
+    let first_err = results
+        .iter()
+        .find(|r| r.get("ok").and_then(Value::as_bool) == Some(false))
+        .and_then(|r| r.get("message").and_then(Value::as_str))
+        .map(str::to_string);
+    if let Some(err_msg) = first_err {
+        HubEventLogger::default_logger().warn(
+            "ACCOUNT",
+            format!(
+                "Antigravity RT 导入完成：成功 {imported} 条，失败 {failed} 条（路由={} · 首个原因={}）",
+                landing.name, err_msg
+            ),
+        );
+    } else {
+        HubEventLogger::default_logger().info(
+            "ACCOUNT",
+            format!("Antigravity RT 导入完成：成功 {imported} 条，失败 {failed} 条（路由={}）", landing.name),
+        );
+    }
     let summary = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         coord.build_account_pool_summary(&d)
