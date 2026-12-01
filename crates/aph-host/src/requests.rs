@@ -166,6 +166,12 @@ pub struct PreferencesUpdateRequest {
     #[serde(default)]
     pub web_dav_sync_passphrase: Option<String>,
     #[serde(default)]
+    pub web_dav_sync_accounts: Option<bool>,
+    #[serde(default)]
+    pub agy_oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub agy_oauth_client_secret: Option<String>,
+    #[serde(default)]
     pub seat_sort_mode: Option<String>,
 }
 
@@ -344,6 +350,92 @@ pub struct ClearQuery {
 pub struct ProxyUrlQuery {
     #[serde(default)]
     pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthStatusQuery {
+    #[serde(default)]
+    pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountImportPreviewRequest {
+    #[serde(default)]
+    pub raw_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountImportRtRequest {
+    #[serde(default)]
+    pub raw_text: String,
+    #[serde(default)]
+    pub bound_node_id: Option<String>,
+    #[serde(default)]
+    pub label_prefix: Option<String>,
+    /// 仅当未配置 OAuth Client 或离线测试时允许跳过远端换码验活
+    #[serde(default)]
+    pub skip_verify: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUpdateRequest {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub bound_node_id: Option<String>,
+    #[serde(default)]
+    pub clear_bound_node: Option<bool>,
+    #[serde(default)]
+    pub account_password: Option<String>,
+    #[serde(default)]
+    pub clear_password: Option<bool>,
+    #[serde(default)]
+    pub recovery_email: Option<String>,
+    #[serde(default)]
+    pub clear_recovery_email: Option<bool>,
+    #[serde(default)]
+    pub totp_secret: Option<String>,
+    #[serde(default)]
+    pub clear_totp: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSwitchRequest {
+    #[serde(default)]
+    pub auto_restart: Option<bool>,
+    #[serde(default)]
+    pub reset_usage_anchor: Option<bool>,
+    #[serde(default)]
+    pub sync_seat_node: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountOAuthStartRequest {
+    #[serde(default)]
+    pub bound_node_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub open_browser: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountOAuthManualCallbackRequest {
+    pub session_id: String,
+    pub callback_input: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountOAuthCancelRequest {
+    pub session_id: String,
 }
 
 #[derive(Debug, Deserialize, Default)]

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppSeat, OverviewResponse, api, formatBytes, formatRate } from '../api';
-import { loadPrivacyMode, maskEndpoint, maskIp } from '../privacy';
+import { loadPrivacyMode, maskEmail, maskEndpoint, maskIp } from '../privacy';
 import { applyResolvedTheme, loadThemePreference, resolveTheme } from '../theme';
 import { isDesktopShell, sendWindowCommand, subscribeTrayVisibility } from '../windowBridge';
 import { CheckTinyIcon, GitHubIcon, RefreshSpinIcon } from './Icons';
@@ -212,6 +212,10 @@ export const TrayQuickPanel: React.FC = () => {
             subLine += ` · 实时 ↑${formatRate(snap.bytesTxPerSec ?? 0)} ↓${formatRate(snap.bytesRxPerSec ?? 0)}`;
           } else if (totalBytes > 0 && snap) {
             subLine += ` · ↑${formatBytes(snap.bytesTx)} ↓${formatBytes(snap.bytesRx)}`;
+          }
+
+          if ((seat.id === 'agy' || seat.id === 'antigravity') && overview?.accountPool?.activeEmail) {
+            subLine = `${maskEmail(overview.accountPool.activeEmail, privacyMode)} · ${subLine}`;
           }
 
           return (

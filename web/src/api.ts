@@ -149,7 +149,68 @@ export interface HubUiPreferences {
   lastWebDavSyncAt?: string | null;
   hasWebDavPassword?: boolean;
   hasSyncPassphrase?: boolean;
+  webDavSyncAccounts?: boolean;
+  agyOauthClientId?: string | null;
+  agyOauthClientSecret?: string | null;
+  hasAgyOauthClientSecret?: boolean;
   seatSortMode?: 'frequency' | 'manual';
+}
+
+export interface AccountPublicDto {
+  id: string;
+  platform: string;
+  email: string;
+  displayName?: string | null;
+  label?: string | null;
+  source: 'oauth' | 'rt' | 'local' | string;
+  boundNodeId?: string | null;
+  status: 'active' | 'valid' | 'revoked' | 'unverified' | string;
+  lastError?: string | null;
+  expiryTimestamp: number;
+  isActive: boolean;
+  hasRefreshToken: boolean;
+  hasPassword: boolean;
+  hasRecoveryEmail: boolean;
+  hasTotp: boolean;
+  createdAt: string;
+  lastRefreshedAt?: string | null;
+  lastSwitchedAt?: string | null;
+}
+
+export interface AccountSecretsDto {
+  id: string;
+  email: string;
+  password?: string | null;
+  recoveryEmail?: string | null;
+  totpSecret?: string | null;
+  totpCode?: string | null;
+  totpRemainingSec?: number | null;
+  totpError?: string | null;
+}
+
+export interface AccountPoolSummaryDto {
+  totalCount: number;
+  activeAccountId?: string | null;
+  activeEmail?: string | null;
+  accounts: AccountPublicDto[];
+}
+
+export interface AccountImportPreviewItem {
+  lineNumber: number;
+  email?: string | null;
+  label?: string | null;
+  valid: boolean;
+  error?: string | null;
+  hasRefreshToken: boolean;
+  hasPassword: boolean;
+  hasRecoveryEmail: boolean;
+  hasTotp: boolean;
+}
+
+export interface AccountSwitchStep {
+  step: string;
+  ok: boolean;
+  detail: string;
 }
 
 export interface SubscriptionSourceDto {
@@ -368,6 +429,7 @@ export interface OverviewResponse {
   preferences?: HubUiPreferences;
   nodes: ProxyNode[];
   subscriptions?: SubscriptionSourceDto[];
+  accountPool?: AccountPoolSummaryDto;
   trafficSnapshots: SeatTrafficSnapshot[];
   seatTakeovers?: SeatTakeoverStatus[];
   quotaSummary?: QuotaOverviewDto | null;
@@ -804,6 +866,113 @@ export const api = {
       { method: 'POST' },
       15000
     ),
+  focusSeatApp: (id: string) =>
+    requestJson<{ ok: boolean; message: string }>(
+      `/api/seats/${id}/focus`,
+      { method: 'POST' },
+      6000
+    ),
+  getAgyAccounts: () =>
+    requestJson<{
+      totalCount: number;
+      activeAccountId?: string | null;
+      activeEmail?: string | null;
+      oauthConfigured: boolean;
+      accounts: AccountPublicDto[];
+    }>('/api/accounts/antigravity'),
+  previewAgyImport: (rawText: string) =>
+    requestJson<{
+      total: number;
+      validCount: number;
+      credentialCount: number;
+      items: AccountImportPreviewItem[];
+    }>('/api/accounts/antigravity/import-preview', {
+      method: 'POST',
+      body: JSON.stringify({ rawText })
+    }),
+  importAgyRt: (body: { rawText: string; boundNodeId?: string; labelPrefix?: string; skipVerify?: boolean }) =>
+    requestJson<{
+      importedCount: number;
+      failedCount: number;
+      results: { lineNumber: number; ok: boolean; id?: string; email?: string | null; message: string }[];
+      accounts: AccountPublicDto[];
+    }>('/api/accounts/antigravity/import-rt', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }, 60000),
+  importLocalAgyAccount: () =>
+    requestJson<{ ok: boolean; account: AccountPublicDto; accounts: AccountPublicDto[] }>(
+      '/api/accounts/antigravity/import-local',
+      { method: 'POST' },
+      15000
+    ),
+  queryAgyAccountSecrets: (id: string) =>
+    requestJson<AccountSecretsDto>(`/api/accounts/antigravity/${encodeURIComponent(id)}/secrets`, {
+      method: 'POST'
+    }),
+  updateAgyAccount: (id: string, body: {
+    label?: string;
+    boundNodeId?: string;
+    clearBoundNode?: boolean;
+    accountPassword?: string;
+    clearPassword?: boolean;
+    recoveryEmail?: string;
+    clearRecoveryEmail?: boolean;
+    totpSecret?: string;
+    clearTotp?: boolean;
+  }) =>
+    requestJson<AccountPublicDto>(`/api/accounts/antigravity/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  deleteAgyAccount: (id: string) =>
+    requestJson<{ removed: number }>(`/api/accounts/antigravity/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }),
+  refreshAgyAccount: (id: string) =>
+    requestJson<{ ok: boolean; nodeName: string; account: AccountPublicDto }>(
+      `/api/accounts/antigravity/${encodeURIComponent(id)}/refresh`,
+      { method: 'POST' },
+      20000
+    ),
+  switchAgyAccount: (id: string, body?: { autoRestart?: boolean; resetUsageAnchor?: boolean; syncSeatNode?: boolean }) =>
+    requestJson<{
+      ok: boolean;
+      switchedEmail: string;
+      nodeName: string;
+      writtenTargets: string[];
+      launched: boolean;
+      message: string;
+      steps: AccountSwitchStep[];
+      accounts: AccountPublicDto[];
+    }>(`/api/accounts/antigravity/${encodeURIComponent(id)}/switch`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? { autoRestart: true, syncSeatNode: true })
+    }, 30000),
+  startAgyOAuth: (body: { boundNodeId?: string; label?: string; openBrowser?: boolean }) =>
+    requestJson<{ sessionId: string; authUrl: string; redirectUri: string; status: string }>(
+      '/api/accounts/antigravity/oauth/start',
+      { method: 'POST', body: JSON.stringify(body) },
+      12000
+    ),
+  getAgyOAuthStatus: (sessionId: string) =>
+    requestJson<{
+      sessionId: string;
+      status: 'pending' | 'exchanging' | 'completed' | 'cancelled' | 'error';
+      message?: string | null;
+      redirectUri: string;
+      account?: AccountPublicDto | null;
+    }>(`/api/accounts/antigravity/oauth/status?sessionId=${encodeURIComponent(sessionId)}`),
+  submitAgyOAuthManual: (sessionId: string, callbackInput: string) =>
+    requestJson<{ ok: boolean; account: AccountPublicDto }>('/api/accounts/antigravity/oauth/callback-manual', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, callbackInput })
+    }, 20000),
+  cancelAgyOAuth: (sessionId: string) =>
+    requestJson<{ ok: boolean }>('/api/accounts/antigravity/oauth/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId })
+    }),
   getInstances: () => requestJson<ManagedAppInstance[]>('/api/instances'),
   createInstance: (body: { baseSeatId: string; name: string; profileDir?: string; boundNodeId?: string; extraArgs?: string; workingDirectory?: string }) =>
     requestJson<ManagedAppInstance>('/api/instances', { method: 'POST', body: JSON.stringify(body) }),

@@ -15,6 +15,17 @@ once_cell.workspace = true
 dirs.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+url.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+rand.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

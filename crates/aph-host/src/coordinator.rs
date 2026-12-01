@@ -2,10 +2,14 @@
 //! 编排存储、物理网卡隔离、DNS、sing-box Sidecar、混合代理、健康巡检、纯净度评估、
 //! 应用接管、多开实例、遥测统计、配额客户端、WebDAV 同步、维护与后台守护任务。
 
-use aph_apps::{AppInstanceManager, AppProxyTakeoverService};
+use aph_apps::{
+    decode_jwt_email_unverified, read_local_antigravity_credential, AppInstanceManager,
+    AppProxyTakeoverService,
+};
 use aph_core::{
-    AppSeat, AppUpdateService, HubEventLogger, HubStateDocument, HubStateStore, LiveQuotaSnapshot,
-    ProjectMetadata, ProxyProtocol, StorageMaintenanceService, SubscriptionSource,
+    AccountPoolSummaryDto, AccountPublicDto, AppSeat, AppUpdateService, HubEventLogger,
+    HubStateDocument, HubStateStore, LiveQuotaSnapshot, ProjectMetadata, ProxyProtocol,
+    StorageMaintenanceService, SubscriptionSource,
 };
 use aph_net::{
     CleanDnsResolver, MixedProxyServer, NodeHealthChecker, NodePurityAnalyzer, PhysicalNicManager,
@@ -43,9 +47,27 @@ struct WsOverviewCache {
     bytes: String,
 }
 
+/// 一次性 OAuth 2.0 环回授权会话状态
+#[derive(Debug, Clone)]
+pub struct OAuthSessionRecord {
+    pub session_id: String,
+    pub state_token: String,
+    pub redirect_uri: String,
+    pub auth_url: String,
+    pub bound_node_id: Option<String>,
+    pub label: Option<String>,
+    /// "pending" | "exchanging" | "completed" | "cancelled" | "error"
+    pub status: String,
+    pub message: Option<String>,
+    pub account: Option<AccountPublicDto>,
+    pub cancel_token: CancellationToken,
+    pub created_at: Instant,
+}
+
 /// 跨平台核心运行时控制器
 pub struct HubCoordinator {
     pub is_verify_only: bool,
+    pub custom_user_home: Option<PathBuf>,
     pub store: Arc<HubStateStore>,
     pub doc: Mutex<HubStateDocument>,
     pub nic_manager: Arc<PhysicalNicManager>,
@@ -66,8 +88,12 @@ pub struct HubCoordinator {
     pub state_revision: AtomicI64,
     pub manual_verify_running: AtomicI32,
     pub sub_refresh_gate: Semaphore,
+    pub switch_lock: tokio::sync::Mutex<()>,
+    pub oauth_sessions: Mutex<HashMap<String, OAuthSessionRecord>>,
+    pub oauth_endpoint_override: Mutex<Option<(String, String)>>,
     pub shutdown_token: CancellationToken,
     ws_cache: Mutex<Option<WsOverviewCache>>,
+    local_cred_cache: Mutex<Option<(Instant, Option<String>, Option<String>)>>,
 }
 
 impl HubCoordinator {
@@ -142,6 +168,7 @@ impl HubCoordinator {
 
         let coord = Arc::new(Self {
             is_verify_only,
+            custom_user_home: opts.custom_user_home.clone(),
             store,
             doc: Mutex::new(doc),
             nic_manager,
@@ -162,8 +189,12 @@ impl HubCoordinator {
             state_revision: AtomicI64::new(0),
             manual_verify_running: AtomicI32::new(0),
             sub_refresh_gate: Semaphore::new(1),
+            switch_lock: tokio::sync::Mutex::new(()),
+            oauth_sessions: Mutex::new(HashMap::new()),
+            oauth_endpoint_override: Mutex::new(None),
             shutdown_token: CancellationToken::new(),
             ws_cache: Mutex::new(None),
+            local_cred_cache: Mutex::new(None),
         });
 
         Ok(coord)
@@ -446,9 +477,64 @@ impl HubCoordinator {
         merged
     }
 
+    pub fn invalidate_local_cred_cache(&self) {
+        if let Ok(mut guard) = self.local_cred_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    /// 5 秒 TTL 缓存读取本机 Antigravity 当前激活凭据摘要（仅 email 与 rt 用于匹配，绝不暴露前端）
+    pub fn read_cached_local_active_hints(&self) -> (Option<String>, Option<String>) {
+        if let Ok(guard) = self.local_cred_cache.lock() {
+            if let Some((at, ref em, ref rt)) = *guard {
+                if at.elapsed() < Duration::from_secs(5) {
+                    return (em.clone(), rt.clone());
+                }
+            }
+        }
+        let read_keyring = self.custom_user_home.is_none();
+        let (email_hint, rt_hint) = match read_local_antigravity_credential(
+            self.custom_user_home.as_deref(),
+            read_keyring,
+        ) {
+            Ok(Some(bundle)) => {
+                let email = bundle
+                    .id_token
+                    .as_deref()
+                    .and_then(decode_jwt_email_unverified)
+                    .map(|(e, _)| e);
+                (email, Some(bundle.refresh_token))
+            }
+            _ => (None, None),
+        };
+        if let Ok(mut guard) = self.local_cred_cache.lock() {
+            *guard = Some((Instant::now(), email_hint.clone(), rt_hint.clone()));
+        }
+        (email_hint, rt_hint)
+    }
+
+    pub fn build_account_pool_summary(&self, d: &HubStateDocument) -> AccountPoolSummaryDto {
+        let (active_email_hint, active_rt_hint) = self.read_cached_local_active_hints();
+        let accounts: Vec<AccountPublicDto> = d
+            .accounts
+            .iter()
+            .filter(|a| a.platform.eq_ignore_ascii_case("antigravity"))
+            .map(|a| a.to_public_dto(active_email_hint.as_deref(), active_rt_hint.as_deref()))
+            .collect();
+        let active_acct = accounts.iter().find(|a| a.is_active);
+        AccountPoolSummaryDto {
+            total_count: accounts.len(),
+            active_account_id: active_acct.map(|a| a.id.clone()),
+            active_email: active_acct
+                .map(|a| a.email.clone())
+                .or(active_email_hint),
+            accounts,
+        }
+    }
+
     /// 构造总览完整 JSON 负载（锁外采集网卡、进程接管、流量与配额快照）
     pub fn build_overview_payload(&self) -> Value {
-        let (iso_snap, mut ordered_seats, inst_snap, pref_snap, redacted_nodes, sub_dtos, mut quota_doc_snap) = {
+        let (iso_snap, mut ordered_seats, inst_snap, pref_snap, redacted_nodes, sub_dtos, account_pool, mut quota_doc_snap) = {
             let d = self.doc.lock().unwrap_or_else(|e| e.into_inner());
             let mut seats = d.seats.clone();
             seats.sort_by(|a, b| {
@@ -464,6 +550,7 @@ impl HubCoordinator {
                 quota_settings: d.quota_settings.clone(),
                 ..HubStateDocument::default()
             };
+            let pool = self.build_account_pool_summary(&d);
             (
                 d.isolation.to_redacted_copy(),
                 seats,
@@ -471,6 +558,7 @@ impl HubCoordinator {
                 d.preferences.to_redacted_copy(),
                 d.nodes.iter().map(|n| n.to_redacted_copy()).collect::<Vec<_>>(),
                 d.subscriptions.iter().map(|s| s.to_public_dto()).collect::<Vec<_>>(),
+                pool,
                 quota_doc,
             )
         };
@@ -531,6 +619,7 @@ impl HubCoordinator {
             "preferences": pref_snap,
             "nodes": redacted_nodes,
             "subscriptions": sub_dtos,
+            "accountPool": account_pool,
             "trafficSnapshots": traffic,
             "seatTakeovers": seat_takeovers,
             "quotaSummary": quota_summary,

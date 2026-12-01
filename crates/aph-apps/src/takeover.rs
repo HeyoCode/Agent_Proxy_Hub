@@ -396,6 +396,166 @@ impl AppProxyTakeoverService {
         }
     }
 
+    /// 将当前运行中的目标桌面应用主窗口还原并置顶聚焦（不重启、不中断对话）
+    pub fn focus_seat_window(&self, seat: &AppSeat) -> (bool, String) {
+        let base_seat_id = seat.id.split(":inst:").next().unwrap_or(&seat.id);
+        let base_lower = base_seat_id.to_lowercase();
+
+        let target_names: &[&str] = if base_lower == "agy" || base_lower == "antigravity" {
+            &["Antigravity"]
+        } else {
+            resolve_process_names(&base_lower)
+        };
+
+        if self.is_macos {
+            let app_name = match base_lower.as_str() {
+                "agy" | "antigravity" => "Antigravity",
+                "claude-desktop" => "Claude",
+                "chatgpt-desktop" => "ChatGPT",
+                "cursor" => "Cursor",
+                "windsurf" => "Windsurf",
+                "kiro" => "Kiro",
+                "vscode-copilot" => "Visual Studio Code",
+                "zed" => "Zed",
+                "trae" => "Trae",
+                "codebuddy" => "CodeBuddy",
+                _ => {
+                    return (
+                        false,
+                        format!("{} 为 CLI 终端工具，请直接点击「新开专线终端」", seat.name),
+                    )
+                }
+            };
+            return match Command::new("open").args(["-a", app_name]).spawn() {
+                Ok(_) => (true, format!("已将 {} 窗口唤起至前台", seat.name)),
+                Err(e) => (false, format!("唤起 {} 窗口失败: {e}", seat.name)),
+            };
+        }
+
+        #[cfg(windows)]
+        {
+            if target_names.is_empty() {
+                return (
+                    false,
+                    format!("{} 为 CLI 终端工具，请直接点击「新开专线终端」", seat.name),
+                );
+            }
+            let pids = collect_matching_pids(target_names, &base_lower);
+            if pids.is_empty() {
+                return (
+                    false,
+                    format!("未检测到运行中的 {} 进程，请先点击「专线启动」", seat.name),
+                );
+            }
+            if focus_top_level_window_for_pids(&pids) {
+                (true, format!("已将 {} 窗口还原并置顶聚焦", seat.name))
+            } else {
+                (
+                    false,
+                    format!(
+                        "检测到 {} 在后台运行，但未找到可聚焦主窗口（可能已最小化至托盘）",
+                        seat.name
+                    ),
+                )
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = target_names;
+            (false, format!("当前平台暂不支持自动置顶 {} 窗口", seat.name))
+        }
+    }
+
+    /// 仅供显式「一键切号并重启」调用：优雅关闭 Antigravity 主窗口并清理同目录伴生 daemon，严禁误杀本程序
+    pub async fn close_antigravity_gracefully(&self) -> (bool, usize, String) {
+        let my_pid = std::process::id();
+
+        let (initial_pids, install_dirs) = collect_antigravity_pids_and_dirs(my_pid);
+        if initial_pids.is_empty() {
+            self.invalidate_process_caches();
+            return (true, 0, "未检测到运行中的 Antigravity 进程".to_string());
+        }
+
+        // 第一阶段：发送优雅关闭信号（Windows WM_CLOSE / macOS AppleScript quit）
+        #[cfg(windows)]
+        {
+            post_wm_close_for_pids(&initial_pids);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("osascript")
+                .args(["-e", "tell application \"Antigravity\" to quit"])
+                .output();
+        }
+
+        // 等待最多 4.5 秒让 Antigravity 自行优雅刷盘退出
+        for _ in 0..18 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let (rem, _) = collect_antigravity_pids_and_dirs(my_pid);
+            if rem.is_empty() {
+                break;
+            }
+        }
+
+        // 第二阶段：定向清理残留的 Antigravity.exe 及同安装目录下伴生 language_server* daemon（防止切号复活旧账号）
+        let mut closed_count = initial_pids.len();
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        let mut leftover_killed = 0usize;
+        for (pid, proc_info) in sys.processes() {
+            let pid_u32 = pid.as_u32();
+            if pid_u32 == my_pid {
+                continue;
+            }
+            let raw_name = proc_info.name().to_string_lossy();
+            let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
+            let stem_lower = stem.to_ascii_lowercase();
+            if stem_lower.contains("agentproxyhub") || stem_lower.contains("agent_proxy_hub") {
+                continue;
+            }
+            let exe_lower = proc_info
+                .exe()
+                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+
+            let is_agy_main = stem_lower == "antigravity";
+            let is_agy_companion = (stem_lower.starts_with("language_server")
+                || stem_lower.contains("jetski"))
+                && install_dirs
+                    .iter()
+                    .any(|dir| !dir.is_empty() && exe_lower.starts_with(dir));
+
+            if (is_agy_main || is_agy_companion) && proc_info.kill() {
+                leftover_killed += 1;
+            }
+        }
+        if leftover_killed > 0 {
+            closed_count = closed_count.max(leftover_killed);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+
+        self.invalidate_process_caches();
+        (
+            true,
+            closed_count,
+            format!("已优雅关闭 Antigravity（处理 {closed_count} 个相关进程）"),
+        )
+    }
+
+    fn invalidate_process_caches(&self) {
+        if let Ok(mut guard) = self.inspect_cache.lock() {
+            *guard = None;
+        }
+        if let Ok(mut snap) = PROC_SNAPSHOT_CACHE.lock() {
+            snap.0 = Instant::now() - Duration::from_secs(60);
+        }
+    }
+
     /// 以独立进程环境变量注入/独立 User-Data-Dir 方式受控启动目标 AI 应用
     pub fn launch_with_proxy(
         &self,
@@ -2022,4 +2182,166 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
     process_names
         .iter()
         .any(|name| snapshot.contains(&name.to_lowercase()))
+}
+
+fn collect_antigravity_pids_and_dirs(my_pid: u32) -> (HashSet<u32>, Vec<String>) {
+    let mut pids = HashSet::new();
+    let mut dirs_set = HashSet::new();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    for (pid, proc_info) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == my_pid {
+            continue;
+        }
+        let raw_name = proc_info.name().to_string_lossy();
+        let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
+        if stem.eq_ignore_ascii_case("antigravity") {
+            pids.insert(pid_u32);
+            if let Some(dir) = proc_info.exe().and_then(|p| p.parent()) {
+                let d = dir.to_string_lossy().to_ascii_lowercase();
+                if !d.is_empty() {
+                    dirs_set.insert(d);
+                }
+            }
+        }
+    }
+    (pids, dirs_set.into_iter().collect())
+}
+
+#[cfg(windows)]
+fn collect_matching_pids(target_names: &[&str], seat_lower: &str) -> HashSet<u32> {
+    let my_pid = std::process::id();
+    let mut pids = HashSet::new();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    for (pid, proc_info) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == my_pid {
+            continue;
+        }
+        let raw_name = proc_info.name().to_string_lossy();
+        let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
+        if !target_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(stem))
+        {
+            continue;
+        }
+        let exe_lower = proc_info
+            .exe()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if seat_lower == "claude-desktop"
+            && (exe_lower.contains("npm")
+                || exe_lower.contains("nodejs")
+                || exe_lower.contains(".claude")
+                || exe_lower.contains("bun")
+                || exe_lower.contains("pnpm"))
+        {
+            continue;
+        }
+        if seat_lower == "chatgpt" && is_bundled_desktop_codex_path(Some(&exe_lower)) {
+            continue;
+        }
+        pids.insert(pid_u32);
+    }
+    pids
+}
+
+#[cfg(windows)]
+fn focus_top_level_window_for_pids(pids: &HashSet<u32>) -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindow, GetWindowTextLengthW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        GW_OWNER, SW_RESTORE,
+    };
+
+    struct FocusCtx<'a> {
+        pids: &'a HashSet<u32>,
+        found: Option<(HWND, u32)>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut FocusCtx<'_>) };
+        let mut proc_id: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut proc_id);
+        }
+        if !ctx.pids.contains(&proc_id) {
+            return 1;
+        }
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+        let title_len = unsafe { GetWindowTextLengthW(hwnd) };
+        if visible && owner.is_null() && title_len > 0 {
+            ctx.found = Some((hwnd, proc_id));
+            return 0;
+        }
+        1
+    }
+
+    let mut ctx = FocusCtx { pids, found: None };
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut FocusCtx<'_>) as LPARAM);
+    }
+    if let Some((hwnd, pid)) = ctx.found {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = AllowSetForegroundWindow(pid);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn post_wm_close_for_pids(pids: &HashSet<u32>) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
+        WM_CLOSE,
+    };
+
+    struct CloseCtx<'a> {
+        pids: &'a HashSet<u32>,
+    }
+
+    unsafe extern "system" fn enum_close_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &*(lparam as *const CloseCtx<'_>) };
+        let mut proc_id: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut proc_id);
+        }
+        if !ctx.pids.contains(&proc_id) {
+            return 1;
+        }
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+        if visible && owner.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        1
+    }
+
+    let ctx = CloseCtx { pids };
+    unsafe {
+        EnumWindows(Some(enum_close_cb), (&ctx as *const CloseCtx<'_>) as LPARAM);
+    }
 }

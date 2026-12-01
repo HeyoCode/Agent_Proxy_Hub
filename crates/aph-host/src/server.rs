@@ -1,5 +1,11 @@
 //! Axum 0.8 本地环回 HTTP + WebSocket 控制面服务（63 条 REST API + `/ws/events`）。
 
+use crate::accounts_api::{
+    api_delete_agy_account, api_import_agy_rt, api_import_local_agy_account, api_list_agy_accounts,
+    api_oauth_cancel, api_oauth_manual_callback, api_oauth_start, api_oauth_status,
+    api_preview_agy_import, api_query_agy_account_secrets, api_refresh_agy_account,
+    api_switch_agy_account, api_update_agy_account,
+};
 use crate::coordinator::{build_effective_seats, HubCoordinator, HubHostOptions};
 use crate::requests::*;
 use aph_core::{
@@ -16,7 +22,7 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Local;
 use futures_util::{SinkExt, StreamExt};
@@ -80,6 +86,53 @@ pub fn build_router(coord: Arc<HubCoordinator>, wwwroot: Option<PathBuf>) -> Rou
         .route("/api/seats/toggle-all", post(api_seats_toggle_all))
         .route("/api/seats/reorder", post(api_seats_reorder))
         .route("/api/seats/{id}/restart", post(api_seat_restart))
+        .route("/api/seats/{id}/focus", post(api_seat_focus))
+        // 3.3 Antigravity 多账号池、OAuth 2.0 授权、按需凭据查询与一键切号
+        .route("/api/accounts/antigravity", get(api_list_agy_accounts))
+        .route(
+            "/api/accounts/antigravity/import-preview",
+            post(api_preview_agy_import),
+        )
+        .route(
+            "/api/accounts/antigravity/import-rt",
+            post(api_import_agy_rt),
+        )
+        .route(
+            "/api/accounts/antigravity/import-local",
+            post(api_import_local_agy_account),
+        )
+        .route(
+            "/api/accounts/antigravity/oauth/start",
+            post(api_oauth_start),
+        )
+        .route(
+            "/api/accounts/antigravity/oauth/status",
+            get(api_oauth_status),
+        )
+        .route(
+            "/api/accounts/antigravity/oauth/callback-manual",
+            post(api_oauth_manual_callback),
+        )
+        .route(
+            "/api/accounts/antigravity/oauth/cancel",
+            post(api_oauth_cancel),
+        )
+        .route(
+            "/api/accounts/antigravity/{id}",
+            patch(api_update_agy_account).delete(api_delete_agy_account),
+        )
+        .route(
+            "/api/accounts/antigravity/{id}/secrets",
+            post(api_query_agy_account_secrets),
+        )
+        .route(
+            "/api/accounts/antigravity/{id}/refresh",
+            post(api_refresh_agy_account),
+        )
+        .route(
+            "/api/accounts/antigravity/{id}/switch",
+            post(api_switch_agy_account),
+        )
         // 3.5 多开隔离实例
         .route("/api/instances", get(api_get_instances).post(api_create_instance))
         .route("/api/instances/{id}", put(api_update_instance).delete(api_delete_instance))
@@ -737,6 +790,11 @@ async fn api_delete_node(
     for inst in &mut d.instances {
         if inst.bound_node_id == id {
             inst.bound_node_id = inst_fallback.clone();
+        }
+    }
+    for acct in &mut d.accounts {
+        if acct.bound_node_id.as_deref() == Some(id.as_str()) {
+            acct.bound_node_id = None;
         }
     }
     let _ = coord.store.save(&d);
@@ -2170,6 +2228,24 @@ async fn api_seat_restart(
     }))
 }
 
+async fn api_seat_focus(
+    State(coord): State<Arc<HubCoordinator>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult {
+    let seat = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = d.seats.iter().find(|s| s.id == id).cloned() else {
+            return err_json(StatusCode::NOT_FOUND, "未找到席位");
+        };
+        s
+    };
+    let svc = Arc::clone(&coord.takeover_service);
+    let (ok, message) = tokio::task::spawn_blocking(move || svc.focus_seat_window(&seat))
+        .await
+        .unwrap_or_else(|_| (false, "唤起目标窗口任务异常".to_string()));
+    ok_json(json!({ "ok": ok, "message": message }))
+}
+
 // ==================== 3.5 Managed Instances ====================
 
 async fn api_get_instances(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
@@ -2571,6 +2647,28 @@ async fn api_update_preferences(
             p.has_sync_passphrase = p.web_dav_sync_passphrase.is_some();
         }
     }
+    if let Some(v) = req.web_dav_sync_accounts {
+        p.web_dav_sync_accounts = v;
+    }
+    if let Some(cid) = req.agy_oauth_client_id {
+        let t = cid.trim();
+        p.agy_oauth_client_id = if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        };
+    }
+    if let Some(csec) = req.agy_oauth_client_secret {
+        if csec != "••••••••" {
+            let t = csec.trim();
+            p.agy_oauth_client_secret = if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            };
+            p.has_agy_oauth_client_secret = p.agy_oauth_client_secret.is_some();
+        }
+    }
     if let Some(sm) = req.seat_sort_mode.as_deref() {
         if matches!(sm, "frequency" | "manual") {
             p.seat_sort_mode = sm.to_string();
@@ -2702,6 +2800,10 @@ async fn api_webdav_pull(
         d.seats = restored.seats;
         d.instances = restored.instances;
         d.subscriptions = restored.subscriptions;
+        // 终审保护：若远端备份未启用账号同步（accounts 为空），保留本机现有账号与密码/2FA 档案
+        if !restored.accounts.is_empty() {
+            d.accounts = restored.accounts;
+        }
         d.custom_pricings = restored.custom_pricings;
         d.quota_settings = restored.quota_settings;
         d.preferences.last_web_dav_sync_at = Some(synced_at);
@@ -3167,9 +3269,9 @@ async fn api_version_jump(State(coord): State<Arc<HubCoordinator>>) -> ApiResult
                 "previousVersion": prev_str,
                 "currentVersion": current,
                 "highlights": [
-                    "全新 Tauri v2 + Rust 原生后端引擎（纯 Rustls 零 OpenSSL 依赖、内存与包体大幅缩减）",
-                    "100% 向下兼容 v0.8.x state.json 与 DPAPI/AES-GCM 加密凭据保险库",
-                    "完整继承 22 款 AI 应用接管、五维线路纯净度评估、Antigravity SQLite 只读遥测与全量 REST/WS API"
+                    "新增 Antigravity 多账号池：支持 Google OAuth 2.0 授权、RT 批量导入、一键捕获本机号、专属节点防撞 IP 绑定与一键切号专线重启",
+                    "支持自动解析并 DPAPI/AES 加密托管导入附带的登录密码、辅助邮箱与 2FA 密钥，账号卡片按需解密并内置实时 6 位 TOTP 动态码",
+                    "右侧栏升级 38px 通栏 4 态智能主操作按钮（未运行专线启动 / 运行中一键唤起置顶窗口 + 受控重启 / CLI 新开专线终端），完整保留原有监控项并修复顶栏新版徽章截断"
                 ]
             }))
         }

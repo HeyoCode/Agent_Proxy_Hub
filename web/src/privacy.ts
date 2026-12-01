@@ -52,3 +52,13 @@ export function maskGeneric(text: string | null | undefined, privacyMode: boolea
   if (text.length <= 4) return '••••';
   return `${text.slice(0, 2)}••••${text.slice(-2)}`;
 }
+
+export function maskEmail(email: string | null | undefined, privacyMode: boolean): string {
+  if (!email) return '—';
+  if (!privacyMode) return email;
+  const at = email.indexOf('@');
+  if (at <= 0) return maskGeneric(email, true);
+  const user = email.slice(0, at);
+  const domain = email.slice(at + 1);
+  return `${user.slice(0, Math.min(2, user.length))}***@${domain}`;
+}

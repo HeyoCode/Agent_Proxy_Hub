@@ -1,9 +1,20 @@
-//! Agent Proxy Hub 22 款 AI 应用接管与多开实例隔离模块。
+//! Agent Proxy Hub 22 款 AI 应用接管、Antigravity 多账号管理与多开实例隔离模块。
 
+pub mod agy_accounts;
 pub mod instances;
 pub mod jsonc;
 pub mod takeover;
 
+pub use agy_accounts::{
+    build_antigravity_credential_payload, build_google_oauth_authorize_url,
+    decode_base32_rfc4648, decode_jwt_email_unverified, exchange_google_auth_code,
+    fetch_google_userinfo, generate_totp_at, generate_totp_now, http_json_over_node,
+    normalize_totp_secret, parse_account_import_batch, parse_antigravity_credential_payload,
+    parse_manual_oauth_callback, read_local_antigravity_credential, refresh_google_access_token,
+    resolve_oauth_client_config, write_local_antigravity_credential, AntigravityTokenBundle,
+    GoogleUserInfo, OAuthClientConfig, OAuthError, OAuthTokenResponse, ParsedAccountImportItem,
+    WINDOWS_CRED_MAX_BYTES,
+};
 pub use instances::{AppInstanceManager, INSTANCE_PORT_BASE};
 pub use jsonc::{
     is_empty_json_object, parse_jsonc, strip_jsonc_to_valid_json, try_patch_object_in_place,

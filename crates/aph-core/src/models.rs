@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.1.0";
+    pub const VERSION: &'static str = "2.2.0";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -756,6 +756,14 @@ pub struct HubUiPreferences {
     #[serde(default)]
     pub has_sync_passphrase: bool,
     #[serde(default)]
+    pub web_dav_sync_accounts: bool,
+    #[serde(default)]
+    pub agy_oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub agy_oauth_client_secret: Option<String>,
+    #[serde(default)]
+    pub has_agy_oauth_client_secret: bool,
+    #[serde(default)]
     pub last_run_version: Option<String>,
     #[serde(default = "default_seat_sort_mode")]
     pub seat_sort_mode: String,
@@ -776,6 +784,10 @@ impl Default for HubUiPreferences {
             last_web_dav_sync_at: None,
             has_web_dav_password: false,
             has_sync_passphrase: false,
+            web_dav_sync_accounts: false,
+            agy_oauth_client_id: None,
+            agy_oauth_client_secret: None,
+            has_agy_oauth_client_secret: false,
             last_run_version: None,
             seat_sort_mode: default_seat_sort_mode(),
         }
@@ -787,6 +799,10 @@ impl HubUiPreferences {
         let has_pwd = self.web_dav_password.as_deref().is_some_and(|s| !s.is_empty());
         let has_pass = self
             .web_dav_sync_passphrase
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+        let has_oauth_secret = self
+            .agy_oauth_client_secret
             .as_deref()
             .is_some_and(|s| !s.is_empty());
         Self {
@@ -810,6 +826,14 @@ impl HubUiPreferences {
             last_web_dav_sync_at: self.last_web_dav_sync_at,
             has_web_dav_password: has_pwd || self.has_web_dav_password,
             has_sync_passphrase: has_pass || self.has_sync_passphrase,
+            web_dav_sync_accounts: self.web_dav_sync_accounts,
+            agy_oauth_client_id: self.agy_oauth_client_id.clone(),
+            agy_oauth_client_secret: if has_oauth_secret {
+                Some("••••••••".to_string())
+            } else {
+                None
+            },
+            has_agy_oauth_client_secret: has_oauth_secret || self.has_agy_oauth_client_secret,
             last_run_version: self.last_run_version.clone(),
             seat_sort_mode: if self.seat_sort_mode.eq_ignore_ascii_case("manual") {
                 "manual".to_string()
@@ -1444,6 +1468,202 @@ fn default_host_api_port() -> i32 {
     17880
 }
 
+fn default_account_id() -> String {
+    format!("acct_{}", new_short_hex(8))
+}
+
+fn default_account_platform() -> String {
+    "antigravity".to_string()
+}
+
+fn default_account_status() -> String {
+    "unverified".to_string()
+}
+
+/// 纳管 AI 多账号持久化模型（敏感字段均经 CredentialVault 加密落盘，列表绝不明文暴露）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedAccount {
+    #[serde(default = "default_account_id")]
+    pub id: String,
+    #[serde(default = "default_account_platform")]
+    pub platform: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    /// 账号接入来源："oauth" | "rt" | "local"
+    #[serde(default)]
+    pub source: String,
+    /// OAuth Refresh Token（持久化时加密）
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// OAuth Access Token（持久化时加密）
+    #[serde(default)]
+    pub access_token: Option<String>,
+    /// OAuth ID Token（持久化时加密）
+    #[serde(default)]
+    pub id_token: Option<String>,
+    /// Access Token 过期 Unix 时间戳（秒）
+    #[serde(default)]
+    pub expiry_timestamp: i64,
+    /// 可选账号登录密码（持久化时加密）
+    #[serde(default)]
+    pub account_password: Option<String>,
+    /// 可选辅助邮箱 / 密保邮箱（持久化时加密）
+    #[serde(default)]
+    pub recovery_email: Option<String>,
+    /// 可选 2FA TOTP 密钥（标准化 Base32，持久化时加密）
+    #[serde(default)]
+    pub totp_secret: Option<String>,
+    /// 账号专属绑定的出口节点 ID（为空则跟随席位当前绑定线路）
+    #[serde(default)]
+    pub bound_node_id: Option<String>,
+    /// "active" | "valid" | "revoked" | "unverified"
+    #[serde(default = "default_account_status")]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default = "now_local_fixed")]
+    pub created_at: DateTime<FixedOffset>,
+    #[serde(default)]
+    pub last_refreshed_at: Option<DateTime<FixedOffset>>,
+    #[serde(default)]
+    pub last_switched_at: Option<DateTime<FixedOffset>>,
+}
+
+impl Default for ManagedAccount {
+    fn default() -> Self {
+        Self {
+            id: default_account_id(),
+            platform: default_account_platform(),
+            email: String::new(),
+            display_name: None,
+            label: None,
+            source: "rt".to_string(),
+            refresh_token: None,
+            access_token: None,
+            id_token: None,
+            expiry_timestamp: 0,
+            account_password: None,
+            recovery_email: None,
+            totp_secret: None,
+            bound_node_id: None,
+            status: default_account_status(),
+            last_error: None,
+            created_at: now_local_fixed(),
+            last_refreshed_at: None,
+            last_switched_at: None,
+        }
+    }
+}
+
+impl ManagedAccount {
+    /// 导出脱敏公共 DTO（绝不包含任何 Token、密码、辅助邮箱或 2FA 密钥明文）
+    pub fn to_public_dto(
+        &self,
+        active_email_hint: Option<&str>,
+        active_rt_hint: Option<&str>,
+    ) -> AccountPublicDto {
+        let is_active_by_rt = active_rt_hint
+            .filter(|s| !s.is_empty())
+            .zip(self.refresh_token.as_deref().filter(|s| !s.is_empty()))
+            .is_some_and(|(a, b)| a == b);
+        let is_active_by_email = active_email_hint
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(|e| !self.email.trim().is_empty() && e.eq_ignore_ascii_case(&self.email));
+        let is_active = is_active_by_rt || is_active_by_email;
+
+        AccountPublicDto {
+            id: self.id.clone(),
+            platform: self.platform.clone(),
+            email: self.email.clone(),
+            display_name: self.display_name.clone(),
+            label: self.label.clone(),
+            source: if self.source.trim().is_empty() {
+                "rt".to_string()
+            } else {
+                self.source.clone()
+            },
+            bound_node_id: self.bound_node_id.clone(),
+            status: self.status.clone(),
+            last_error: self.last_error.clone(),
+            expiry_timestamp: self.expiry_timestamp,
+            is_active,
+            has_refresh_token: self
+                .refresh_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_password: self
+                .account_password
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            has_recovery_email: self
+                .recovery_email
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            has_totp: self
+                .totp_secret
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            created_at: self.created_at,
+            last_refreshed_at: self.last_refreshed_at,
+            last_switched_at: self.last_switched_at,
+        }
+    }
+}
+
+/// 账号池列表脱敏公共视图
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPublicDto {
+    pub id: String,
+    pub platform: String,
+    pub email: String,
+    pub display_name: Option<String>,
+    pub label: Option<String>,
+    pub source: String,
+    pub bound_node_id: Option<String>,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub expiry_timestamp: i64,
+    pub is_active: bool,
+    pub has_refresh_token: bool,
+    pub has_password: bool,
+    pub has_recovery_email: bool,
+    pub has_totp: bool,
+    #[serde(default = "now_local_fixed")]
+    pub created_at: DateTime<FixedOffset>,
+    pub last_refreshed_at: Option<DateTime<FixedOffset>>,
+    pub last_switched_at: Option<DateTime<FixedOffset>>,
+}
+
+/// 按需安全查询的单账号凭据档案（仅经 POST /secrets + Cache-Control: no-store 返回）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSecretsDto {
+    pub id: String,
+    pub email: String,
+    pub password: Option<String>,
+    pub recovery_email: Option<String>,
+    pub totp_secret: Option<String>,
+    pub totp_code: Option<String>,
+    pub totp_remaining_sec: Option<u32>,
+    pub totp_error: Option<String>,
+}
+
+/// 供 /api/overview 与 /ws/events 同步推送的轻量化账号池摘要
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPoolSummaryDto {
+    pub total_count: usize,
+    pub active_account_id: Option<String>,
+    pub active_email: Option<String>,
+    pub accounts: Vec<AccountPublicDto>,
+}
+
 /// 持久化整体状态文档（对应 ~/.agent-proxy-hub/state.json）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1458,6 +1678,8 @@ pub struct HubStateDocument {
     pub instances: Vec<ManagedAppInstance>,
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionSource>,
+    #[serde(default)]
+    pub accounts: Vec<ManagedAccount>,
     #[serde(default)]
     pub custom_pricings: Vec<ModelPricingRule>,
     #[serde(default)]
@@ -1476,6 +1698,7 @@ impl Default for HubStateDocument {
             seats: Vec::new(),
             instances: Vec::new(),
             subscriptions: Vec::new(),
+            accounts: Vec::new(),
             custom_pricings: Vec::new(),
             quota_settings: QuotaBudgetSettings::default(),
             preferences: HubUiPreferences::default(),
@@ -1485,7 +1708,7 @@ impl Default for HubStateDocument {
 }
 
 impl HubStateDocument {
-    /// 收集所有被席位（主线路 / 前置中转 / 备用容灾）与多开隔离实例引用的节点 ID
+    /// 收集所有被席位（主线路 / 前置中转 / 备用容灾）、多开隔离实例与纳管账号引用的节点 ID
     pub fn get_referenced_node_ids(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
         for seat in &self.seats {
@@ -1502,6 +1725,11 @@ impl HubStateDocument {
         for inst in &self.instances {
             if !inst.bound_node_id.trim().is_empty() {
                 ids.insert(inst.bound_node_id.clone());
+            }
+        }
+        for acct in &self.accounts {
+            if let Some(id) = acct.bound_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                ids.insert(id.to_string());
             }
         }
         ids

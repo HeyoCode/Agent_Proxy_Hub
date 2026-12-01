@@ -1,0 +1,1444 @@
+//! Antigravity 多账号池、Google OAuth 2.0 环回授权、按需加密凭据查询（密码/2FA）与一键专线切号 REST API 处理器。
+
+use crate::coordinator::{build_effective_seats, HubCoordinator, OAuthSessionRecord};
+use crate::requests::*;
+use crate::server::open_url_in_default_browser;
+use aph_apps::{
+    build_google_oauth_authorize_url, decode_jwt_email_unverified, exchange_google_auth_code,
+    fetch_google_userinfo, generate_totp_now, normalize_totp_secret, parse_account_import_batch,
+    parse_manual_oauth_callback, read_local_antigravity_credential, refresh_google_access_token,
+    resolve_oauth_client_config, write_local_antigravity_credential, AntigravityTokenBundle,
+    OAuthClientConfig, OAuthError,
+};
+use aph_core::{
+    new_short_hex, utc_now_fixed, AccountSecretsDto, HubEventLogger, IsolationSettings,
+    ManagedAccount, ProxyNode, SeatQuotaRule,
+};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{Duration as ChronoDuration, Local, Utc};
+use serde_json::{json, Value};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+type ApiResult = (StatusCode, Json<Value>);
+
+fn ok_json<T: serde::Serialize>(v: T) -> ApiResult {
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(v).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+fn err_json(status: StatusCode, msg: impl Into<String>) -> ApiResult {
+    (status, Json(json!({ "message": msg.into() })))
+}
+
+fn resolve_oauth_cfg(coord: &HubCoordinator) -> Result<OAuthClientConfig, OAuthError> {
+    let (cid, csec) = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            d.preferences.agy_oauth_client_id.clone(),
+            d.preferences.agy_oauth_client_secret.clone(),
+        )
+    };
+    let mut cfg = match resolve_oauth_client_config(cid.as_deref(), csec.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Ok(guard) = coord.oauth_endpoint_override.lock() {
+                if guard.is_some() {
+                    OAuthClientConfig {
+                        client_id: "test-client-id".to_string(),
+                        client_secret: "test-client-secret".to_string(),
+                        token_endpoint_override: None,
+                        userinfo_endpoint_override: None,
+                    }
+                } else {
+                    return Err(e);
+                }
+            } else {
+                return Err(e);
+            }
+        }
+    };
+    if let Ok(guard) = coord.oauth_endpoint_override.lock() {
+        if let Some((ref tok_ep, ref ui_ep)) = *guard {
+            cfg.token_endpoint_override = Some(tok_ep.clone());
+            cfg.userinfo_endpoint_override = Some(ui_ep.clone());
+        }
+    }
+    Ok(cfg)
+}
+
+/// 解析目标账号或 agy 席位使用的 (landing_node, relay_node, isolation)
+fn resolve_account_route(
+    coord: &HubCoordinator,
+    preferred_node_id: Option<&str>,
+) -> Result<(ProxyNode, Option<ProxyNode>, IsolationSettings), String> {
+    let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+    let agy_seat = d
+        .seats
+        .iter()
+        .find(|s| s.id.eq_ignore_ascii_case("agy") || s.id.eq_ignore_ascii_case("antigravity"));
+
+    let chosen_id = preferred_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| agy_seat.and_then(|s| s.bound_node_id.as_deref()));
+
+    let landing = chosen_id
+        .and_then(|id| d.nodes.iter().find(|n| n.id == id))
+        .or_else(|| d.nodes.first())
+        .cloned()
+        .ok_or_else(|| "当前线路池没有任何可用节点，请先添加出口线路".to_string())?;
+
+    let relay = agy_seat
+        .and_then(|s| s.relay_node_id.as_deref())
+        .filter(|rid| *rid != landing.id)
+        .and_then(|rid| d.nodes.iter().find(|n| n.id == rid))
+        .cloned();
+
+    Ok((landing, relay, d.isolation.clone()))
+}
+
+fn upsert_account_locked(
+    accounts: &mut Vec<ManagedAccount>,
+    incoming: ManagedAccount,
+) -> ManagedAccount {
+    let existing_idx = accounts.iter().position(|a| {
+        if !incoming.email.trim().is_empty()
+            && !a.email.trim().is_empty()
+            && a.email.eq_ignore_ascii_case(&incoming.email)
+        {
+            return true;
+        }
+        incoming
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .zip(a.refresh_token.as_deref().filter(|s| !s.is_empty()))
+            .is_some_and(|(r1, r2)| r1 == r2)
+    });
+
+    if let Some(idx) = existing_idx {
+        let a = &mut accounts[idx];
+        if !incoming.email.trim().is_empty() {
+            a.email = incoming.email;
+        }
+        if incoming.display_name.is_some() {
+            a.display_name = incoming.display_name;
+        }
+        if incoming
+            .label
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            a.label = incoming.label;
+        }
+        if incoming.refresh_token.is_some() {
+            a.refresh_token = incoming.refresh_token;
+        }
+        if incoming.access_token.is_some() {
+            a.access_token = incoming.access_token;
+        }
+        if incoming.id_token.is_some() {
+            a.id_token = incoming.id_token;
+        }
+        if incoming.expiry_timestamp > 0 {
+            a.expiry_timestamp = incoming.expiry_timestamp;
+        }
+        // 关键保护：重新导入 RT 或重新 OAuth 时保留已有密码/辅邮/2FA/绑定节点，仅在新值非空时覆盖
+        if incoming
+            .account_password
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            a.account_password = incoming.account_password;
+        }
+        if incoming
+            .recovery_email
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            a.recovery_email = incoming.recovery_email;
+        }
+        if incoming
+            .totp_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            a.totp_secret = incoming.totp_secret;
+        }
+        if incoming
+            .bound_node_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            a.bound_node_id = incoming.bound_node_id;
+        }
+        if !incoming.source.trim().is_empty() {
+            a.source = incoming.source;
+        }
+        a.status = incoming.status;
+        a.last_error = incoming.last_error;
+        a.last_refreshed_at = incoming.last_refreshed_at.or(a.last_refreshed_at);
+        a.clone()
+    } else {
+        accounts.push(incoming.clone());
+        incoming
+    }
+}
+
+// ==================== 1. 列出账号池 ====================
+
+pub async fn api_list_agy_accounts(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
+    let summary = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        coord.build_account_pool_summary(&d)
+    };
+    let oauth_configured = resolve_oauth_cfg(&coord).is_ok();
+    ok_json(json!({
+        "totalCount": summary.total_count,
+        "activeAccountId": summary.active_account_id,
+        "activeEmail": summary.active_email,
+        "oauthConfigured": oauth_configured,
+        "accounts": summary.accounts,
+    }))
+}
+
+// ==================== 2. 导入文本预览解析（零网络开销） ====================
+
+pub async fn api_preview_agy_import(
+    Json(req): Json<AccountImportPreviewRequest>,
+) -> ApiResult {
+    let items = parse_account_import_batch(&req.raw_text);
+    let valid_count = items.iter().filter(|i| i.valid).count();
+    let credential_count = items
+        .iter()
+        .filter(|i| i.account_password.is_some() || i.totp_secret.is_some() || i.recovery_email.is_some())
+        .count();
+    // 预览只返回脱敏摘要与布尔字段标签，不回显明文密码/RT/2FA 密钥
+    let preview: Vec<Value> = items
+        .iter()
+        .map(|i| {
+            json!({
+                "lineNumber": i.line_number,
+                "email": i.email,
+                "label": i.label,
+                "valid": i.valid,
+                "error": i.error,
+                "hasRefreshToken": i.refresh_token.is_some(),
+                "hasPassword": i.account_password.is_some(),
+                "hasRecoveryEmail": i.recovery_email.is_some(),
+                "hasTotp": i.totp_secret.is_some(),
+            })
+        })
+        .collect();
+    ok_json(json!({
+        "total": items.len(),
+        "validCount": valid_count,
+        "credentialCount": credential_count,
+        "items": preview,
+    }))
+}
+
+// ==================== 3. 批量/单条 RT 导入（附带密码/辅邮/2FA 自动托管） ====================
+
+pub async fn api_import_agy_rt(
+    State(coord): State<Arc<HubCoordinator>>,
+    Json(req): Json<AccountImportRtRequest>,
+) -> ApiResult {
+    let parsed = parse_account_import_batch(&req.raw_text);
+    if parsed.is_empty() {
+        return err_json(StatusCode::BAD_REQUEST, "未检测到任何可导入内容");
+    }
+
+    let skip_verify = req.skip_verify.unwrap_or(false);
+    let oauth_cfg = if skip_verify {
+        None
+    } else {
+        match resolve_oauth_cfg(&coord) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string());
+            }
+        }
+    };
+
+    let (landing, relay, iso) = match resolve_account_route(&coord, req.bound_node_id.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+
+    let label_prefix = req
+        .label_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut imported = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::with_capacity(parsed.len());
+
+    for (idx, item) in parsed.into_iter().enumerate() {
+        if !item.valid {
+            failed += 1;
+            results.push(json!({
+                "lineNumber": item.line_number,
+                "ok": false,
+                "email": item.email,
+                "message": item.error.unwrap_or_else(|| "缺少有效 Refresh Token".to_string()),
+            }));
+            continue;
+        }
+        let rt = item.refresh_token.unwrap_or_default();
+
+        // 批量导入节流防 Google 并发风控（首条不等待）
+        if idx > 0 && !skip_verify {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        }
+
+        let (email, display_name, access_token, id_token, expiry_ts, status, last_error) =
+            if let Some(ref cfg) = oauth_cfg {
+                match refresh_google_access_token(
+                    &coord.connector,
+                    relay.as_ref(),
+                    &landing,
+                    &iso,
+                    cfg,
+                    &rt,
+                )
+                .await
+                {
+                    Ok(tok) => {
+                        let exp = Utc::now().timestamp() + tok.expires_in;
+                        let jwt_hint = tok.id_token.as_deref().and_then(decode_jwt_email_unverified);
+                        let ui = fetch_google_userinfo(
+                            &coord.connector,
+                            relay.as_ref(),
+                            &landing,
+                            &iso,
+                            cfg,
+                            &tok.access_token,
+                        )
+                        .await
+                        .ok();
+                        let resolved_email = ui
+                            .as_ref()
+                            .map(|u| u.email.clone())
+                            .or_else(|| jwt_hint.as_ref().map(|(e, _)| e.clone()))
+                            .or_else(|| item.email.clone())
+                            .unwrap_or_else(|| format!("agy-{}@unknown.local", new_short_hex(6)));
+                        let resolved_name = ui
+                            .and_then(|u| u.display_name)
+                            .or_else(|| jwt_hint.and_then(|(_, n)| n));
+                        (
+                            resolved_email,
+                            resolved_name,
+                            Some(tok.access_token),
+                            tok.id_token,
+                            exp,
+                            "valid".to_string(),
+                            None,
+                        )
+                    }
+                    Err(OAuthError::Revoked(msg)) => {
+                        failed += 1;
+                        results.push(json!({
+                            "lineNumber": item.line_number,
+                            "ok": false,
+                            "email": item.email,
+                            "message": msg,
+                        }));
+                        continue;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        results.push(json!({
+                            "lineNumber": item.line_number,
+                            "ok": false,
+                            "email": item.email,
+                            "message": e.to_string(),
+                        }));
+                        continue;
+                    }
+                }
+            } else {
+                let fallback_email = item
+                    .email
+                    .clone()
+                    .unwrap_or_else(|| format!("agy-{}@imported.local", new_short_hex(6)));
+                (
+                    fallback_email,
+                    None,
+                    None,
+                    None,
+                    0,
+                    "unverified".to_string(),
+                    None,
+                )
+            };
+
+        let merged_label = match (item.label, label_prefix.as_ref()) {
+            (Some(l), _) if !l.trim().is_empty() => Some(l),
+            (_, Some(p)) => Some(p.clone()),
+            _ => None,
+        };
+
+        let acct = ManagedAccount {
+            id: format!("acct_{}", new_short_hex(8)),
+            platform: "antigravity".to_string(),
+            email: email.clone(),
+            display_name,
+            label: merged_label,
+            source: "rt".to_string(),
+            refresh_token: Some(rt),
+            access_token,
+            id_token,
+            expiry_timestamp: expiry_ts,
+            account_password: item.account_password,
+            recovery_email: item.recovery_email,
+            totp_secret: item.totp_secret,
+            bound_node_id: req
+                .bound_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            status,
+            last_error,
+            created_at: Local::now().fixed_offset(),
+            last_refreshed_at: if !skip_verify {
+                Some(Local::now().fixed_offset())
+            } else {
+                None
+            },
+            last_switched_at: None,
+        };
+
+        let saved = {
+            let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+            let s = upsert_account_locked(&mut d.accounts, acct);
+            let _ = coord.store.save(&d);
+            s
+        };
+        imported += 1;
+        results.push(json!({
+            "lineNumber": item.line_number,
+            "ok": true,
+            "id": saved.id,
+            "email": saved.email,
+            "message": "已加密入库",
+        }));
+    }
+
+    coord.bump_revision();
+    HubEventLogger::default_logger().info(
+        "ACCOUNT",
+        format!("Antigravity RT 导入完成：成功 {imported} 条，失败 {failed} 条（路由={}）", landing.name),
+    );
+    let summary = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        coord.build_account_pool_summary(&d)
+    };
+    ok_json(json!({
+        "importedCount": imported,
+        "failedCount": failed,
+        "results": results,
+        "accounts": summary.accounts,
+    }))
+}
+
+// ==================== 4. 一键捕获本机当前激活账号 ====================
+
+pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
+    let read_keyring = coord.custom_user_home.is_none();
+    let bundle = match read_local_antigravity_credential(coord.custom_user_home.as_deref(), read_keyring) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return err_json(
+                StatusCode::NOT_FOUND,
+                "未在本机检测到已登录的 Antigravity 凭据（Credential Manager / jetski-standalone-oauth-token）",
+            )
+        }
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let jwt_hint = bundle
+        .id_token
+        .as_deref()
+        .and_then(decode_jwt_email_unverified);
+
+    let (email, display_name) = if let Some((e, n)) = jwt_hint {
+        (e, n)
+    } else if !bundle.access_token.trim().is_empty() {
+        if let (Ok(cfg), Ok((landing, relay, iso))) =
+            (resolve_oauth_cfg(&coord), resolve_account_route(&coord, None))
+        {
+            match fetch_google_userinfo(
+                &coord.connector,
+                relay.as_ref(),
+                &landing,
+                &iso,
+                &cfg,
+                &bundle.access_token,
+            )
+            .await
+            {
+                Ok(u) => (u.email, u.display_name),
+                Err(_) => (format!("local-{}@antigravity.local", new_short_hex(6)), None),
+            }
+        } else {
+            (format!("local-{}@antigravity.local", new_short_hex(6)), None)
+        }
+    } else {
+        (format!("local-{}@antigravity.local", new_short_hex(6)), None)
+    };
+
+    let agy_node_id = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        d.seats
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case("agy"))
+            .and_then(|s| s.bound_node_id.clone())
+    };
+
+    let incoming = ManagedAccount {
+        id: format!("acct_{}", new_short_hex(8)),
+        platform: "antigravity".to_string(),
+        email: email.clone(),
+        display_name,
+        label: Some("本机捕获账号".to_string()),
+        source: "local".to_string(),
+        refresh_token: Some(bundle.refresh_token),
+        access_token: if bundle.access_token.is_empty() {
+            None
+        } else {
+            Some(bundle.access_token)
+        },
+        id_token: bundle.id_token,
+        expiry_timestamp: bundle.expiry_timestamp,
+        bound_node_id: agy_node_id,
+        status: "valid".to_string(),
+        last_refreshed_at: Some(Local::now().fixed_offset()),
+        ..ManagedAccount::default()
+    };
+
+    let (saved, summary) = {
+        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let s = upsert_account_locked(&mut d.accounts, incoming);
+        let _ = coord.store.save(&d);
+        let pool = coord.build_account_pool_summary(&d);
+        (s, pool)
+    };
+    coord.invalidate_local_cred_cache();
+    coord.bump_revision();
+    HubEventLogger::default_logger().info(
+        "ACCOUNT",
+        format!("已捕获本机当前 Antigravity 账号 ({}) 并加密归档至账号池", saved.email),
+    );
+    ok_json(json!({
+        "ok": true,
+        "account": saved.to_public_dto(Some(&saved.email), saved.refresh_token.as_deref()),
+        "accounts": summary.accounts,
+    }))
+}
+
+// ==================== 5. 按需安全查询密码 / 辅邮 / 实时 2FA（POST + no-store + Sec-Fetch-Site） ====================
+
+pub async fn api_query_agy_account_secrets(
+    State(coord): State<Arc<HubCoordinator>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Some(sfs) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        if sfs.eq_ignore_ascii_case("cross-site") {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "message": "Forbidden: cross-site secret access denied" })),
+            )
+                .into_response();
+        }
+    }
+
+    let acct_opt = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        d.accounts.iter().find(|a| a.id == id).cloned()
+    };
+    let Some(acct) = acct_opt else {
+        return err_json(StatusCode::NOT_FOUND, "未找到指定账号").into_response();
+    };
+
+    let (totp_code, totp_remaining_sec, totp_error) = match acct.totp_secret.as_deref() {
+        Some(secret) if !secret.trim().is_empty() => match generate_totp_now(secret) {
+            Ok((code, rem)) => (Some(code), Some(rem), None),
+            Err(e) => (None, None, Some(e)),
+        },
+        _ => (None, None, None),
+    };
+
+    let dto = AccountSecretsDto {
+        id: acct.id,
+        email: acct.email,
+        password: acct.account_password,
+        recovery_email: acct.recovery_email,
+        totp_secret: acct.totp_secret,
+        totp_code,
+        totp_remaining_sec,
+        totp_error,
+    };
+
+    let mut resp = (StatusCode::OK, Json(dto)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+    );
+    resp.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+// ==================== 6. 更新账号备注 / 绑定节点 / 凭据档案（三态防误清） ====================
+
+pub async fn api_update_agy_account(
+    State(coord): State<Arc<HubCoordinator>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<AccountUpdateRequest>,
+) -> ApiResult {
+    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) else {
+        return err_json(StatusCode::NOT_FOUND, "未找到指定账号");
+    };
+
+    if let Some(label) = req.label {
+        let trimmed = label.trim();
+        acct.label = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    if req.clear_bound_node.unwrap_or(false) {
+        acct.bound_node_id = None;
+    } else if let Some(node_id) = req.bound_node_id {
+        let trimmed = node_id.trim();
+        acct.bound_node_id = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    if req.clear_password.unwrap_or(false) {
+        acct.account_password = None;
+    } else if let Some(pwd) = req.account_password {
+        if !pwd.is_empty() && pwd != "••••••••" {
+            acct.account_password = Some(pwd);
+        }
+    }
+
+    if req.clear_recovery_email.unwrap_or(false) {
+        acct.recovery_email = None;
+    } else if let Some(rec) = req.recovery_email {
+        let trimmed = rec.trim();
+        acct.recovery_email = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    if req.clear_totp.unwrap_or(false) {
+        acct.totp_secret = None;
+    } else if let Some(raw_totp) = req.totp_secret {
+        let trimmed = raw_totp.trim();
+        if !trimmed.is_empty() && trimmed != "••••••••" {
+            match normalize_totp_secret(trimmed) {
+                Ok(norm) => acct.totp_secret = Some(norm),
+                Err(e) => return err_json(StatusCode::BAD_REQUEST, format!("2FA 密钥无效: {e}")),
+            }
+        }
+    }
+
+    let (active_email_hint, active_rt_hint) = coord.read_cached_local_active_hints();
+    let dto = acct.to_public_dto(active_email_hint.as_deref(), active_rt_hint.as_deref());
+    let _ = coord.store.save(&d);
+    coord.bump_revision();
+    ok_json(dto)
+}
+
+// ==================== 7. 删除账号记录 ====================
+
+pub async fn api_delete_agy_account(
+    State(coord): State<Arc<HubCoordinator>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult {
+    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+    let before = d.accounts.len();
+    d.accounts.retain(|a| a.id != id);
+    if d.accounts.len() == before {
+        return err_json(StatusCode::NOT_FOUND, "未找到指定账号");
+    }
+    let _ = coord.store.save(&d);
+    coord.bump_revision();
+    ok_json(json!({ "removed": 1 }))
+}
+
+// ==================== 8. 单账号经绑定独立出口检活刷新 ====================
+
+pub async fn api_refresh_agy_account(
+    State(coord): State<Arc<HubCoordinator>>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult {
+    let oauth_cfg = match resolve_oauth_cfg(&coord) {
+        Ok(c) => c,
+        Err(e) => return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string()),
+    };
+
+    let (rt, bound_node_id) = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(acct) = d.accounts.iter().find(|a| a.id == id) else {
+            return err_json(StatusCode::NOT_FOUND, "未找到指定账号");
+        };
+        let Some(rt) = acct.refresh_token.clone().filter(|s| !s.is_empty()) else {
+            return err_json(StatusCode::BAD_REQUEST, "该账号缺少 Refresh Token，无法刷新");
+        };
+        (rt, acct.bound_node_id.clone())
+    };
+
+    let (landing, relay, iso) = match resolve_account_route(&coord, bound_node_id.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+
+    match refresh_google_access_token(&coord.connector, relay.as_ref(), &landing, &iso, &oauth_cfg, &rt).await {
+        Ok(tok) => {
+            let exp = Utc::now().timestamp() + tok.expires_in;
+            let ui = fetch_google_userinfo(
+                &coord.connector,
+                relay.as_ref(),
+                &landing,
+                &iso,
+                &oauth_cfg,
+                &tok.access_token,
+            )
+            .await
+            .ok();
+            let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) else {
+                return err_json(StatusCode::NOT_FOUND, "账号已被删除");
+            };
+            acct.access_token = Some(tok.access_token);
+            if tok.id_token.is_some() {
+                acct.id_token = tok.id_token;
+            }
+            acct.expiry_timestamp = exp;
+            if let Some(u) = ui {
+                acct.email = u.email;
+                if u.display_name.is_some() {
+                    acct.display_name = u.display_name;
+                }
+            }
+            acct.status = "valid".to_string();
+            acct.last_error = None;
+            acct.last_refreshed_at = Some(Local::now().fixed_offset());
+            let (ae, art) = coord.read_cached_local_active_hints();
+            let dto = acct.to_public_dto(ae.as_deref(), art.as_deref());
+            let _ = coord.store.save(&d);
+            coord.bump_revision();
+            ok_json(json!({ "ok": true, "nodeName": landing.name, "account": dto }))
+        }
+        Err(OAuthError::Revoked(msg)) => {
+            let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
+                acct.status = "revoked".to_string();
+                acct.last_error = Some(msg.clone());
+                let _ = coord.store.save(&d);
+            }
+            coord.bump_revision();
+            err_json(StatusCode::UNAUTHORIZED, msg)
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
+                acct.last_error = Some(msg.clone());
+                let _ = coord.store.save(&d);
+            }
+            coord.bump_revision();
+            err_json(StatusCode::BAD_GATEWAY, msg)
+        }
+    }
+}
+
+// ==================== 9. 一键切号并联动专线启动（互斥锁 + 预检先行 + 失败回滚） ====================
+
+pub async fn api_switch_agy_account(
+    State(coord): State<Arc<HubCoordinator>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<AccountSwitchRequest>,
+) -> ApiResult {
+    let _switch_guard = coord.switch_lock.lock().await;
+    let auto_restart = req.auto_restart.unwrap_or(true);
+    let sync_seat_node = req.sync_seat_node.unwrap_or(true);
+    let reset_usage_anchor = req.reset_usage_anchor.unwrap_or(false);
+
+    let target_acct = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        d.accounts.iter().find(|a| a.id == id).cloned()
+    };
+    let Some(mut target_acct) = target_acct else {
+        return err_json(StatusCode::NOT_FOUND, "未找到目标账号");
+    };
+    let Some(rt) = target_acct
+        .refresh_token
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return err_json(StatusCode::BAD_REQUEST, "该账号缺少 Refresh Token，无法切号");
+    };
+
+    let mut steps: Vec<Value> = Vec::new();
+
+    // Step 1: 解析目标出口线路，若设置了国家门禁则在关闭旧窗口前执行预检
+    let (landing, relay, iso) = match resolve_account_route(&coord, target_acct.bound_node_id.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+
+    let agy_seat_for_guard = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        d.seats
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case("agy"))
+            .cloned()
+    };
+    if let Some(ref seat) = agy_seat_for_guard {
+        if seat
+            .expected_country_code
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+        {
+            let check = coord
+                .health_checker
+                .check_seat_country_guard(seat, Some(&landing), &iso, relay.as_ref())
+                .await;
+            if !check.passed {
+                return err_json(
+                    StatusCode::PRECONDITION_FAILED,
+                    format!("切号前国家门禁预检拦截（未关闭当前窗口）：{}", check.reason),
+                );
+            }
+            steps.push(json!({ "step": "preflight", "ok": true, "detail": format!("出口线路「{}」国家门禁预检通过 ({})", landing.name, check.exit_ip) }));
+        } else {
+            steps.push(json!({ "step": "preflight", "ok": true, "detail": format!("目标专属出口线路：{}", landing.name) }));
+        }
+    }
+
+    // Step 2: 经目标专属节点刷新 Access Token（若已有未过期 Token 且未配置 OAuth Client 则降级复用现有 Token）
+    let now_ts = Utc::now().timestamp();
+    let fresh_bundle = match resolve_oauth_cfg(&coord) {
+        Ok(cfg) => {
+            match refresh_google_access_token(&coord.connector, relay.as_ref(), &landing, &iso, &cfg, &rt).await {
+                Ok(tok) => {
+                    let exp_ts = now_ts + tok.expires_in;
+                    let expiry_rfc = (Utc::now() + ChronoDuration::seconds(tok.expires_in)).to_rfc3339();
+                    target_acct.access_token = Some(tok.access_token.clone());
+                    if tok.id_token.is_some() {
+                        target_acct.id_token = tok.id_token.clone();
+                    }
+                    target_acct.expiry_timestamp = exp_ts;
+                    target_acct.status = "valid".to_string();
+                    target_acct.last_error = None;
+                    target_acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                    steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」刷新最新 Access Token", landing.name) }));
+                    AntigravityTokenBundle {
+                        access_token: tok.access_token,
+                        token_type: tok.token_type,
+                        refresh_token: rt.clone(),
+                        expiry: expiry_rfc,
+                        expiry_timestamp: exp_ts,
+                        id_token: target_acct.id_token.clone(),
+                    }
+                }
+                Err(OAuthError::Revoked(msg)) => {
+                    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(a) = d.accounts.iter_mut().find(|a| a.id == id) {
+                        a.status = "revoked".to_string();
+                        a.last_error = Some(msg.clone());
+                        let _ = coord.store.save(&d);
+                    }
+                    coord.bump_revision();
+                    return err_json(
+                        StatusCode::UNAUTHORIZED,
+                        format!("切号已保护中止（未关闭当前窗口）：{msg}"),
+                    );
+                }
+                Err(e) => {
+                    return err_json(
+                        StatusCode::BAD_GATEWAY,
+                        format!("经专线刷新 Token 失败（未关闭当前窗口）：{e}"),
+                    );
+                }
+            }
+        }
+        Err(cfg_err) => {
+            // 若该账号已存有 Access Token（例如本机捕获号）仍允许直接切换凭据
+            if let Some(existing_at) = target_acct
+                .access_token
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let exp_ts = if target_acct.expiry_timestamp > now_ts {
+                    target_acct.expiry_timestamp
+                } else {
+                    now_ts + 3000
+                };
+                let expiry_rfc = chrono::DateTime::<Utc>::from_timestamp(exp_ts, 0)
+                    .unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(50))
+                    .to_rfc3339();
+                steps.push(json!({ "step": "refresh", "ok": true, "detail": "复用本地已存 Access Token 切号" }));
+                AntigravityTokenBundle {
+                    access_token: existing_at,
+                    token_type: "Bearer".to_string(),
+                    refresh_token: rt.clone(),
+                    expiry: expiry_rfc,
+                    expiry_timestamp: exp_ts,
+                    id_token: target_acct.id_token.clone(),
+                }
+            } else {
+                return err_json(StatusCode::PRECONDITION_REQUIRED, cfg_err.to_string());
+            }
+        }
+    };
+
+    // Step 3: 备份当前本机在用凭据快照（未收录则自动归档，防止原号丢失；半途写失败可回滚）
+    let write_keyring = coord.custom_user_home.is_none();
+    let prev_local_bundle =
+        read_local_antigravity_credential(coord.custom_user_home.as_deref(), write_keyring)
+            .ok()
+            .flatten();
+    if let Some(ref prev) = prev_local_bundle {
+        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let already_saved = d
+            .accounts
+            .iter()
+            .any(|a| a.refresh_token.as_deref() == Some(prev.refresh_token.as_str()));
+        if !already_saved && !prev.refresh_token.trim().is_empty() {
+            let (em, name) = prev
+                .id_token
+                .as_deref()
+                .and_then(decode_jwt_email_unverified)
+                .unwrap_or_else(|| (format!("backup-{}@antigravity.local", new_short_hex(5)), None));
+            d.accounts.push(ManagedAccount {
+                id: format!("acct_{}", new_short_hex(8)),
+                platform: "antigravity".to_string(),
+                email: em,
+                display_name: name,
+                label: Some("切号前自动备份原号".to_string()),
+                source: "local".to_string(),
+                refresh_token: Some(prev.refresh_token.clone()),
+                access_token: if prev.access_token.is_empty() {
+                    None
+                } else {
+                    Some(prev.access_token.clone())
+                },
+                id_token: prev.id_token.clone(),
+                expiry_timestamp: prev.expiry_timestamp,
+                status: "valid".to_string(),
+                ..ManagedAccount::default()
+            });
+            let _ = coord.store.save(&d);
+        }
+    }
+
+    // Step 4: 同步切换 agy 席位绑定线路并确保独立端口已启用
+    let launch_seat_opt = {
+        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = d.accounts.iter_mut().find(|a| a.id == id) {
+            a.access_token = target_acct.access_token.clone();
+            a.id_token = target_acct.id_token.clone();
+            a.expiry_timestamp = target_acct.expiry_timestamp;
+            a.status = target_acct.status.clone();
+            a.last_error = None;
+            a.last_refreshed_at = target_acct.last_refreshed_at;
+            a.last_switched_at = Some(Local::now().fixed_offset());
+        }
+        if reset_usage_anchor {
+            let mut rule = d
+                .quota_settings
+                .get_seat_rule("agy")
+                .cloned()
+                .unwrap_or_else(SeatQuotaRule::default);
+            rule.reset_since = Some(utc_now_fixed());
+            d.quota_settings.set_seat_rule("agy", rule);
+        }
+        let mut seat_clone = None;
+        if let Some(seat) = d.seats.iter_mut().find(|s| s.id.eq_ignore_ascii_case("agy")) {
+            if sync_seat_node {
+                if let Some(ref bn) = target_acct.bound_node_id {
+                    if !bn.trim().is_empty() {
+                        seat.bound_node_id = Some(bn.clone());
+                    }
+                }
+            }
+            if auto_restart && !seat.enabled {
+                seat.enabled = true;
+            }
+            seat_clone = Some(seat.clone());
+        }
+        let _ = coord.store.save(&d);
+        if !coord.is_verify_only {
+            let eff = build_effective_seats(&d);
+            coord.proxy_server.update_topology(&eff, &d.nodes, &d.isolation);
+        }
+        seat_clone
+    };
+
+    // Step 5: 若开启自动重启，先优雅关闭旧 Antigravity + 同目录伴生 daemon
+    if auto_restart {
+        let (_, closed_cnt, close_msg) = coord.takeover_service.close_antigravity_gracefully().await;
+        steps.push(json!({ "step": "close", "ok": true, "detail": format!("{close_msg} ({closed_cnt})") }));
+    }
+
+    // Step 6: 原子写入系统凭据 + jetski-standalone-oauth-token (+ CLI / 1.x state.vscdb)，失败自动回滚
+    let written_targets = match write_local_antigravity_credential(
+        &fresh_bundle,
+        coord.custom_user_home.as_deref(),
+        write_keyring,
+    ) {
+        Ok(targets) => {
+            steps.push(json!({ "step": "write", "ok": true, "detail": format!("已原子写入：{}", targets.join(" + ")) }));
+            targets
+        }
+        Err(write_err) => {
+            if let Some(ref prev) = prev_local_bundle {
+                let _ = write_local_antigravity_credential(
+                    prev,
+                    coord.custom_user_home.as_deref(),
+                    write_keyring,
+                );
+            }
+            return err_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("写入新账号凭据失败（已自动回滚旧凭据）：{write_err}"),
+            );
+        }
+    };
+
+    // Step 7: 自动携带 :17893 代理与 WebRTC 防护参数拉起 Antigravity
+    let mut launch_msg = "仅切换了登录凭据（未自动重启）".to_string();
+    let mut launched = false;
+    if auto_restart {
+        if let Some(ref seat) = launch_seat_opt {
+            let exit_tz = if iso.align_exit_timezone_on_launch {
+                landing.purity.as_ref().and_then(|p| p.exit_timezone.as_deref())
+            } else {
+                None
+            };
+            let (ok, msg) = coord.takeover_service.launch_with_proxy(
+                seat,
+                None,
+                None,
+                None,
+                iso.inject_web_rtc_guard,
+                exit_tz,
+            );
+            launched = ok;
+            launch_msg = msg.clone();
+            steps.push(json!({ "step": "launch", "ok": ok, "detail": msg }));
+        }
+    }
+
+    coord.invalidate_local_cred_cache();
+    coord.bump_revision();
+    HubEventLogger::default_logger().info(
+        "ACCOUNT",
+        format!(
+            "已完成 Antigravity 切号至 {}（出口={} · 重启拉起={}）",
+            target_acct.email, landing.name, auto_restart
+        ),
+    );
+
+    let summary = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        coord.build_account_pool_summary(&d)
+    };
+    ok_json(json!({
+        "ok": true,
+        "switchedEmail": target_acct.email,
+        "nodeName": landing.name,
+        "writtenTargets": written_targets,
+        "launched": launched,
+        "message": if auto_restart { launch_msg } else { format!("已切换至 {}，请手动重启 Antigravity 生效", target_acct.email) },
+        "steps": steps,
+        "accounts": summary.accounts,
+    }))
+}
+
+// ==================== 10. Google OAuth 2.0 双栈环回授权流程 ====================
+
+async fn bind_oauth_dual_stack_loopback() -> Result<(TcpListener, Option<TcpListener>, u16, String), String> {
+    let v4 = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .map_err(|e| format!("绑定本地 OAuth 环回监听失败: {e}"))?;
+    let port = v4
+        .local_addr()
+        .map_err(|e| format!("读取本地 OAuth 端口失败: {e}"))?
+        .port();
+    let v6 = TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)))
+        .await
+        .ok();
+    let host = if v6.is_some() { "localhost" } else { "127.0.0.1" };
+    Ok((v4, v6, port, format!("http://{host}:{port}/oauth-callback")))
+}
+
+async fn complete_oauth_exchange(
+    coord: Arc<HubCoordinator>,
+    session_id: String,
+    code: String,
+    provided_state: Option<String>,
+) -> Result<aph_core::AccountPublicDto, String> {
+    let (expected_state, redirect_uri, bound_node_id, label) = {
+        let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = sessions.get_mut(&session_id) else {
+            return Err("OAuth 授权会话不存在或已过期".to_string());
+        };
+        if rec.status == "cancelled" {
+            return Err("该 OAuth 授权会话已取消".to_string());
+        }
+        if let Some(ref st) = provided_state {
+            if st != &rec.state_token {
+                rec.status = "error".to_string();
+                rec.message = Some("CSRF state 校验不匹配，已拦截异常回调".to_string());
+                return Err("CSRF state 校验失败，请重新发起授权".to_string());
+            }
+        }
+        rec.status = "exchanging".to_string();
+        rec.message = Some("正在经由选定独立出口线路换取 Refresh Token...".to_string());
+        (
+            rec.state_token.clone(),
+            rec.redirect_uri.clone(),
+            rec.bound_node_id.clone(),
+            rec.label.clone(),
+        )
+    };
+    let _ = expected_state;
+
+    let oauth_cfg = resolve_oauth_cfg(&coord).map_err(|e| e.to_string())?;
+    let (landing, relay, iso) = resolve_account_route(&coord, bound_node_id.as_deref())?;
+
+    let tok = exchange_google_auth_code(
+        &coord.connector,
+        relay.as_ref(),
+        &landing,
+        &iso,
+        &oauth_cfg,
+        &code,
+        &redirect_uri,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(rt) = tok.refresh_token.filter(|s| !s.trim().is_empty()) else {
+        return Err(
+            "Google 未返回 Refresh Token（可能此前已授权过，请在 Google 账号安全中心撤销旧授权后重试，确保 prompt=consent 生效）"
+                .to_string(),
+        );
+    };
+
+    let jwt_hint = tok.id_token.as_deref().and_then(decode_jwt_email_unverified);
+    let ui = fetch_google_userinfo(
+        &coord.connector,
+        relay.as_ref(),
+        &landing,
+        &iso,
+        &oauth_cfg,
+        &tok.access_token,
+    )
+    .await
+    .ok();
+    let email = ui
+        .as_ref()
+        .map(|u| u.email.clone())
+        .or_else(|| jwt_hint.as_ref().map(|(e, _)| e.clone()))
+        .ok_or_else(|| "无法从 Google OAuth 响应中解析账号邮箱".to_string())?;
+    let display_name = ui
+        .and_then(|u| u.display_name)
+        .or_else(|| jwt_hint.and_then(|(_, n)| n));
+
+    let incoming = ManagedAccount {
+        id: format!("acct_{}", new_short_hex(8)),
+        platform: "antigravity".to_string(),
+        email: email.clone(),
+        display_name,
+        label,
+        source: "oauth".to_string(),
+        refresh_token: Some(rt),
+        access_token: Some(tok.access_token),
+        id_token: tok.id_token,
+        expiry_timestamp: Utc::now().timestamp() + tok.expires_in,
+        bound_node_id,
+        status: "valid".to_string(),
+        last_refreshed_at: Some(Local::now().fixed_offset()),
+        ..ManagedAccount::default()
+    };
+
+    let dto = {
+        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = upsert_account_locked(&mut d.accounts, incoming);
+        let _ = coord.store.save(&d);
+        let (ae, art) = coord.read_cached_local_active_hints();
+        saved.to_public_dto(ae.as_deref(), art.as_deref())
+    };
+
+    {
+        let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = sessions.get_mut(&session_id) {
+            rec.status = "completed".to_string();
+            rec.message = Some(format!("授权成功：已通过「{}」加密入库 {}", landing.name, dto.email));
+            rec.account = Some(dto.clone());
+            rec.cancel_token.cancel();
+        }
+    }
+    coord.bump_revision();
+    HubEventLogger::default_logger().info(
+        "ACCOUNT",
+        format!("Google OAuth 授权入库成功：{}（出口={}）", dto.email, landing.name),
+    );
+    Ok(dto)
+}
+
+async fn handle_single_oauth_http_conn(
+    mut stream: tokio::net::TcpStream,
+    coord: Arc<HubCoordinator>,
+    session_id: String,
+    expected_state: String,
+) -> bool {
+    let mut buf = [0u8; 4096];
+    let Ok(n) = stream.read(&mut buf).await else {
+        return false;
+    };
+    let req_line = String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let path_q = req_line.split_whitespace().nth(1).unwrap_or("");
+    if !path_q.starts_with("/oauth-callback") {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+            .await;
+        return false;
+    }
+
+    let full_url = format!("http://localhost{path_q}");
+    let (ok, html_body) = match parse_manual_oauth_callback(&full_url) {
+        Ok((code, state)) => {
+            if state.as_deref() != Some(expected_state.as_str()) {
+                (
+                    false,
+                    "<h2>CSRF State 校验失败</h2><p>请返回 Agent Proxy Hub 重新发起授权。</p>"
+                        .to_string(),
+                )
+            } else {
+                match complete_oauth_exchange(coord, session_id, code, state).await {
+                    Ok(acct) => (
+                        true,
+                        format!(
+                            "<h2>授权成功</h2><p>账号 <b>{}</b> 已通过独立专线安全加密入库，可关闭此标签页返回 Agent Proxy Hub。</p>",
+                            acct.email
+                        ),
+                    ),
+                    Err(e) => (
+                        false,
+                        format!("<h2>换取 Token 失败</h2><p>{e}</p>"),
+                    ),
+                }
+            }
+        }
+        Err(e) => (false, format!("<h2>授权未完成</h2><p>{e}</p>")),
+    };
+
+    let html = format!(
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>Agent Proxy Hub OAuth</title>\
+         <style>body{{font-family:system-ui,sans-serif;background:#14192D;color:#F1F4FA;display:grid;place-items:center;min-height:100vh;margin:0;}}\
+         .box{{background:#1C233D;border:1px solid rgba(108,120,255,.35);border-radius:14px;padding:28px 34px;max-width:460px;text-align:center;}}</style></head>\
+         <body><div class='box'>{html_body}</div></body></html>"
+    );
+    let resp = format!(
+        "HTTP/1.1 {} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        if ok { 200 } else { 400 },
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+    true
+}
+
+pub async fn api_oauth_start(
+    State(coord): State<Arc<HubCoordinator>>,
+    Json(req): Json<AccountOAuthStartRequest>,
+) -> ApiResult {
+    let oauth_cfg = match resolve_oauth_cfg(&coord) {
+        Ok(c) => c,
+        Err(e) => return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string()),
+    };
+
+    let (v4_listener, v6_listener, _port, redirect_uri) = match bind_oauth_dual_stack_loopback().await {
+        Ok(b) => b,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let session_id = format!("oauth_{}", new_short_hex(12));
+    // 32 字节（64 位十六进制）高熵随机 CSRF state
+    let state_token = format!("{}{}", new_short_hex(32), new_short_hex(32));
+    let auth_url = match build_google_oauth_authorize_url(&oauth_cfg.client_id, &redirect_uri, &state_token) {
+        Ok(u) => u,
+        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let cancel_token = CancellationToken::new();
+    let rec = OAuthSessionRecord {
+        session_id: session_id.clone(),
+        state_token: state_token.clone(),
+        redirect_uri: redirect_uri.clone(),
+        auth_url: auth_url.clone(),
+        bound_node_id: req
+            .bound_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        label: req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        status: "pending".to_string(),
+        message: Some("等待浏览器完成 Google 授权回调（5 分钟内有效）...".to_string()),
+        account: None,
+        cancel_token: cancel_token.clone(),
+        created_at: Instant::now(),
+    };
+
+    {
+        let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // 清理 10 分钟以上旧会话防内存累积
+        sessions.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(600));
+        sessions.insert(session_id.clone(), rec);
+    }
+
+    // 启动后台双栈监听任务（5 分钟自动超时回收）
+    let bg_coord = Arc::clone(&coord);
+    let bg_sid = session_id.clone();
+    let bg_state = state_token.clone();
+    let bg_ct = cancel_token.clone();
+    tokio::spawn(async move {
+        let timeout = tokio::time::sleep(Duration::from_secs(300));
+        tokio::pin!(timeout);
+        loop {
+            let accepted = tokio::select! {
+                _ = bg_ct.cancelled() => break,
+                _ = bg_coord.shutdown_token.cancelled() => break,
+                _ = &mut timeout => {
+                    let mut sessions = bg_coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(s) = sessions.get_mut(&bg_sid) {
+                        if s.status == "pending" {
+                            s.status = "error".to_string();
+                            s.message = Some("OAuth 授权监听已超时（5 分钟），请重新发起".to_string());
+                        }
+                    }
+                    break;
+                }
+                res = v4_listener.accept() => res.ok().map(|(s, _)| s),
+                res = async {
+                    match v6_listener.as_ref() {
+                        Some(l) => l.accept().await.ok().map(|(s, _)| s),
+                        None => std::future::pending().await,
+                    }
+                } => res,
+            };
+            if let Some(stream) = accepted {
+                if handle_single_oauth_http_conn(
+                    stream,
+                    Arc::clone(&bg_coord),
+                    bg_sid.clone(),
+                    bg_state.clone(),
+                )
+                .await
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    if req.open_browser.unwrap_or(false) {
+        let _ = open_url_in_default_browser(&auth_url);
+    }
+
+    ok_json(json!({
+        "sessionId": session_id,
+        "authUrl": auth_url,
+        "redirectUri": redirect_uri,
+        "status": "pending",
+    }))
+}
+
+pub async fn api_oauth_status(
+    State(coord): State<Arc<HubCoordinator>>,
+    Query(q): Query<OAuthStatusQuery>,
+) -> ApiResult {
+    let sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rec) = sessions.get(&q.session_id) else {
+        return err_json(StatusCode::NOT_FOUND, "未找到该 OAuth 会话");
+    };
+    ok_json(json!({
+        "sessionId": rec.session_id,
+        "status": rec.status,
+        "message": rec.message,
+        "redirectUri": rec.redirect_uri,
+        "account": rec.account,
+    }))
+}
+
+pub async fn api_oauth_manual_callback(
+    State(coord): State<Arc<HubCoordinator>>,
+    Json(req): Json<AccountOAuthManualCallbackRequest>,
+) -> ApiResult {
+    let (code, state) = match parse_manual_oauth_callback(&req.callback_input) {
+        Ok(v) => v,
+        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+    };
+    match complete_oauth_exchange(coord, req.session_id, code, state).await {
+        Ok(acct) => ok_json(json!({ "ok": true, "account": acct })),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub async fn api_oauth_cancel(
+    State(coord): State<Arc<HubCoordinator>>,
+    Json(req): Json<AccountOAuthCancelRequest>,
+) -> ApiResult {
+    let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = sessions.get_mut(&req.session_id) {
+        rec.status = "cancelled".to_string();
+        rec.message = Some("已取消本次 OAuth 授权监听".to_string());
+        rec.cancel_token.cancel();
+    }
+    ok_json(json!({ "ok": true }))
+}

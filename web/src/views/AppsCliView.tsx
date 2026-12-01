@@ -11,6 +11,7 @@ import {
   SeatBrandIcon
 } from '../components/Icons';
 import { SegmentedTabs } from '../components/SegmentedTabs';
+import { AntigravityAccountPool } from '../components/AntigravityAccountPool';
 import { maskIp } from '../privacy';
 
 interface Props {
@@ -33,6 +34,7 @@ export const AppsCliView: React.FC<Props> = ({
   onToast
 }) => {
   const [cliTab, setCliTab] = useState<'ps' | 'zsh' | 'ssh' | 'claude' | 'agy'>(data.os === 'mac' ? 'zsh' : 'ps');
+  const [subView, setSubView] = useState<'takeover' | 'accounts'>('takeover');
   const [sshHost, setSshHost] = useState('dev@your-remote-server');
   const [copied, setCopied] = useState(false);
   const [busySeat, setBusySeat] = useState<string | null>(null);
@@ -307,9 +309,39 @@ export const AppsCliView: React.FC<Props> = ({
 
   const hiddenSeatsCount = data.seats.filter(s => s.isHidden).length;
   const visibleSeats = filteredSeats.filter(s => showHidden || !s.isHidden);
+  const agyAccountCount = data.accountPool?.totalCount ?? 0;
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '1.18fr 1fr', gap: 18, alignItems: 'start' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <SegmentedTabs<'takeover' | 'accounts'>
+          value={subView}
+          onChange={setSubView}
+          items={[
+            { value: 'takeover', label: '应用接管与 CLI', count: data.seats.length },
+            { value: 'accounts', label: 'Antigravity 账号池', count: agyAccountCount }
+          ]}
+        />
+        {subView === 'takeover' && agyAccountCount > 0 && (
+          <button
+            type="button"
+            className="btn-pill btn-soft btn-sm"
+            onClick={() => setSubView('accounts')}
+          >
+            Antigravity 账号池（{agyAccountCount} 个已托管）→
+          </button>
+        )}
+      </div>
+
+      {subView === 'accounts' ? (
+        <AntigravityAccountPool
+          data={data}
+          privacyMode={privacyMode}
+          onReload={onReload}
+          onToast={onToast}
+        />
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: '1.18fr 1fr', gap: 18, alignItems: 'start' }}>
       <div className="surface-card surface-card-pad">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 4 }}>
           <span className="card-title-sm">AI 应用无损接管与独立端口映射</span>
@@ -768,6 +800,8 @@ export const AppsCliView: React.FC<Props> = ({
           </form>
         </div>
       </div>
+        </div>
+      )}
     </div>
   );
 };

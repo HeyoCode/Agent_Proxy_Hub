@@ -1,0 +1,1296 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AccountImportPreviewItem,
+  AccountPublicDto,
+  AccountSecretsDto,
+  AccountSwitchStep,
+  OverviewResponse,
+  api
+} from '../api';
+import { CustomSelect, SelectOption } from './CustomSelect';
+import { maskEmail, maskIp } from '../privacy';
+
+interface Props {
+  data: OverviewResponse;
+  privacyMode?: boolean;
+  onReload: () => Promise<void>;
+  onToast: (msg: string) => void;
+}
+
+const AVATAR_GRADIENTS = [
+  'linear-gradient(135deg,#10B981,#059669)',
+  'linear-gradient(135deg,#6C78FF,#4A56E2)',
+  'linear-gradient(135deg,#0EA5E9,#2563EB)',
+  'linear-gradient(135deg,#8B5CF6,#6366F1)',
+  'linear-gradient(135deg,#F59E0B,#D97706)'
+];
+
+function formatTotpDisplay(code?: string | null): string {
+  if (!code || code.length !== 6) return code ?? '—';
+  return `${code.slice(0, 3)} ${code.slice(3)}`;
+}
+
+function formatExpiryLabel(expiryTimestamp: number, status: string): { text: string; tone: 'emerald' | 'amber' | 'coral' | 'slate' } {
+  if (status === 'revoked') return { text: 'RT 已失效', tone: 'coral' };
+  if (status === 'unverified') return { text: '待验活', tone: 'slate' };
+  if (!expiryTimestamp || expiryTimestamp <= 0) return { text: 'RT 有效', tone: 'emerald' };
+  const diffMin = Math.round((expiryTimestamp * 1000 - Date.now()) / 60000);
+  if (diffMin > 5) return { text: `Token 有效 · ${diffMin}m`, tone: 'emerald' };
+  return { text: 'RT 有效 · 切号自动续期', tone: 'emerald' };
+}
+
+export const AntigravityAccountPool: React.FC<Props> = ({
+  data,
+  privacyMode = false,
+  onReload,
+  onToast
+}) => {
+  const accounts = data.accountPool?.accounts ?? [];
+  const activeEmailTop = data.accountPool?.activeEmail ?? accounts.find(a => a.isActive)?.email ?? null;
+  const agySeat = data.seats.find(s => s.id === 'agy');
+  const agyPort = agySeat?.localPort ?? 17893;
+
+  const [autoRestart, setAutoRestart] = useState(true);
+  const [resetUsageAnchor, setResetUsageAnchor] = useState(false);
+  const [searchText, setSearchText] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'valid' | 'revoked'>('all');
+
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [capturingLocal, setCapturingLocal] = useState(false);
+  const [refreshingAll, setRefreshingAll] = useState(false);
+  const [switchBanner, setSwitchBanner] = useState<{ title: string; steps: AccountSwitchStep[] } | null>(null);
+
+  // 折叠加密凭据抽屉状态（单次按需解密 + 30 秒自动收起 + TOTP 实时倒计时）
+  const [openVaultId, setOpenVaultId] = useState<string | null>(null);
+  const [vaultSecrets, setVaultSecrets] = useState<AccountSecretsDto | null>(null);
+  const [loadingVault, setLoadingVault] = useState(false);
+  const [revealPassword, setRevealPassword] = useState(false);
+  const [revealTotpSecret, setRevealTotpSecret] = useState(false);
+  const [totpRemain, setTotpRemain] = useState<number>(0);
+  const autoHideTimerRef = useRef<number | null>(null);
+
+  // 弹窗 1：Google OAuth 2.0 授权
+  const [oauthOpen, setOauthOpen] = useState(false);
+  const [oauthNodeId, setOauthNodeId] = useState<string>(agySeat?.boundNodeId ?? '');
+  const [oauthLabel, setOauthLabel] = useState('');
+  const [oauthSessionId, setOauthSessionId] = useState<string | null>(null);
+  const [oauthAuthUrl, setOauthAuthUrl] = useState<string>('');
+  const [oauthRedirectUri, setOauthRedirectUri] = useState<string>('');
+  const [oauthStatusText, setOauthStatusText] = useState<string>('');
+  const [oauthManualInput, setOauthManualInput] = useState('');
+  const [oauthBusy, setOauthBusy] = useState(false);
+
+  // 弹窗 2：批量 / 单条导入 RT + 密码 + 辅邮 + 2FA
+  const [rtOpen, setRtOpen] = useState(false);
+  const [rtText, setRtText] = useState('');
+  const [rtNodeId, setRtNodeId] = useState<string>(agySeat?.boundNodeId ?? '');
+  const [rtLabelPrefix, setRtLabelPrefix] = useState('');
+  const [rtSkipVerify, setRtSkipVerify] = useState(false);
+  const [rtPreview, setRtPreview] = useState<{
+    total: number;
+    validCount: number;
+    credentialCount: number;
+    items: AccountImportPreviewItem[];
+  } | null>(null);
+  const [rtImporting, setRtImporting] = useState(false);
+
+  // 弹窗 3：编辑单账号备注与密码 / 辅邮 / 2FA 凭据
+  const [editAccount, setEditAccount] = useState<AccountPublicDto | null>(null);
+  const [editLabel, setEditLabel] = useState('');
+  const [editPassword, setEditPassword] = useState('');
+  const [editClearPassword, setEditClearPassword] = useState(false);
+  const [editRecovery, setEditRecovery] = useState('');
+  const [editClearRecovery, setEditClearRecovery] = useState(false);
+  const [editTotp, setEditTotp] = useState('');
+  const [editClearTotp, setEditClearTotp] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // 弹窗 4：OAuth Client 高级配置 & WebDAV 账号同步开关
+  const [cfgOpen, setCfgOpen] = useState(false);
+  const [cfgClientId, setCfgClientId] = useState(data.preferences?.agyOauthClientId ?? '');
+  const [cfgClientSecret, setCfgClientSecret] = useState('');
+  const [cfgSyncAccounts, setCfgSyncAccounts] = useState(Boolean(data.preferences?.webDavSyncAccounts));
+  const [savingCfg, setSavingCfg] = useState(false);
+
+  useEffect(() => {
+    setCfgClientId(data.preferences?.agyOauthClientId ?? '');
+    setCfgSyncAccounts(Boolean(data.preferences?.webDavSyncAccounts));
+  }, [data.preferences?.agyOauthClientId, data.preferences?.webDavSyncAccounts]);
+
+  // 节点选项（专属出口选择器）
+  const nodeOptions: SelectOption[] = useMemo(() => {
+    const base: SelectOption[] = [
+      { value: '', label: '跟随 Antigravity 席位默认' }
+    ];
+    for (const n of data.nodes) {
+      const score = n.purity?.score != null ? ` · ${n.purity.grade}${n.purity.score}分` : '';
+      const ip = n.exitIp && n.exitIp !== '待检测' ? ` (${maskIp(n.exitIp, privacyMode)})` : '';
+      base.push({
+        value: n.id,
+        label: `${n.name}${score}${ip}`,
+        dotColor: n.status === 'online' ? '#34D399' : n.status === 'offline' ? '#F27973' : '#94A3B8'
+      });
+    }
+    return base;
+  }, [data.nodes, privacyMode]);
+
+  // 检测多账号共享同一出口 IP 的风控撞车预警
+  const ipUsageCount = useMemo(() => {
+    const counts = new Map<string, number>();
+    const nodeMap = new Map(data.nodes.map(n => [n.id, n]));
+    for (const a of accounts) {
+      const nid = a.boundNodeId || agySeat?.boundNodeId || '';
+      const ip = nodeMap.get(nid)?.exitIp;
+      if (ip && ip !== '待检测' && ip !== '物理网卡直出') {
+        counts.set(ip, (counts.get(ip) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [accounts, data.nodes, agySeat?.boundNodeId]);
+
+  const filteredAccounts = useMemo(() => {
+    const kw = searchText.trim().toLowerCase();
+    return accounts.filter(a => {
+      if (statusFilter === 'valid' && a.status === 'revoked') return false;
+      if (statusFilter === 'revoked' && a.status !== 'revoked') return false;
+      if (!kw) return true;
+      return `${a.email} ${a.label ?? ''} ${a.displayName ?? ''}`.toLowerCase().includes(kw);
+    });
+  }, [accounts, searchText, statusFilter]);
+
+  // 实时预览 RT / 密码 / 2FA 导入文本（防抖 220ms）
+  useEffect(() => {
+    if (!rtOpen) return;
+    if (!rtText.trim()) {
+      setRtPreview(null);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.previewAgyImport(rtText);
+        setRtPreview(res);
+      } catch {
+        setRtPreview(null);
+      }
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [rtOpen, rtText]);
+
+  // 展开凭据抽屉时的 1s TOTP 倒计时（归零自动静默续刷验证码）
+  useEffect(() => {
+    if (!openVaultId || !vaultSecrets?.totpCode) return;
+    const timer = window.setInterval(() => {
+      setTotpRemain(prev => {
+        if (prev <= 1) {
+          void api.queryAgyAccountSecrets(openVaultId).then(fresh => {
+            setVaultSecrets(fresh);
+            setTotpRemain(fresh.totpRemainingSec ?? 30);
+          }).catch(() => {});
+          return 30;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [openVaultId, vaultSecrets?.totpCode]);
+
+  // OAuth 轮询状态
+  useEffect(() => {
+    if (!oauthOpen || !oauthSessionId) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await api.getAgyOAuthStatus(oauthSessionId);
+        if (st.message) setOauthStatusText(st.message);
+        if (st.status === 'completed') {
+          setOauthSessionId(null);
+          setOauthOpen(false);
+          await onReload();
+          onToast(st.message ?? `Google OAuth 授权入库成功：${st.account?.email ?? ''}`);
+        } else if (st.status === 'error' || st.status === 'cancelled') {
+          setOauthSessionId(null);
+        }
+      } catch {
+        // 忽略瞬态轮询失败
+      }
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [oauthOpen, oauthSessionId, onReload, onToast]);
+
+  function closeVaultDrawer() {
+    if (autoHideTimerRef.current !== null) {
+      window.clearTimeout(autoHideTimerRef.current);
+      autoHideTimerRef.current = null;
+    }
+    setOpenVaultId(null);
+    setVaultSecrets(null);
+    setRevealPassword(false);
+    setRevealTotpSecret(false);
+    setTotpRemain(0);
+  }
+
+  async function handleToggleVault(acct: AccountPublicDto) {
+    if (openVaultId === acct.id) {
+      closeVaultDrawer();
+      return;
+    }
+    closeVaultDrawer();
+    setOpenVaultId(acct.id);
+    setLoadingVault(true);
+    try {
+      const secrets = await api.queryAgyAccountSecrets(acct.id);
+      setVaultSecrets(secrets);
+      setTotpRemain(secrets.totpRemainingSec ?? 0);
+      autoHideTimerRef.current = window.setTimeout(() => {
+        closeVaultDrawer();
+      }, 30000);
+    } catch (err) {
+      closeVaultDrawer();
+      onToast(err instanceof Error ? err.message : '读取加密凭据失败');
+    } finally {
+      setLoadingVault(false);
+    }
+  }
+
+  async function copySecret(text: string | null | undefined, label: string) {
+    if (!text) return;
+    await navigator.clipboard?.writeText(text);
+    onToast(`已复制${label}`);
+  }
+
+  async function handleCaptureLocal() {
+    if (capturingLocal) return;
+    setCapturingLocal(true);
+    try {
+      const res = await api.importLocalAgyAccount();
+      await onReload();
+      onToast(`已捕获本机当前账号 (${maskEmail(res.account.email, privacyMode)}) 并加密入库`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '捕获本机账号失败');
+    } finally {
+      setCapturingLocal(false);
+    }
+  }
+
+  async function handleRefreshOne(acct: AccountPublicDto) {
+    setBusyId(acct.id);
+    try {
+      const res = await api.refreshAgyAccount(acct.id);
+      await onReload();
+      onToast(`已通过「${res.nodeName}」检活 ${maskEmail(res.account.email, privacyMode)}`);
+    } catch (err) {
+      await onReload();
+      onToast(err instanceof Error ? err.message : '账号刷新检活失败');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRefreshAll() {
+    if (refreshingAll || accounts.length === 0) return;
+    setRefreshingAll(true);
+    let okCnt = 0;
+    let errCnt = 0;
+    try {
+      for (const a of accounts) {
+        try {
+          await api.refreshAgyAccount(a.id);
+          okCnt++;
+        } catch {
+          errCnt++;
+        }
+      }
+      await onReload();
+      onToast(`批量检活完成：${okCnt} 个有效，${errCnt} 个异常`);
+    } finally {
+      setRefreshingAll(false);
+    }
+  }
+
+  async function handleSwitch(acct: AccountPublicDto, restartOverride?: boolean) {
+    const willRestart = restartOverride ?? autoRestart;
+    setBusyId(acct.id);
+    try {
+      const res = await api.switchAgyAccount(acct.id, {
+        autoRestart: willRestart,
+        resetUsageAnchor,
+        syncSeatNode: true
+      });
+      setSwitchBanner({
+        title: `已切换至 ${maskEmail(res.switchedEmail, privacyMode)}（出口：${res.nodeName}）`,
+        steps: res.steps
+      });
+      await onReload();
+      onToast(res.message);
+    } catch (err) {
+      await onReload();
+      onToast(err instanceof Error ? err.message : '切号失败');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleUpdateBoundNode(acct: AccountPublicDto, nodeId: string) {
+    setBusyId(acct.id);
+    try {
+      await api.updateAgyAccount(acct.id, nodeId ? { boundNodeId: nodeId } : { clearBoundNode: true });
+      await onReload();
+      onToast(nodeId ? '已更新账号专属出口线路' : '已改为跟随 Antigravity 席位默认线路');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新绑定线路失败');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleDelete(acct: AccountPublicDto) {
+    if (!window.confirm(`确定从账号池移除 ${maskEmail(acct.email, privacyMode)} 吗？（不影响本机当前已登录凭据）`)) {
+      return;
+    }
+    setBusyId(acct.id);
+    try {
+      await api.deleteAgyAccount(acct.id);
+      if (openVaultId === acct.id) closeVaultDrawer();
+      await onReload();
+      onToast('已从账号池移除该账号');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '删除账号失败');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleStartOAuth(openBrowser: boolean) {
+    setOauthBusy(true);
+    try {
+      const res = await api.startAgyOAuth({
+        boundNodeId: oauthNodeId || undefined,
+        label: oauthLabel.trim() || undefined,
+        openBrowser
+      });
+      setOauthSessionId(res.sessionId);
+      setOauthAuthUrl(res.authUrl);
+      setOauthRedirectUri(res.redirectUri);
+      setOauthStatusText(openBrowser ? '已唤起默认浏览器，等待 Google 回调中...' : '本地一次性监听已就绪，请打开或复制授权链接');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '启动 OAuth 授权失败';
+      setOauthStatusText(msg);
+      onToast(msg);
+    } finally {
+      setOauthBusy(false);
+    }
+  }
+
+  async function handleCloseOAuthModal() {
+    if (oauthSessionId) {
+      try {
+        await api.cancelAgyOAuth(oauthSessionId);
+      } catch {}
+    }
+    setOauthSessionId(null);
+    setOauthAuthUrl('');
+    setOauthRedirectUri('');
+    setOauthStatusText('');
+    setOauthManualInput('');
+    setOauthOpen(false);
+  }
+
+  async function handleSubmitManualOAuth() {
+    if (!oauthSessionId || !oauthManualInput.trim()) return;
+    setOauthBusy(true);
+    try {
+      const res = await api.submitAgyOAuthManual(oauthSessionId, oauthManualInput.trim());
+      setOauthSessionId(null);
+      setOauthManualInput('');
+      setOauthOpen(false);
+      await onReload();
+      onToast(`OAuth 授权入库成功：${maskEmail(res.account.email, privacyMode)}`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '手动提交授权回调失败');
+    } finally {
+      setOauthBusy(false);
+    }
+  }
+
+  async function handleSubmitImportRt() {
+    if (!rtText.trim() || rtImporting) return;
+    setRtImporting(true);
+    try {
+      const res = await api.importAgyRt({
+        rawText: rtText,
+        boundNodeId: rtNodeId || undefined,
+        labelPrefix: rtLabelPrefix.trim() || undefined,
+        skipVerify: rtSkipVerify
+      });
+      await onReload();
+      if (res.importedCount > 0) {
+        setRtOpen(false);
+        setRtText('');
+        setRtPreview(null);
+      }
+      onToast(`导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '导入失败');
+    } finally {
+      setRtImporting(false);
+    }
+  }
+
+  function openEditModal(acct: AccountPublicDto) {
+    setEditAccount(acct);
+    setEditLabel(acct.label ?? '');
+    setEditPassword('');
+    setEditClearPassword(false);
+    setEditRecovery('');
+    setEditClearRecovery(false);
+    setEditTotp('');
+    setEditClearTotp(false);
+  }
+
+  async function handleSaveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editAccount || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      await api.updateAgyAccount(editAccount.id, {
+        label: editLabel,
+        accountPassword: editPassword ? editPassword : undefined,
+        clearPassword: editClearPassword || undefined,
+        recoveryEmail: editRecovery ? editRecovery : undefined,
+        clearRecoveryEmail: editClearRecovery || undefined,
+        totpSecret: editTotp ? editTotp : undefined,
+        clearTotp: editClearTotp || undefined
+      });
+      if (openVaultId === editAccount.id) closeVaultDrawer();
+      setEditAccount(null);
+      await onReload();
+      onToast('已加密更新账号备注与凭据档案');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存账号信息失败');
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+  async function handleSaveOAuthCfg(e: React.FormEvent) {
+    e.preventDefault();
+    if (savingCfg) return;
+    setSavingCfg(true);
+    try {
+      await api.updatePreferences({
+        agyOauthClientId: cfgClientId.trim(),
+        agyOauthClientSecret: cfgClientSecret.trim() ? cfgClientSecret.trim() : undefined,
+        webDavSyncAccounts: cfgSyncAccounts
+      });
+      setCfgClientSecret('');
+      setCfgOpen(false);
+      await onReload();
+      onToast('已加密保存 Antigravity OAuth 与账号同步设置');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '保存设置失败');
+    } finally {
+      setSavingCfg(false);
+    }
+  }
+
+  return (
+    <div className="agy-pool-root">
+      {/* 顶部操作与切号策略条 */}
+      <div className="agy-pool-summary">
+        <div className="agy-pool-kpis">
+          <div className="agy-kpi">
+            <span className="agy-kpi-label">当前本机激活账号</span>
+            <span className="agy-kpi-val">
+              <span className="dot-live" />
+              <span>{activeEmailTop ? maskEmail(activeEmailTop, privacyMode) : '未检测到或未入库'}</span>
+            </span>
+          </div>
+          <div className="agy-kpi">
+            <span className="agy-kpi-label">凭证保险库</span>
+            <span className="agy-kpi-val" style={{ color: 'var(--accent-emerald-text)' }}>
+              DPAPI / AES 密文托管 · {accounts.length} 个
+            </span>
+          </div>
+          <div className="agy-kpi">
+            <span className="agy-kpi-label">OAuth / 刷 Token 路由</span>
+            <span className="agy-kpi-val" style={{ color: 'var(--accent-indigo)' }}>
+              各号独立绑定节点直出
+            </span>
+          </div>
+        </div>
+
+        <div className="agy-pool-toolbar-actions">
+          <button type="button" className="btn-pill btn-primary btn-sm" onClick={() => setOauthOpen(true)}>
+            ⊕ OAuth 授权
+          </button>
+          <button type="button" className="btn-pill btn-emerald-soft btn-sm" onClick={() => setRtOpen(true)}>
+            ⇣ 导入 RT / 密码 / 2FA
+          </button>
+          <button
+            type="button"
+            className="btn-pill btn-soft btn-sm"
+            disabled={capturingLocal}
+            onClick={handleCaptureLocal}
+          >
+            {capturingLocal ? '捕获中...' : '◎ 捕获本机当前号'}
+          </button>
+          <button
+            type="button"
+            className="btn-pill btn-soft btn-sm"
+            disabled={refreshingAll || accounts.length === 0}
+            onClick={handleRefreshAll}
+          >
+            {refreshingAll ? '检活中...' : '↻ 全部检活'}
+          </button>
+          <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setCfgOpen(true)}>
+            ⚙ OAuth 配置
+          </button>
+        </div>
+      </div>
+
+      {/* 切号默认行为开关 + 搜索过滤 */}
+      <div className="agy-policy-bar">
+        <div className="agy-policy-toggles">
+          <label className="agy-inline-switch">
+            <input type="checkbox" checked={autoRestart} onChange={e => setAutoRestart(e.target.checked)} />
+            <span>切号自动带 :{agyPort} 专线重启 Antigravity</span>
+          </label>
+          <label className="agy-inline-switch">
+            <input type="checkbox" checked={resetUsageAnchor} onChange={e => setResetUsageAnchor(e.target.checked)} />
+            <span>切号同时重置用量统计起点</span>
+          </label>
+        </div>
+        {accounts.length >= 6 && (
+          <div className="agy-filter-group">
+            <input
+              type="text"
+              className="nordic-input"
+              style={{ height: 30, width: 190, fontSize: 12 }}
+              placeholder="搜索邮箱 / 备注..."
+              value={searchText}
+              onChange={e => setSearchText(e.target.value)}
+            />
+            <button
+              type="button"
+              className={`btn-pill btn-xs ${statusFilter === 'all' ? 'btn-primary' : 'btn-soft'}`}
+              onClick={() => setStatusFilter('all')}
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              className={`btn-pill btn-xs ${statusFilter === 'valid' ? 'btn-primary' : 'btn-soft'}`}
+              onClick={() => setStatusFilter('valid')}
+            >
+              有效
+            </button>
+            <button
+              type="button"
+              className={`btn-pill btn-xs ${statusFilter === 'revoked' ? 'btn-primary' : 'btn-soft'}`}
+              onClick={() => setStatusFilter('revoked')}
+            >
+              失效
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 切号流水线进度反馈 */}
+      {switchBanner && (
+        <div className="agy-switch-banner">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <strong style={{ fontSize: 12.5 }}>{switchBanner.title}</strong>
+            <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setSwitchBanner(null)}>
+              收起
+            </button>
+          </div>
+          <div className="agy-step-chips">
+            {switchBanner.steps.map((st, idx) => (
+              <span key={idx} className={`agy-step-chip ${st.ok ? 'ok' : 'err'}`}>
+                {st.ok ? '✓' : '✕'} {st.detail}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 空状态引导 */}
+      {accounts.length === 0 ? (
+        <div className="nordic-card agy-empty-state">
+          <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--text-primary)' }}>
+            Antigravity 账号池为空
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 560, lineHeight: 1.6 }}>
+            支持直接「捕获本机当前已登录号」留底，或通过「Google OAuth 授权 / 批量导入 RT（自动识别附带密码、辅助邮箱与 2FA 密钥）」添加多个账号，为每个账号绑定独立纯净住宅出口并一键切号启动。
+          </div>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 6 }}>
+            <button type="button" className="btn-pill btn-primary btn-sm" onClick={handleCaptureLocal}>
+              ◎ 一键捕获本机当前号
+            </button>
+            <button type="button" className="btn-pill btn-emerald-soft btn-sm" onClick={() => setRtOpen(true)}>
+              ⇣ 导入 RT / 密码 / 2FA
+            </button>
+            <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setOauthOpen(true)}>
+              ⊕ Google OAuth 授权登录
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="agy-account-grid">
+          {filteredAccounts.map((acct, idx) => {
+            const expInfo = formatExpiryLabel(acct.expiryTimestamp, acct.status);
+            const effectiveNodeId = acct.boundNodeId || agySeat?.boundNodeId || '';
+            const boundNode = data.nodes.find(n => n.id === effectiveNodeId);
+            const sharedIpCount = boundNode?.exitIp ? (ipUsageCount.get(boundNode.exitIp) ?? 0) : 0;
+            const hasVault = acct.hasPassword || acct.hasTotp || acct.hasRecoveryEmail;
+            const isVaultOpen = openVaultId === acct.id;
+            const isBusy = busyId === acct.id;
+            const initial = (acct.email?.[0] || 'A').toUpperCase();
+
+            return (
+              <div
+                key={acct.id}
+                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''}`}
+              >
+                <div className="agy-card-head">
+                  <div className="agy-card-id">
+                    <div
+                      className="agy-avatar"
+                      style={{ background: AVATAR_GRADIENTS[idx % AVATAR_GRADIENTS.length] }}
+                    >
+                      {initial}
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="agy-email" title={maskEmail(acct.email, privacyMode)}>
+                        {maskEmail(acct.email, privacyMode)}
+                      </div>
+                      <div className="agy-meta-row">
+                        {acct.isActive && <span className="agy-pill emerald">● 当前使用中</span>}
+                        <span className="agy-pill slate">
+                          {acct.source === 'oauth' ? 'OAuth 授权' : acct.source === 'local' ? '本机捕获' : 'RT 导入'}
+                        </span>
+                        {acct.label && <span className="agy-label-txt">{acct.label}</span>}
+                      </div>
+                    </div>
+                  </div>
+                  <span className={`agy-pill ${expInfo.tone} mono`}>{expInfo.text}</span>
+                </div>
+
+                {/* 专属出口线路绑定 */}
+                <div className="agy-binding-row">
+                  <span className="agy-binding-label">专属出口线路</span>
+                  <div style={{ flex: 1, minWidth: 0, maxWidth: 250 }}>
+                    <CustomSelect
+                      size="sm"
+                      value={acct.boundNodeId ?? ''}
+                      options={nodeOptions}
+                      onChange={v => void handleUpdateBoundNode(acct, v)}
+                      ariaLabel="选择该账号专属出口线路"
+                    />
+                  </div>
+                </div>
+
+                {sharedIpCount >= 2 && boundNode?.exitIp && (
+                  <div className="agy-ip-warn">
+                    ⚠ 当前有 {sharedIpCount} 个账号共用出口 IP {maskIp(boundNode.exitIp, privacyMode)}，建议分配独立节点防关联
+                  </div>
+                )}
+
+                {acct.lastError && (
+                  <div className="agy-err-line" title={acct.lastError}>
+                    {acct.lastError}
+                  </div>
+                )}
+
+                {/* 密码 / 辅助邮箱 / 2FA 折叠加密凭据档案 */}
+                {hasVault && (
+                  <>
+                    <div className="acc-vault-bar">
+                      <span className="acc-vault-tags">
+                        <span>🔐 凭据档案</span>
+                        {acct.hasPassword && <span className="vault-mini-tag">密码</span>}
+                        {acct.hasTotp && <span className="vault-mini-tag">2FA 动态码</span>}
+                        {acct.hasRecoveryEmail && <span className="vault-mini-tag">辅邮</span>}
+                      </span>
+                      <button
+                        type="button"
+                        className="vault-tiny-btn"
+                        onClick={() => void handleToggleVault(acct)}
+                      >
+                        {isVaultOpen ? '收起凭据 ▴' : '查询 / 复制 ▾'}
+                      </button>
+                    </div>
+
+                    {isVaultOpen && (
+                      <div className="acc-vault-panel">
+                        {loadingVault || !vaultSecrets ? (
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>正在从本地保险库按需解密...</div>
+                        ) : (
+                          <>
+                            {vaultSecrets.password && (
+                              <div className="vault-row">
+                                <div className="vault-field-left">
+                                  <span className="vault-k">登录密码</span>
+                                  <span className="vault-v">
+                                    {revealPassword && !privacyMode ? vaultSecrets.password : '••••••••••••'}
+                                  </span>
+                                </div>
+                                <div className="vault-actions">
+                                  <button
+                                    type="button"
+                                    className="vault-tiny-btn"
+                                    onClick={() => setRevealPassword(v => !v)}
+                                  >
+                                    {revealPassword && !privacyMode ? '隐藏' : '显示'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="vault-tiny-btn"
+                                    onClick={() => void copySecret(vaultSecrets.password, '登录密码')}
+                                  >
+                                    复制
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {vaultSecrets.totpSecret && (
+                              <div className="vault-row">
+                                <div className="vault-field-left">
+                                  <span className="vault-k">2FA 动态</span>
+                                  {vaultSecrets.totpCode ? (
+                                    <>
+                                      <span className="totp-code">
+                                        {privacyMode ? '••• •••' : formatTotpDisplay(vaultSecrets.totpCode)}
+                                      </span>
+                                      <span className="totp-ring">
+                                        <span className="totp-bar-track">
+                                          <span
+                                            className="totp-bar-fill"
+                                            style={{ width: `${Math.max(4, Math.round((totpRemain / 30) * 100))}%` }}
+                                          />
+                                        </span>
+                                        {totpRemain}s
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <span style={{ color: 'var(--accent-coral-text)', fontSize: 11 }}>
+                                      {vaultSecrets.totpError ?? '密钥异常'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="vault-actions">
+                                  {vaultSecrets.totpCode && (
+                                    <button
+                                      type="button"
+                                      className="vault-tiny-btn emerald"
+                                      onClick={() => void copySecret(vaultSecrets.totpCode, ' 6 位 2FA 验证码')}
+                                    >
+                                      复制码
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="vault-tiny-btn"
+                                    onClick={() => setRevealTotpSecret(v => !v)}
+                                  >
+                                    {revealTotpSecret ? '隐秘钥' : '看密钥'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="vault-tiny-btn"
+                                    onClick={() => void copySecret(vaultSecrets.totpSecret, ' 2FA 原始密钥')}
+                                  >
+                                    复制密钥
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {revealTotpSecret && vaultSecrets.totpSecret && (
+                              <div className="vault-row">
+                                <div className="vault-field-left">
+                                  <span className="vault-k">2FA 密钥</span>
+                                  <span className="vault-v">
+                                    {privacyMode ? '••••••••••••' : vaultSecrets.totpSecret}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+
+                            {vaultSecrets.recoveryEmail && (
+                              <div className="vault-row">
+                                <div className="vault-field-left">
+                                  <span className="vault-k">辅助邮箱</span>
+                                  <span className="vault-v">
+                                    {maskEmail(vaultSecrets.recoveryEmail, privacyMode)}
+                                  </span>
+                                </div>
+                                <div className="vault-actions">
+                                  <button
+                                    type="button"
+                                    className="vault-tiny-btn"
+                                    onClick={() => void copySecret(vaultSecrets.recoveryEmail, '辅助邮箱')}
+                                  >
+                                    复制
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="vault-foot">
+                              <span>DPAPI / AES 按需解密 · 30s 自动重新隐藏</span>
+                              <div className="vault-actions">
+                                <button type="button" className="vault-tiny-btn" onClick={() => openEditModal(acct)}>
+                                  编辑
+                                </button>
+                                <button type="button" className="vault-tiny-btn" onClick={closeVaultDrawer}>
+                                  收起
+                                </button>
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div className="agy-card-footer">
+                  <button
+                    type="button"
+                    className={`btn-pill btn-xs ${acct.isActive ? 'btn-emerald-soft' : 'btn-primary'}`}
+                    disabled={isBusy || acct.status === 'revoked'}
+                    onClick={() => void handleSwitch(acct)}
+                  >
+                    {isBusy
+                      ? '切换中...'
+                      : acct.isActive
+                        ? `▶ 重新专线启动 (:${agyPort})`
+                        : autoRestart
+                          ? '⇄ 切号并专线启动'
+                          : '⇄ 仅切换登录凭据'}
+                  </button>
+                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                    {!acct.isActive && autoRestart && (
+                      <button
+                        type="button"
+                        className="btn-pill btn-soft btn-xs"
+                        disabled={isBusy || acct.status === 'revoked'}
+                        onClick={() => void handleSwitch(acct, false)}
+                      >
+                        仅切凭据
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-pill btn-soft btn-xs"
+                      title="编辑备注与密码 / 2FA 凭据档案"
+                      onClick={() => openEditModal(acct)}
+                    >
+                      {hasVault ? '编辑' : '+ 凭据'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-pill btn-soft btn-xs"
+                      disabled={isBusy}
+                      title="经专属出口刷新 Token 检活"
+                      onClick={() => void handleRefreshOne(acct)}
+                    >
+                      ↻
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-pill btn-danger-soft btn-xs"
+                      disabled={isBusy}
+                      onClick={() => void handleDelete(acct)}
+                    >
+                      删
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 弹窗 1：Google OAuth 2.0 授权 */}
+      {oauthOpen && (
+        <div className="agy-modal-backdrop" onClick={() => void handleCloseOAuthModal()}>
+          <div className="agy-modal-card" onClick={e => e.stopPropagation()}>
+            <div className="agy-modal-head">
+              <div>
+                <div className="agy-modal-title">Google OAuth 2.0 授权添加 Antigravity 账号</div>
+                <div className="agy-modal-sub">
+                  启动一次性双栈本地环回监听，换码与拉取邮箱严格经由选定独立节点直出，绝不串 IP。
+                </div>
+              </div>
+              <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => void handleCloseOAuthModal()}>
+                关闭
+              </button>
+            </div>
+
+            <div className="agy-field">
+              <label className="agy-field-label">① 指定该账号的专属出口线路</label>
+              <CustomSelect
+                size="sm"
+                value={oauthNodeId}
+                options={nodeOptions}
+                onChange={setOauthNodeId}
+                ariaLabel="OAuth 专属出口线路"
+              />
+            </div>
+
+            <div className="agy-field">
+              <label className="agy-field-label">② 账号备注（可选）</label>
+              <input
+                type="text"
+                className="nordic-input"
+                placeholder="例如：主力 Pro 日区 / 团队协作号"
+                value={oauthLabel}
+                onChange={e => setOauthLabel(e.target.value)}
+              />
+            </div>
+
+            <div className="agy-oauth-box">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 600 }}>
+                  {oauthSessionId ? '本地一次性回调监听运行中' : '准备启动本地环回监听'}
+                </span>
+                {oauthRedirectUri && <span className="agy-pill indigo mono">{oauthRedirectUri}</span>}
+              </div>
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn-pill btn-primary btn-sm"
+                  style={{ flex: 1, justifyContent: 'center' }}
+                  disabled={oauthBusy}
+                  onClick={() => void handleStartOAuth(true)}
+                >
+                  ↗ 启动监听并打开浏览器授权
+                </button>
+                <button
+                  type="button"
+                  className="btn-pill btn-soft btn-sm"
+                  disabled={oauthBusy}
+                  onClick={async () => {
+                    if (oauthAuthUrl) {
+                      await copySecret(oauthAuthUrl, '授权链接');
+                    } else {
+                      await handleStartOAuth(false);
+                    }
+                  }}
+                >
+                  {oauthAuthUrl ? '复制授权链接' : '生成链接'}
+                </button>
+              </div>
+
+              {oauthStatusText && (
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{oauthStatusText}</div>
+              )}
+
+              {oauthSessionId && (
+                <div className="agy-field" style={{ marginTop: 4 }}>
+                  <label className="agy-field-label">外置 / 指纹浏览器兜底：粘贴回调 URL 或授权码</label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      type="text"
+                      className="nordic-input mono"
+                      style={{ flex: 1, fontSize: 11.5 }}
+                      placeholder="http://localhost:.../oauth-callback?state=...&code=..."
+                      value={oauthManualInput}
+                      onChange={e => setOauthManualInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn-pill btn-emerald-soft btn-sm"
+                      disabled={oauthBusy || !oauthManualInput.trim()}
+                      onClick={() => void handleSubmitManualOAuth()}
+                    >
+                      提交
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="agy-security-note">
+              🔒 内置 32 字节 CSRF <code>state</code> 校验与 5 分钟自动超时回收；如提示缺少 OAuth Client 凭据，请先点顶部「⚙ OAuth 配置」填写并加密保存。
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 弹窗 2：批量 / 单条导入 RT + 密码 / 辅邮 / 2FA */}
+      {rtOpen && (
+        <div className="agy-modal-backdrop" onClick={() => setRtOpen(false)}>
+          <div className="agy-modal-card" onClick={e => e.stopPropagation()}>
+            <div className="agy-modal-head">
+              <div>
+                <div className="agy-modal-title">导入 RT 与账号凭据（自动解析密码 / 辅邮 / 2FA）</div>
+                <div className="agy-modal-sub">
+                  支持纯 RT、<code>email----password----2fa----1//rt</code>、<code>email----password----辅邮----2fa----1//rt</code> 或 Cockpit Tools JSON。
+                </div>
+              </div>
+              <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setRtOpen(false)}>
+                关闭
+              </button>
+            </div>
+
+            <div className="agy-field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="agy-field-label">粘贴导入内容（每行一条或 JSON 数组）</label>
+                {rtPreview && (
+                  <span className="agy-pill emerald">
+                    识别 {rtPreview.validCount}/{rtPreview.total} 条有效 · 含 {rtPreview.credentialCount} 组密码/2FA
+                  </span>
+                )}
+              </div>
+              <textarea
+                className="nordic-textarea mono"
+                rows={4}
+                placeholder={'1//0g...\nuser@gmail.com----Password123----backup@outlook.com----JBSWY3DPEHPK3PXP----1//0g...'}
+                value={rtText}
+                onChange={e => setRtText(e.target.value)}
+              />
+            </div>
+
+            {rtPreview && rtPreview.items.length > 0 && (
+              <div className="agy-parse-preview">
+                {rtPreview.items.slice(0, 6).map(item => (
+                  <div key={item.lineNumber} className="agy-parse-row">
+                    <span className="mono" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      #{item.lineNumber} {item.email || '(待经专线换取邮箱)'}
+                    </span>
+                    <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                      {item.hasRefreshToken ? <span className="agy-pill emerald">RT ✓</span> : <span className="agy-pill coral">缺 RT</span>}
+                      {item.hasPassword && <span className="agy-pill indigo">密码 ✓</span>}
+                      {item.hasTotp && <span className="agy-pill emerald">2FA ✓</span>}
+                      {item.hasRecoveryEmail && <span className="agy-pill slate">辅邮 ✓</span>}
+                    </span>
+                  </div>
+                ))}
+                {rtPreview.items.length > 6 && (
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    ... 另有 {rtPreview.items.length - 6} 条待导入
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div className="agy-field">
+                <label className="agy-field-label">验证与默认绑定出口</label>
+                <CustomSelect
+                  size="sm"
+                  value={rtNodeId}
+                  options={nodeOptions}
+                  onChange={setRtNodeId}
+                  ariaLabel="导入默认绑定出口"
+                />
+              </div>
+              <div className="agy-field">
+                <label className="agy-field-label">批量备注前缀（可选）</label>
+                <input
+                  type="text"
+                  className="nordic-input"
+                  placeholder="如：日区备号池"
+                  value={rtLabelPrefix}
+                  onChange={e => setRtLabelPrefix(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <label className="agy-inline-switch">
+              <input type="checkbox" checked={rtSkipVerify} onChange={e => setRtSkipVerify(e.target.checked)} />
+              <span>仅离线加密入库（暂不向 Google 刷新验活，稍后再检活）</span>
+            </label>
+
+            <div className="agy-security-note">
+              🔒 所有 RT、密码、辅助邮箱与 2FA 密钥均经本地保险库加密保存，列表绝不吐出明文；展开卡片即可按需解密与实时算 6 位 2FA 码。
+            </div>
+
+            <div className="agy-modal-footer">
+              <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setRtOpen(false)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn-pill btn-primary btn-sm"
+                disabled={rtImporting || !rtText.trim()}
+                onClick={() => void handleSubmitImportRt()}
+              >
+                {rtImporting ? '正在加密导入...' : rtSkipVerify ? '离线加密导入' : '经专线验活并加密导入'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 弹窗 3：编辑单账号备注与密码 / 辅邮 / 2FA */}
+      {editAccount && (
+        <div className="agy-modal-backdrop" onClick={() => setEditAccount(null)}>
+          <form className="agy-modal-card" onClick={e => e.stopPropagation()} onSubmit={handleSaveEdit}>
+            <div className="agy-modal-head">
+              <div>
+                <div className="agy-modal-title">编辑账号档案与凭据</div>
+                <div className="agy-modal-sub">{maskEmail(editAccount.email, privacyMode)} · 留空字段将保留原有密文不被清空</div>
+              </div>
+              <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setEditAccount(null)}>
+                关闭
+              </button>
+            </div>
+
+            <div className="agy-field">
+              <label className="agy-field-label">账号备注</label>
+              <input
+                type="text"
+                className="nordic-input"
+                placeholder="如：主力 Pro 日区"
+                value={editLabel}
+                onChange={e => setEditLabel(e.target.value)}
+              />
+            </div>
+
+            <div className="agy-field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="agy-field-label">
+                  登录密码 {editAccount.hasPassword ? '(已加密托管)' : '(未保存)'}
+                </label>
+                {editAccount.hasPassword && (
+                  <label className="agy-inline-switch" style={{ fontSize: 11 }}>
+                    <input type="checkbox" checked={editClearPassword} onChange={e => setEditClearPassword(e.target.checked)} />
+                    <span>清空密码</span>
+                  </label>
+                )}
+              </div>
+              <input
+                type="password"
+                className="nordic-input mono"
+                disabled={editClearPassword}
+                placeholder={editAccount.hasPassword ? '留空保持原密码不变，输入新密码覆盖' : '可选：输入账号登录密码'}
+                value={editPassword}
+                onChange={e => setEditPassword(e.target.value)}
+              />
+            </div>
+
+            <div className="agy-field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="agy-field-label">
+                  2FA 密钥（Base32 或 otpauth:// URI） {editAccount.hasTotp ? '(已加密托管)' : '(未保存)'}
+                </label>
+                {editAccount.hasTotp && (
+                  <label className="agy-inline-switch" style={{ fontSize: 11 }}>
+                    <input type="checkbox" checked={editClearTotp} onChange={e => setEditClearTotp(e.target.checked)} />
+                    <span>清空 2FA</span>
+                  </label>
+                )}
+              </div>
+              <input
+                type="text"
+                className="nordic-input mono"
+                disabled={editClearTotp}
+                placeholder={editAccount.hasTotp ? '留空保持原 2FA 密钥不变' : '例如 JBSWY3DPEHPK3PXP 或 otpauth://totp/...'}
+                value={editTotp}
+                onChange={e => setEditTotp(e.target.value)}
+              />
+            </div>
+
+            <div className="agy-field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="agy-field-label">
+                  辅助邮箱 {editAccount.hasRecoveryEmail ? '(已加密托管)' : '(未保存)'}
+                </label>
+                {editAccount.hasRecoveryEmail && (
+                  <label className="agy-inline-switch" style={{ fontSize: 11 }}>
+                    <input type="checkbox" checked={editClearRecovery} onChange={e => setEditClearRecovery(e.target.checked)} />
+                    <span>清空辅邮</span>
+                  </label>
+                )}
+              </div>
+              <input
+                type="text"
+                className="nordic-input mono"
+                disabled={editClearRecovery}
+                placeholder={editAccount.hasRecoveryEmail ? '留空保持原辅助邮箱不变' : '可选：backup@outlook.com'}
+                value={editRecovery}
+                onChange={e => setEditRecovery(e.target.value)}
+              />
+            </div>
+
+            <div className="agy-modal-footer">
+              <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setEditAccount(null)}>
+                取消
+              </button>
+              <button type="submit" className="btn-pill btn-primary btn-sm" disabled={savingEdit}>
+                {savingEdit ? '加密保存中...' : '加密保存档案'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 弹窗 4：OAuth Client 高级配置 & WebDAV 账号同步 opt-in */}
+      {cfgOpen && (
+        <div className="agy-modal-backdrop" onClick={() => setCfgOpen(false)}>
+          <form className="agy-modal-card" onClick={e => e.stopPropagation()} onSubmit={handleSaveOAuthCfg}>
+            <div className="agy-modal-head">
+              <div>
+                <div className="agy-modal-title">Antigravity OAuth 客户端与同步安全配置</div>
+                <div className="agy-modal-sub">
+                  源码不硬编码任何私有 Secret；此处填写的 OAuth Client 凭据将经本地 DPAPI / AES-GCM 加密保存在 state.json。
+                </div>
+              </div>
+              <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setCfgOpen(false)}>
+                关闭
+              </button>
+            </div>
+
+            <div className="agy-field">
+              <label className="agy-field-label">OAuth Client ID</label>
+              <input
+                type="text"
+                className="nordic-input mono"
+                placeholder="xxxx.apps.googleusercontent.com"
+                value={cfgClientId}
+                onChange={e => setCfgClientId(e.target.value)}
+              />
+            </div>
+
+            <div className="agy-field">
+              <label className="agy-field-label">
+                OAuth Client Secret {data.preferences?.hasAgyOauthClientSecret ? '(已加密保存)' : ''}
+              </label>
+              <input
+                type="password"
+                className="nordic-input mono"
+                placeholder={data.preferences?.hasAgyOauthClientSecret ? '留空保持已保存的 Secret 不变' : '输入对应 Desktop OAuth Client Secret'}
+                value={cfgClientSecret}
+                onChange={e => setCfgClientSecret(e.target.value)}
+              />
+            </div>
+
+            <label className="agy-inline-switch">
+              <input
+                type="checkbox"
+                checked={cfgSyncAccounts}
+                onChange={e => setCfgSyncAccounts(e.target.checked)}
+              />
+              <span>允许 WebDAV 加密备份同步 AI 账号与密码/2FA 库（默认关闭）</span>
+            </label>
+
+            <div className="agy-modal-footer">
+              <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setCfgOpen(false)}>
+                取消
+              </button>
+              <button type="submit" className="btn-pill btn-primary btn-sm" disabled={savingCfg}>
+                {savingCfg ? '保存中...' : '保存配置'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

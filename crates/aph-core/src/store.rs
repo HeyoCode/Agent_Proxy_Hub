@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::logger::{default_hub_home_dir, HubEventLogger};
 use crate::models::{
     is_sensitive_extra_key, AppSeat, HubStateDocument, HubUiPreferences, IsolationSettings,
-    ProxyNode, ProxyProtocol, SubscriptionSource,
+    ManagedAccount, ProxyNode, ProxyProtocol, SubscriptionSource,
 };
 use crate::vault::{write_private_bytes_atomic, CredentialVault, VaultError};
 
@@ -160,6 +160,45 @@ impl HubStateStore {
                 doc.preferences.web_dav_sync_passphrase = Some(plain);
             }
         }
+        if let Some(ref sec) = doc.preferences.agy_oauth_client_secret {
+            if !sec.is_empty() {
+                let plain = self.vault.unprotect(sec);
+                doc.preferences.has_agy_oauth_client_secret = !plain.is_empty();
+                doc.preferences.agy_oauth_client_secret = Some(plain);
+            }
+        }
+        for acct in &mut doc.accounts {
+            if let Some(ref rt) = acct.refresh_token {
+                if !rt.is_empty() {
+                    acct.refresh_token = Some(self.vault.unprotect(rt));
+                }
+            }
+            if let Some(ref at) = acct.access_token {
+                if !at.is_empty() {
+                    acct.access_token = Some(self.vault.unprotect(at));
+                }
+            }
+            if let Some(ref idt) = acct.id_token {
+                if !idt.is_empty() {
+                    acct.id_token = Some(self.vault.unprotect(idt));
+                }
+            }
+            if let Some(ref pwd) = acct.account_password {
+                if !pwd.is_empty() {
+                    acct.account_password = Some(self.vault.unprotect(pwd));
+                }
+            }
+            if let Some(ref rec) = acct.recovery_email {
+                if !rec.is_empty() {
+                    acct.recovery_email = Some(self.vault.unprotect(rec));
+                }
+            }
+            if let Some(ref totp) = acct.totp_secret {
+                if !totp.is_empty() {
+                    acct.totp_secret = Some(self.vault.unprotect(totp));
+                }
+            }
+        }
         if let Some(ref k) = doc.isolation.ipqs_api_key {
             if !k.is_empty() {
                 let plain = self.vault.unprotect(k);
@@ -205,9 +244,14 @@ impl HubStateStore {
             Some(s) if !s.is_empty() => Some(self.vault.protect(s)?),
             other => other.map(str::to_string),
         };
+        let enc_oauth_sec = match pref.agy_oauth_client_secret.as_deref() {
+            Some(s) if !s.is_empty() => Some(self.vault.protect(s)?),
+            other => other.map(str::to_string),
+        };
         let protected_pref = HubUiPreferences {
             web_dav_password: enc_wd_pwd,
             web_dav_sync_passphrase: enc_wd_pass,
+            agy_oauth_client_secret: enc_oauth_sec,
             has_web_dav_password: pref
                 .web_dav_password
                 .as_deref()
@@ -218,6 +262,11 @@ impl HubStateStore {
                 .as_deref()
                 .is_some_and(|s| !s.is_empty())
                 || pref.has_sync_passphrase,
+            has_agy_oauth_client_secret: pref
+                .agy_oauth_client_secret
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+                || pref.has_agy_oauth_client_secret,
             seat_sort_mode: if pref.seat_sort_mode.eq_ignore_ascii_case("manual") {
                 "manual".to_string()
             } else {
@@ -284,6 +333,25 @@ impl HubStateStore {
             });
         }
 
+        let mut protected_accounts = Vec::with_capacity(doc.accounts.len());
+        for acct in &doc.accounts {
+            let protect_opt = |v: Option<&str>| -> Result<Option<String>, VaultError> {
+                match v {
+                    Some(s) if !s.is_empty() => Ok(Some(self.vault.protect(s)?)),
+                    other => Ok(other.map(str::to_string)),
+                }
+            };
+            protected_accounts.push(ManagedAccount {
+                refresh_token: protect_opt(acct.refresh_token.as_deref())?,
+                access_token: protect_opt(acct.access_token.as_deref())?,
+                id_token: protect_opt(acct.id_token.as_deref())?,
+                account_password: protect_opt(acct.account_password.as_deref())?,
+                recovery_email: protect_opt(acct.recovery_email.as_deref())?,
+                totp_secret: protect_opt(acct.totp_secret.as_deref())?,
+                ..acct.clone()
+            });
+        }
+
         Ok(HubStateDocument {
             isolation: protected_iso,
             host_api_port: doc.host_api_port,
@@ -293,6 +361,7 @@ impl HubStateStore {
             instances: doc.instances.clone(),
             preferences: protected_pref,
             subscriptions: protected_subs,
+            accounts: protected_accounts,
             nodes: protected_nodes,
         })
     }
@@ -430,6 +499,28 @@ fn detect_unencrypted_secrets(doc: &HubStateDocument) -> bool {
         return true;
     }
     if doc
+        .preferences
+        .agy_oauth_client_secret
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && !CredentialVault::is_encrypted(p))
+    {
+        return true;
+    }
+    for acct in &doc.accounts {
+        for field in [
+            acct.refresh_token.as_deref(),
+            acct.access_token.as_deref(),
+            acct.id_token.as_deref(),
+            acct.account_password.as_deref(),
+            acct.recovery_email.as_deref(),
+            acct.totp_secret.as_deref(),
+        ] {
+            if field.is_some_and(|s| !s.is_empty() && !CredentialVault::is_encrypted(s)) {
+                return true;
+            }
+        }
+    }
+    if doc
         .isolation
         .ipqs_api_key
         .as_deref()
@@ -559,4 +650,78 @@ pub fn create_default_seats() -> Vec<AppSeat> {
         seat("trae", "TR", "Trae", "ByteDance Trae AI IDE", "Trae.exe", "Trae", 17910, false, "独立端口 :17910 + Settings 热接管", "trae", "Trae"),
         seat("codebuddy", "CB", "CodeBuddy", "Tencent CodeBuddy IDE / CLI", "CodeBuddy.exe / codebuddy.exe", "CodeBuddy", 17911, false, "独立端口 :17911 + Settings & CLI", "codebuddy", "CodeBuddy"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webdav::WebDavSyncService;
+
+    #[test]
+    fn managed_account_secrets_are_encrypted_at_rest_and_redacted_in_dto() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HubStateStore::new(Some(dir.path())).expect("store");
+        let mut doc = store.load_or_create_default().expect("load default");
+
+        let acct = ManagedAccount {
+            id: "acct_test01".to_string(),
+            platform: "antigravity".to_string(),
+            email: "tester.vault@example.com".to_string(),
+            display_name: Some("Tester".to_string()),
+            label: Some("日区主号".to_string()),
+            source: "rt".to_string(),
+            refresh_token: Some("1//0gSUPER_SECRET_REFRESH_TOKEN_XYZ".to_string()),
+            access_token: Some("ya29.SUPER_SECRET_ACCESS_TOKEN".to_string()),
+            id_token: Some("eyJ.SUPER_SECRET_ID_TOKEN".to_string()),
+            expiry_timestamp: 1_900_000_000,
+            account_password: Some("P@ssw0rd!VerySecret99".to_string()),
+            recovery_email: Some("backup.secret@outlook.com".to_string()),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+            bound_node_id: Some("direct-phy".to_string()),
+            status: "valid".to_string(),
+            ..ManagedAccount::default()
+        };
+        doc.accounts.push(acct);
+        store.save(&doc).expect("save");
+
+        let disk_raw = fs::read_to_string(store.state_path()).expect("read raw state.json");
+        assert!(!disk_raw.contains("SUPER_SECRET_REFRESH_TOKEN_XYZ"));
+        assert!(!disk_raw.contains("SUPER_SECRET_ACCESS_TOKEN"));
+        assert!(!disk_raw.contains("SUPER_SECRET_ID_TOKEN"));
+        assert!(!disk_raw.contains("P@ssw0rd!VerySecret99"));
+        assert!(!disk_raw.contains("backup.secret@outlook.com"));
+        assert!(!disk_raw.contains("JBSWY3DPEHPK3PXP"));
+
+        let reloaded = store.load_or_create_default().expect("reload");
+        assert_eq!(reloaded.accounts.len(), 1);
+        let a = &reloaded.accounts[0];
+        assert_eq!(a.refresh_token.as_deref(), Some("1//0gSUPER_SECRET_REFRESH_TOKEN_XYZ"));
+        assert_eq!(a.account_password.as_deref(), Some("P@ssw0rd!VerySecret99"));
+        assert_eq!(a.recovery_email.as_deref(), Some("backup.secret@outlook.com"));
+        assert_eq!(a.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+
+        let dto = a.to_public_dto(Some("tester.vault@example.com"), None);
+        assert!(dto.is_active);
+        assert!(dto.has_refresh_token);
+        assert!(dto.has_password);
+        assert!(dto.has_recovery_email);
+        assert!(dto.has_totp);
+        let dto_json = serde_json::to_string(&dto).expect("serialize dto");
+        assert!(!dto_json.contains("SUPER_SECRET"));
+        assert!(!dto_json.contains("P@ssw0rd"));
+        assert!(!dto_json.contains("JBSWY3DPEHPK3PXP"));
+
+        // WebDAV 默认不同步高敏账号凭据
+        let enc_default = WebDavSyncService::encrypt_document(&reloaded, "sync-pass-1234").expect("enc");
+        let dec_default = WebDavSyncService::decrypt_document(&enc_default, "sync-pass-1234").expect("dec");
+        assert!(dec_default.accounts.is_empty());
+
+        // 显式开启后随加密信封同步
+        let mut opt_in = reloaded.clone();
+        opt_in.preferences.web_dav_sync_accounts = true;
+        let enc_opt = WebDavSyncService::encrypt_document(&opt_in, "sync-pass-1234").expect("enc opt");
+        let dec_opt = WebDavSyncService::decrypt_document(&enc_opt, "sync-pass-1234").expect("dec opt");
+        assert_eq!(dec_opt.accounts.len(), 1);
+        assert_eq!(dec_opt.accounts[0].totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+    }
 }

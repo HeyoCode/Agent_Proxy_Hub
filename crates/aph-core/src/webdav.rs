@@ -87,6 +87,11 @@ impl WebDavSyncService {
         let mut sanitized_pref = doc.preferences.to_redacted_copy();
         sanitized_pref.web_dav_password = None;
         sanitized_pref.web_dav_sync_passphrase = None;
+        if !doc.preferences.web_dav_sync_accounts {
+            sanitized_pref.agy_oauth_client_secret = None;
+        } else {
+            sanitized_pref.agy_oauth_client_secret = doc.preferences.agy_oauth_client_secret.clone();
+        }
 
         let payload_doc = HubStateDocument {
             isolation: doc.isolation.clone(),
@@ -94,6 +99,11 @@ impl WebDavSyncService {
             seats: doc.seats.clone(),
             instances: doc.instances.clone(),
             subscriptions: doc.subscriptions.clone(),
+            accounts: if doc.preferences.web_dav_sync_accounts {
+                doc.accounts.clone()
+            } else {
+                Vec::new()
+            },
             custom_pricings: doc.custom_pricings.clone(),
             quota_settings: doc.quota_settings.clone(),
             preferences: sanitized_pref,

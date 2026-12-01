@@ -563,20 +563,20 @@ export const App: React.FC = () => {
           <h1 className="top-title">{TAB_TITLES[tab]}</h1>
 
           <div className="top-telemetry-row">
-            <span className="top-metric-item">
+            <span className="top-metric-item top-metric-nic" title={`物理网卡: ${lockedNicLabel}`}>
               <span className="top-dot-live" />
               <span className="top-metric-label">物理网卡:</span>
               <span className="top-metric-val num">{lockedNicLabel}</span>
             </span>
             <span className="top-metric-item">
-              <span className="top-metric-label">已绕过隧道:</span>
+              <span className="top-metric-label">绕过隧道:</span>
               <span className="top-metric-val num">{bypassedCount} 个</span>
             </span>
             <span className="top-metric-item">
               <span className="top-metric-label">活跃席位:</span>
               <span className="top-metric-val num">{activeSeatsCount}/{totalSeatsCount}</span>
             </span>
-            <span className="top-metric-item">
+            <span className="top-metric-item top-metric-ipv6">
               <span className="top-metric-label">IPv6:</span>
               <span
                 className="top-metric-val"
@@ -600,7 +600,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 className={`pill-tag pill-tag--xs ${overview.quotaSummary.headlineTone === 'critical' ? 'tag-coral' : (overview.quotaSummary.headlineTone === 'warn' ? 'tag-amber' : 'tag-emerald')}`}
-                style={{ border: 'none', cursor: 'pointer' }}
+                style={{ border: 'none', cursor: 'pointer', flexShrink: 0 }}
                 title="点击查看多 Agent 额度窗口与订阅流量详情"
                 onClick={() => setTab('usage')}
               >
@@ -618,7 +618,7 @@ export const App: React.FC = () => {
                 <span>
                   {upgradeProgress?.state === 'downloading' || upgradeProgress?.state === 'verifying'
                     ? `升级中 ${upgradeProgress.percent}%`
-                    : `新版 v${updateInfo.latestVersion} · 升级`}
+                    : `v${updateInfo.latestVersion} 升级`}
                 </span>
               </button>
             )}

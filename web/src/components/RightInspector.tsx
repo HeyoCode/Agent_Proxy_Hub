@@ -13,7 +13,7 @@ import {
   formatCompactTokens,
   formatRate
 } from '../api';
-import { maskEndpoint, maskIp } from '../privacy';
+import { maskEmail, maskEndpoint, maskIp } from '../privacy';
 import {
   sendWindowCommand,
   startWindowDrag,
@@ -60,6 +60,21 @@ const COUNTRY_GUARD_OPTIONS: SelectOption[] = [
   { value: 'TW', label: '🇹🇼 台湾 (TW)', sublabel: '部分 Gemini 服务适用' }
 ];
 
+const CLI_SEAT_IDS = new Set([
+  'claude',
+  'chatgpt',
+  'gemini-cli',
+  'grok-build',
+  'opencode',
+  'openclaw',
+  'hermes',
+  'pi',
+  'minimax-code',
+  'kimi-code',
+  'deepseek-harness',
+  'oh-my-pi'
+]);
+
 const RADAR_SLOTS: { x: number; y: number }[] = [
   { x: 26, y: 24 },
   { x: 70, y: 22 },
@@ -85,6 +100,9 @@ export const RightInspector: React.FC<Props> = ({
   const [verifying, setVerifying] = useState(false);
   const [togglingSeatId, setTogglingSeatId] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
+  const [focusing, setFocusing] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
   const [checkingCountry, setCheckingCountry] = useState(false);
   const [checkingRisk, setCheckingRisk] = useState(false);
   const [riskReport, setRiskReport] = useState<SeatRiskCheckResult | null>(null);
@@ -373,6 +391,65 @@ export const RightInspector: React.FC<Props> = ({
     }
   }
 
+  async function handleFocusWindow() {
+    if (!seat || focusing) return;
+    setFocusing(true);
+    try {
+      const res = await api.focusSeatApp(seat.id);
+      onToast(res.message);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '唤起窗口失败');
+    } finally {
+      setFocusing(false);
+    }
+  }
+
+  async function handleRestartSeatWithGuard() {
+    if (!seat || restarting) return;
+    if ((seat.id === 'agy' || seat.id === 'antigravity') && !window.confirm('检测到 Antigravity 正在运行，重启会中断未保存会话。确定要优雅重启并重连专线吗？')) {
+      return;
+    }
+    setRestarting(true);
+    try {
+      const res = await api.restartSeatApp(seat.id);
+      await onReload();
+      onToast(res.message);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '重启重连失败');
+    } finally {
+      setRestarting(false);
+    }
+  }
+
+  const agyAccounts = overview?.accountPool?.accounts ?? [];
+  const agyActiveAccountId = overview?.accountPool?.activeAccountId ?? agyAccounts.find(a => a.isActive)?.id ?? '';
+  const agyAccountOptions: SelectOption[] = useMemo(() => {
+    return agyAccounts.map(a => {
+      const n = nodes.find(x => x.id === a.boundNodeId);
+      return {
+        value: a.id,
+        label: maskEmail(a.email, privacyMode),
+        sublabel: `${a.label ? `${a.label} · ` : ''}${n ? n.name : '跟随席位默认'}`,
+        dotColor: a.status === 'revoked' ? '#F27973' : (a.isActive ? '#34D399' : '#6C78FF')
+      };
+    });
+  }, [agyAccounts, nodes, privacyMode]);
+
+  async function handleQuickSwitchAccount(accountId: string) {
+    if (!accountId || switchingAccount || accountId === agyActiveAccountId) return;
+    setSwitchingAccount(true);
+    try {
+      onToast('正在切换 Antigravity 账号并联动专线重启...');
+      const res = await api.switchAgyAccount(accountId, { autoRestart: true, syncSeatNode: true });
+      await onReload();
+      onToast(res.message);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '快捷切号失败');
+    } finally {
+      setSwitchingAccount(false);
+    }
+  }
+
   async function handleCopyEnv() {
     if (!seat) return;
     const cmd = overview?.os === 'mac'
@@ -500,6 +577,105 @@ export const RightInspector: React.FC<Props> = ({
                 <span className="nordic-slider" />
               </label>
             </div>
+
+            {/* 全宽状态感知主操作按钮（第一视觉焦点：未运行→专线启动 / 已运行→唤起窗口+重启 / 未接管→重启切入 / CLI→新开终端） */}
+            {(() => {
+              const isCli = CLI_SEAT_IDS.has(seat.id.toLowerCase());
+              const isRunning = Boolean(takeover?.isProcessRunning);
+              const isProxied = Boolean(takeover?.isTakenOver && seat.enabled);
+
+              if (isCli) {
+                return (
+                  <div className="smart-cta-group">
+                    <button
+                      type="button"
+                      className="smart-cta-btn tone-indigo"
+                      disabled={launching}
+                      title={`携带 127.0.0.1:${seat.localPort} 独立专线环境变量新开终端`}
+                      onClick={handleLaunchWithProxy}
+                    >
+                      <PlayLaunchIcon size={13} />
+                      <span>{launching ? '正在打开专线终端...' : `新开专线终端 (:${seat.localPort})`}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="smart-cta-icon-btn"
+                      title="复制终端代理环境变量"
+                      onClick={handleCopyEnv}
+                    >
+                      {copied ? <CheckTinyIcon size={13} /> : <CopyIcon size={13} />}
+                    </button>
+                  </div>
+                );
+              }
+
+              if (!isRunning) {
+                return (
+                  <div className="smart-cta-group">
+                    <button
+                      type="button"
+                      className="smart-cta-btn tone-indigo"
+                      disabled={launching}
+                      title={`携带 127.0.0.1:${seat.localPort} 专线代理与防泄露参数启动 ${seat.name}`}
+                      onClick={handleLaunchWithProxy}
+                    >
+                      <PlayLaunchIcon size={13} />
+                      <span>{launching ? `正在启动 ${seat.name}...` : `专线启动 ${seat.name} (:${seat.localPort})`}</span>
+                    </button>
+                  </div>
+                );
+              }
+
+              if (isProxied) {
+                return (
+                  <div className="smart-cta-group">
+                    <button
+                      type="button"
+                      className="smart-cta-btn tone-emerald"
+                      disabled={focusing}
+                      title={`${seat.name} 已在专线保护下运行，点击立即还原并置顶窗口`}
+                      onClick={handleFocusWindow}
+                    >
+                      <span>↗</span>
+                      <span>{focusing ? '正在唤起窗口...' : `唤起 ${seat.name} 窗口`}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="smart-cta-icon-btn"
+                      disabled={restarting}
+                      title={`优雅重启并重连 ${seat.name} 独立专线 (:${seat.localPort})`}
+                      onClick={handleRestartSeatWithGuard}
+                    >
+                      <RefreshSpinIcon size={13} spinning={restarting} />
+                    </button>
+                  </div>
+                );
+              }
+
+              return (
+                <div className="smart-cta-group">
+                  <button
+                    type="button"
+                    className="smart-cta-btn tone-amber"
+                    disabled={restarting}
+                    title={`检测到 ${seat.name} 正在运行但尚未走本席位专线，点击重启并切入 :${seat.localPort}`}
+                    onClick={handleRestartSeatWithGuard}
+                  >
+                    <RefreshSpinIcon size={13} spinning={restarting} />
+                    <span>{restarting ? '正在重启切入专线...' : `重启并切入专线 (:${seat.localPort})`}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="smart-cta-icon-btn"
+                    disabled={focusing}
+                    title={`直接唤起已有 ${seat.name} 窗口`}
+                    onClick={handleFocusWindow}
+                  >
+                    <span>↗</span>
+                  </button>
+                </div>
+              );
+            })()}
 
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
@@ -658,6 +834,21 @@ export const RightInspector: React.FC<Props> = ({
                 </div>
               )}
 
+              {(seat.id === 'agy' || seat.id === 'antigravity') && agyAccounts.length > 0 && (
+                <div className="spec-row">
+                  <span className="spec-key">当前账号</span>
+                  <CustomSelect
+                    variant="light"
+                    size="sm"
+                    minMenuWidth={240}
+                    value={agyActiveAccountId}
+                    options={agyAccountOptions}
+                    onChange={id => void handleQuickSwitchAccount(id)}
+                    ariaLabel="快切 Antigravity 激活账号并联动专线重启"
+                  />
+                </div>
+              )}
+
               <div className="spec-row">
                 <span className="spec-key">绑定线路</span>
                 <CustomSelect
@@ -737,16 +928,6 @@ export const RightInspector: React.FC<Props> = ({
                   >
                     <PlugTakeoverIcon size={11} />
                     <span>{togglingTakeover ? '处理中' : (takeover?.isTakenOver ? '已接管' : '一键接管')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={launching}
-                    className="inspector-mini-btn off"
-                    title="携带本席位独立端口参数启动应用或独立终端"
-                    onClick={handleLaunchWithProxy}
-                  >
-                    <PlayLaunchIcon size={11} />
-                    <span>{launching ? '拉起中' : '启动'}</span>
                   </button>
                 </div>
               </div>
@@ -840,7 +1021,11 @@ export const RightInspector: React.FC<Props> = ({
                 type="button"
                 className="btn-pill btn-sm"
                 disabled={verifying}
-                style={{ background: 'var(--insp-verify-bg)', color: 'var(--insp-verify-text)' }}
+                style={{
+                  background: 'var(--insp-mode-bg)',
+                  color: 'var(--insp-val)',
+                  border: '1px solid var(--insp-border)'
+                }}
                 title={seat.enabled ? `通过 127.0.0.1:${seat.localPort} 实流验证全链路连通并测试直出吞吐` : '直绑物理网卡验真绑定线路'}
                 onClick={handleVerifyTunnelOrNode}
               >
