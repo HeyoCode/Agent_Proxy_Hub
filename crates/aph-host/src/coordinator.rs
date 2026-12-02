@@ -284,7 +284,8 @@ impl HubCoordinator {
                         .multi_platform_quota_client
                         .refresh_async(&live_doc, false)
                         .await;
-                    if c1 || c2 || c3 {
+                    let c4 = crate::accounts_api::refresh_due_agy_accounts_background(&coord).await;
+                    if c1 || c2 || c3 || c4 {
                         coord.bump_revision();
                     }
 

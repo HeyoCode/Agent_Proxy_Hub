@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AppSeat,
+  CANONICAL_AGY_BUCKET_META,
   CountryCheckRecord,
   OverviewResponse,
   ProjectMetadataDto,
@@ -11,7 +12,8 @@ import {
   api,
   formatBytes,
   formatCompactTokens,
-  formatRate
+  formatRate,
+  normalizeAgyQuotaBuckets
 } from '../api';
 import { maskEmail, maskEndpoint, maskIp } from '../privacy';
 import {
@@ -509,10 +511,6 @@ export const RightInspector: React.FC<Props> = ({
   const effectivePlanTier = isAgySeat
     ? (activeAgyAccount?.planTier || activeAgyAccount?.quota?.planTier || seatQuotaCard?.planBadge || null)
     : (seatQuotaCard?.planBadge || null);
-  const primarySeatWin = seatQuotaCard?.windows?.[0];
-  const boundTrafficPool = quotaSummary?.trafficPools.find(
-    p => (bound?.sourceSubscriptionId && p.id === bound.sourceSubscriptionId) || (bound?.group && p.group === bound.group)
-  ) ?? (bound?.protocol !== 'DIRECT_PHYSICAL' ? quotaSummary?.trafficPools[0] : undefined);
   const directBindText = overview?.os === 'mac' ? 'IP_BOUND_IF' : 'IP_UNICAST_IF';
   const totalBytes = (snap?.bytesTx ?? 0) + (snap?.bytesRx ?? 0);
 
@@ -741,9 +739,10 @@ export const RightInspector: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* 按软件服务商自动适配的订阅与实时用量同步卡 */}
+            {/* 按软件服务商自动适配的官方 5h / 7d 实时用量同步卡（对标 cockpit-tools） */}
             {(() => {
-              const agyBuckets = isAgySeat ? (activeAgyAccount?.quota?.buckets ?? []) : [];
+              const normAgy = isAgySeat ? normalizeAgyQuotaBuckets(activeAgyAccount?.quota) : { buckets: [], isLegacyCache: false };
+              const agyBuckets = normAgy.buckets;
               const hasAgyLiveBuckets = agyBuckets.length > 0;
               const seatWindows = seatQuotaCard?.windows ?? [];
               const hasTelemetry = Boolean(
@@ -760,21 +759,32 @@ export const RightInspector: React.FC<Props> = ({
 
               const seatLower = seat.id.toLowerCase();
               const providerTitle = hasAgyLiveBuckets
-                ? (activeAgyAccount?.quota?.planLabel || 'Antigravity 模型配额')
+                ? `${activeAgyAccount?.quota?.planLabel || 'Antigravity'} · 官方 5h / 7d`
                 : seatLower === 'chatgpt' || seatLower === 'codex'
-                  ? 'Codex / ChatGPT 额度'
+                  ? 'Codex · 官方 5h / 7d'
                   : seatLower === 'claude'
-                    ? 'Claude 订阅窗口'
+                    ? 'Claude · 官方 5h / 7d'
                     : seatLower === 'cursor'
-                      ? 'Cursor 订阅用量'
+                      ? 'Cursor · 月度配额'
                       : seatLower.includes('copilot') || seatLower === 'vscode'
-                        ? 'Copilot 高级请求'
-                        : `${seat.name} 订阅用量`;
+                        ? 'Copilot · 高级请求'
+                        : `${seat.name} · 5h / 7d`;
+
+              const agyRefreshMin = overview?.preferences?.accountQuotaRefreshMinutes ?? 5;
+              const agySyncHint = (() => {
+                const iso = activeAgyAccount?.quota?.fetchedAt ?? activeAgyAccount?.lastRefreshedAt;
+                if (!iso) return agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '手动刷';
+                const ts = Date.parse(iso);
+                if (!Number.isFinite(ts)) return agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '实时';
+                const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+                const age = mins < 1 ? '刚刚' : mins < 60 ? `${mins}m前` : `${Math.floor(mins / 60)}h前`;
+                return agyRefreshMin > 0 ? `${age} · 每${agyRefreshMin}m刷` : age;
+              })();
 
               const sourceLabel = hasAgyLiveBuckets
-                ? 'Cloud Code 实时'
+                ? agySyncHint
                 : seatQuotaCard?.sourceKind === 'oauth_api'
-                  ? '官方 OAuth'
+                  ? (seatLower === 'chatgpt' || seatLower === 'codex' ? 'wham/usage' : '官方 OAuth')
                   : seatQuotaCard?.sourceKind === 'external_cli'
                     ? 'CLI 实时'
                     : seatQuotaCard?.sourceKind === 'native_log'
@@ -793,53 +803,68 @@ export const RightInspector: React.FC<Props> = ({
                 <div className="insp-provider-quota">
                   <div className="ipq-head">
                     <span className="ipq-provider-tag">{providerTitle}</span>
-                    <span className="ipq-source">{sourceLabel}</span>
+                    <span className="ipq-source mono">{sourceLabel}</span>
                   </div>
 
                   {hasAgyLiveBuckets ? (
                     <div className={`ipq-bars ${agyBuckets.length === 1 ? 'single' : ''}`}>
-                      {agyBuckets.slice(0, 2).map(b => (
-                        <div key={b.key} className="q-metric">
-                          <div className="q-metric-top">
-                            <span className="q-name">{b.label}</span>
-                            <span className={`q-pct ${b.tone}`}>{b.remainingPercent}%</span>
+                      {agyBuckets.slice(0, 4).map(b => {
+                        const isBlocked = Boolean(b.blockedByWeekly);
+                        const shortLabel = CANONICAL_AGY_BUCKET_META[b.key]?.shortLabel ?? b.label.replace(/\s*·\s*/g, ' ');
+                        const shortReset = (b.resetHint ?? '').replace(/\s*重置$/, '');
+                        return (
+                          <div key={b.key} className={`q-cell ${isBlocked ? 'is-blocked' : ''}`}>
+                            <div className="q-metric-top">
+                              <span className="q-name">{shortLabel}</span>
+                              <span className={`q-pct ${isBlocked ? 'neutral' : b.tone}`}>
+                                {isBlocked ? '—' : `${b.remainingPercent}%`}
+                              </span>
+                            </div>
+                            <div className="q-track">
+                              {!isBlocked && (
+                                <div
+                                  className={`q-fill ${b.tone}`}
+                                  style={{ width: `${Math.max(2, Math.min(100, b.remainingPercent))}%` }}
+                                />
+                              )}
+                            </div>
+                            <div className="q-sub">
+                              <span style={isBlocked ? { color: 'var(--accent-coral-text)' } : undefined}>
+                                {isBlocked ? '7d 耗尽' : '余'}
+                              </span>
+                              {!isBlocked && <span className="mono">{shortReset || '实时'}</span>}
+                            </div>
                           </div>
-                          <div className="q-track">
-                            <div
-                              className={`q-fill ${b.tone}`}
-                              style={{ width: `${Math.max(2, Math.min(100, b.remainingPercent))}%` }}
-                            />
-                          </div>
-                          <div className="q-sub">
-                            <span>{b.remainingPercent <= 15 ? '即将触顶' : '剩余'}</span>
-                            <span className="mono">{b.resetHint ?? '实时'}</span>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : seatWindows.length > 0 ? (
                     <div className={`ipq-bars ${seatWindows.length === 1 ? 'single' : ''}`}>
                       {seatWindows.slice(0, 2).map(w => {
-                        const pct = w.usedPercent != null ? Math.max(0, Math.min(100, Math.round(w.usedPercent))) : null;
+                        const usedPct = w.usedPercent != null ? Math.max(0, Math.min(100, Math.round(w.usedPercent))) : null;
+                        const isRemainMode = w.usedDisplay.startsWith('余 ');
+                        const barPct = usedPct != null ? (isRemainMode ? Math.max(0, 100 - usedPct) : usedPct) : null;
+                        const topRight = isRemainMode && barPct != null
+                          ? `${barPct}%`
+                          : (usedPct != null ? `${usedPct}%` : w.usedDisplay.replace(/\s*Tokens$/i, ''));
+                        const shortSub = (w.subDisplay ?? (w.isNativeServerPercent ? '官方' : '本地')).replace(/\s*后重置$/, '');
                         return (
-                          <div key={w.key} className="q-metric">
+                          <div key={w.key} className="q-cell">
                             <div className="q-metric-top">
                               <span className="q-name">{w.label}</span>
-                              <span className={`q-pct ${w.tone}`}>
-                                {pct != null ? `${pct}%` : w.usedDisplay}
-                              </span>
+                              <span className={`q-pct ${w.tone}`}>{topRight}</span>
                             </div>
-                            {pct != null && (
+                            {barPct != null && (
                               <div className="q-track">
                                 <div
                                   className={`q-fill ${w.tone}`}
-                                  style={{ width: `${Math.max(pct > 0 ? 3 : 0, pct)}%` }}
+                                  style={{ width: `${Math.max(barPct > 0 ? 3 : 0, barPct)}%` }}
                                 />
                               </div>
                             )}
                             <div className="q-sub">
-                              <span className="cell-ellipsis">{w.usedDisplay}</span>
-                              <span className="mono">{w.subDisplay ?? (w.isNativeServerPercent ? '官方' : '本地')}</span>
+                              <span className="cell-ellipsis">{isRemainMode ? '剩余' : w.usedDisplay.replace(/\s*Tokens$/i, '')}</span>
+                              <span className="mono">{shortSub}</span>
                             </div>
                           </div>
                         );
@@ -854,12 +879,14 @@ export const RightInspector: React.FC<Props> = ({
                           ? `今日 ${formatCompactTokens(seatQuotaCard.todayTokens)}${seatQuotaCard.todayRequests ? ` · ${seatQuotaCard.todayRequests} 次` : ''}`
                           : (seatQuotaCard.creditsBadge ?? '用量同步中')}
                       </span>
-                      <span style={{ color: seatQuotaCard.todayCacheSavedUsd > 0 ? 'var(--insp-latency-ok)' : 'var(--insp-sub)' }}>
+                      <span style={{ color: (seatQuotaCard.todayCacheSavedUsd > 0 || seatQuotaCard.creditsBadge) ? 'var(--insp-latency-ok)' : 'var(--insp-sub)' }}>
                         {seatQuotaCard.todayCacheSavedUsd > 0
                           ? `缓存省 $${seatQuotaCard.todayCacheSavedUsd.toFixed(2)}`
-                          : seatQuotaCard.todayCostUsd > 0
-                            ? `估算 $${seatQuotaCard.todayCostUsd.toFixed(2)}`
-                            : (seatQuotaCard.creditsBadge ?? '')}
+                          : seatQuotaCard.creditsBadge
+                            ? seatQuotaCard.creditsBadge
+                            : seatQuotaCard.todayCostUsd > 0
+                              ? `估算 $${seatQuotaCard.todayCostUsd.toFixed(2)}`
+                              : ''}
                       </span>
                     </div>
                   )}
@@ -867,31 +894,16 @@ export const RightInspector: React.FC<Props> = ({
               );
             })()}
 
-            {(seatQuotaCard || boundTrafficPool) && (() => {
-              const ctxTokens = seatQuotaCard?.latestContextTokens ?? 0;
+            {seatQuotaCard && (seatQuotaCard.latestContextTokens ?? 0) > 0 && (() => {
+              const ctxTokens = seatQuotaCard.latestContextTokens ?? 0;
               const ctxCap = ctxTokens > 512_000 ? 1_000_000 : 512_000;
-              const ctxPct = ctxTokens > 0 ? Math.min(100, Math.round((ctxTokens * 100) / ctxCap)) : null;
-              const ctxTone = ctxPct != null
-                ? (ctxPct >= 85 ? 'critical' : (ctxPct >= 65 ? 'warn' : 'indigo'))
-                : (primarySeatWin?.tone ?? 'ok');
-              const hasLeftPct = ctxPct != null || primarySeatWin?.usedPercent != null;
-              const leftPctVal = ctxPct ?? primarySeatWin?.usedPercent ?? 0;
-              const hasRightPct = boundTrafficPool?.remainingPercent != null;
-              const leftLabel = ctxTokens > 0
-                ? `上下文 ${formatCompactTokens(ctxTokens)} / ${ctxCap === 1_000_000 ? '1M' : '512K'}`
-                : (primarySeatWin
-                    ? `${primarySeatWin.label} ${primarySeatWin.usedDisplay}`
-                    : '暂无上下文');
+              const ctxPct = Math.min(100, Math.round((ctxTokens * 100) / ctxCap));
+              const ctxTone = ctxPct >= 85 ? 'critical' : (ctxPct >= 65 ? 'warn' : 'indigo');
+              const leftLabel = `上下文 ${formatCompactTokens(ctxTokens)} / ${ctxCap === 1_000_000 ? '1M' : '512K'}`;
               return (
               <div
                 className="insp-quota-strip"
-                title={
-                  [
-                    ctxTokens > 0 ? `最近会话上下文: ${formatCompactTokens(ctxTokens)} / ${ctxCap === 1_000_000 ? '1M' : '512K'} (${ctxPct}%)` : '',
-                    seatQuotaCard ? seatQuotaCard.windows.map(w => `${w.label}: ${w.usedDisplay}${w.subDisplay ? ` (${w.subDisplay})` : ''}`).join(' | ') : '',
-                    boundTrafficPool?.remainingBytes != null ? `${boundTrafficPool.name}: 剩余 ${formatBytes(boundTrafficPool.remainingBytes)}` : ''
-                  ].filter(Boolean).join('\n')
-                }
+                title={`最近会话上下文: ${formatCompactTokens(ctxTokens)} / ${ctxCap === 1_000_000 ? '1M' : '512K'} (${ctxPct}%)`}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 10.5, gap: 6 }}>
                   <span className="cell-ellipsis num" style={{ color: 'var(--insp-val)', fontWeight: 600 }}>
@@ -901,36 +913,20 @@ export const RightInspector: React.FC<Props> = ({
                     className="num nowrap"
                     style={{
                       fontWeight: 600,
-                      color: boundTrafficPool?.tone === 'critical'
+                      color: ctxTone === 'critical'
                         ? 'var(--insp-latency-err)'
-                        : (boundTrafficPool?.tone === 'warn' ? 'var(--accent-amber-text)' : 'var(--insp-latency-ok)')
+                        : (ctxTone === 'warn' ? 'var(--accent-amber-text)' : 'var(--insp-sub)')
                     }}
                   >
-                    {boundTrafficPool?.remainingBytes != null
-                      ? `余 ${formatBytes(boundTrafficPool.remainingBytes)}`
-                      : (seatQuotaCard?.creditsBadge ?? (bound?.protocol === 'DIRECT_PHYSICAL' ? '直出无限制' : '专线在线'))}
+                    {ctxPct}%
                   </span>
                 </div>
-                {(hasLeftPct || hasRightPct) && (
-                  <div style={{ display: 'grid', gridTemplateColumns: hasLeftPct && hasRightPct ? '1fr 1fr' : '1fr', gap: 6 }}>
-                    {hasLeftPct && (
-                      <div className="meter-track" style={{ height: 4 }}>
-                        <div
-                          className={`meter-fill tone-${ctxTone}`}
-                          style={{ width: `${Math.max(leftPctVal > 0 ? 6 : 0, leftPctVal)}%` }}
-                        />
-                      </div>
-                    )}
-                    {hasRightPct && (
-                      <div className="meter-track" style={{ height: 4 }}>
-                        <div
-                          className={`meter-fill tone-${boundTrafficPool?.tone ?? 'ok'}`}
-                          style={{ width: `${Math.max(6, boundTrafficPool!.remainingPercent!)}%` }}
-                        />
-                      </div>
-                    )}
-                  </div>
-                )}
+                <div className="meter-track" style={{ height: 4 }}>
+                  <div
+                    className={`meter-fill tone-${ctxTone}`}
+                    style={{ width: `${Math.max(ctxPct > 0 ? 6 : 0, ctxPct)}%` }}
+                  />
+                </div>
               </div>
               );
             })()}

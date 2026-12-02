@@ -173,6 +173,10 @@ pub struct PreferencesUpdateRequest {
     pub agy_oauth_client_secret: Option<String>,
     #[serde(default)]
     pub seat_sort_mode: Option<String>,
+    #[serde(default)]
+    pub account_quota_refresh_minutes: Option<i32>,
+    #[serde(default)]
+    pub account_quota_refresh_all: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

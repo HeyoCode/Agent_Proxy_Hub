@@ -8,7 +8,6 @@ use aph_core::{
     AccountQuotaBucket, AccountQuotaSnapshot, IsolationSettings, ProxyNode,
 };
 use aph_net::UpstreamConnector;
-#[cfg(target_os = "macos")]
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
 use base64::Engine;
@@ -623,9 +622,34 @@ pub fn build_antigravity_credential_payload(
     Ok(bytes)
 }
 
-/// 解析 Antigravity 2.x UTF-8 JSON 凭据
+/// 解析 Antigravity 2.x 凭据（兼容纯 UTF-8 JSON、go-keyring-base64: 前缀及 UTF-16LE）
 pub fn parse_antigravity_credential_payload(raw: &[u8]) -> Result<AntigravityTokenBundle, String> {
-    let val: Value = serde_json::from_slice(raw)
+    let decoded_utf8: Vec<u8> = if raw.len() >= 4 && raw.len() % 2 == 0 && raw[1] == 0 && raw[3] == 0 {
+        let u16s: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+            .trim_end_matches('\0')
+            .as_bytes()
+            .to_vec()
+    } else {
+        raw.to_vec()
+    };
+    let json_bytes = if let Ok(s) = std::str::from_utf8(&decoded_utf8) {
+        let trimmed = s.trim();
+        if let Some(b64) = trimmed.strip_prefix("go-keyring-base64:") {
+            BASE64
+                .decode(b64.trim())
+                .map_err(|e| format!("解码 go-keyring-base64 凭据失败: {e}"))?
+        } else {
+            trimmed.as_bytes().to_vec()
+        }
+    } else {
+        decoded_utf8
+    };
+
+    let val: Value = serde_json::from_slice(&json_bytes)
         .map_err(|e| format!("解析 Antigravity 凭据 JSON 失败: {e}"))?;
     let tok = val
         .get("token")
@@ -1001,30 +1025,35 @@ pub fn resolve_oauth_client_candidates(
         .map(str::to_string)
         .or_else(|| env_sec.filter(|s| !s.trim().is_empty()));
 
+    let mut pairs = Vec::new();
     if let (Some(cid), Some(csec)) = (id, secret) {
-        return Ok(vec![OAuthClientConfig {
+        pairs.push(OAuthClientConfig {
             client_id: cid,
             client_secret: csec,
             token_endpoint_override: None,
             userinfo_endpoint_override: None,
-        }]);
+        });
     }
 
     if let Some(found) = discover_local_antigravity_oauth_candidates(custom_exe_path) {
-        let mut pairs = Vec::new();
         for cid in &found.client_ids {
             for csec in &found.client_secrets {
-                pairs.push(OAuthClientConfig {
-                    client_id: cid.clone(),
-                    client_secret: csec.clone(),
-                    token_endpoint_override: None,
-                    userinfo_endpoint_override: None,
-                });
+                if !pairs
+                    .iter()
+                    .any(|p| p.client_id == *cid && p.client_secret == *csec)
+                {
+                    pairs.push(OAuthClientConfig {
+                        client_id: cid.clone(),
+                        client_secret: csec.clone(),
+                        token_endpoint_override: None,
+                        userinfo_endpoint_override: None,
+                    });
+                }
             }
         }
-        if !pairs.is_empty() {
-            return Ok(pairs);
-        }
+    }
+    if !pairs.is_empty() {
+        return Ok(pairs);
     }
 
     Err(OAuthError::ConfigMissing(
@@ -1312,11 +1341,12 @@ fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
 fn build_strict_tls_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    let mut cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // 显式声明仅协商 http/1.1，避免服务端升级 h2 导致 HTTP/1.1 解析失败
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
 }
 
 /// 经由目标绑定节点（物理网卡直绑 + L1/L2/双跳通用）发起 HTTPS JSON 请求；测试环境下支持 127.0.0.1 明文 Mock 端点
@@ -1329,6 +1359,31 @@ pub async fn http_json_over_node(
     url_str: &str,
     extra_headers: &[(&str, &str)],
     body: Option<(&str, &str)>,
+) -> Result<(u16, String), OAuthError> {
+    http_json_over_node_with_timeout(
+        connector,
+        relay_node,
+        landing_node,
+        settings,
+        method,
+        url_str,
+        extra_headers,
+        body,
+        15,
+    )
+    .await
+}
+
+async fn http_json_over_node_with_timeout(
+    connector: &UpstreamConnector,
+    relay_node: Option<&ProxyNode>,
+    landing_node: &ProxyNode,
+    settings: &IsolationSettings,
+    method: &str,
+    url_str: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<(&str, &str)>,
+    timeout_secs: u64,
 ) -> Result<(u16, String), OAuthError> {
     let parsed = Url::parse(url_str).map_err(|e| OAuthError::Protocol(format!("无效 URL: {e}")))?;
     let scheme = parsed.scheme();
@@ -1358,9 +1413,14 @@ pub async fn http_json_over_node(
     } else {
         format!("{host}:{port}")
     };
+    let has_custom_ua = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
     req_buf.push_str(&format!("{method} {path_and_query} HTTP/1.1\r\n"));
     req_buf.push_str(&format!("Host: {host_header}\r\n"));
-    req_buf.push_str("User-Agent: AgentProxyHub-OAuth/2.2\r\n");
+    if !has_custom_ua {
+        req_buf.push_str("User-Agent: AgentProxyHub-OAuth/2.2\r\n");
+    }
     req_buf.push_str("Accept: application/json\r\n");
     req_buf.push_str("Accept-Encoding: identity\r\n");
     req_buf.push_str("Connection: close\r\n");
@@ -1376,7 +1436,7 @@ pub async fn http_json_over_node(
     };
     req_buf.push_str("\r\n");
 
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(timeout_secs.max(3)), async {
         let resp_bytes = if is_loopback_mock {
             let mut tcp = TcpStream::connect((host.as_str(), port))
                 .await
@@ -1450,24 +1510,92 @@ pub async fn http_json_over_node(
     .map_err(|_| OAuthError::Network("经独立节点请求 Google OAuth 超时 (15s)".to_string()))?
 }
 
+fn is_chunked_body_complete(raw: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let size_hex = std::str::from_utf8(&raw[pos..pos + crlf])
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        pos += crlf + 2;
+        if size == 0 {
+            // 零长度终止块后至少还有 "\r\n"（或可选 trailer + "\r\n\r\n"）
+            return raw[pos..].starts_with(b"\r\n")
+                || raw[pos..].windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if pos + size + 2 > raw.len() {
+            return false;
+        }
+        pos += size + 2;
+    }
+    false
+}
+
 async fn read_http_response_bounded<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<Vec<u8>, OAuthError> {
     let mut out = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
     loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|e| OAuthError::Network(format!("读取 OAuth 响应失败: {e}")))?;
-        if n == 0 {
-            break;
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remain = MAX_OAUTH_HTTP_BODY.saturating_sub(out.len());
+                if remain == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n.min(remain)]);
+
+                if header_end.is_none() {
+                    if let Some(sep) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(sep);
+                        let hdr = std::str::from_utf8(&out[..sep]).unwrap_or("");
+                        for line in hdr.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse::<usize>().ok();
+                                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(sep) = header_end {
+                    let body = &out[sep + 4..];
+                    if let Some(cl) = content_length {
+                        if body.len() >= cl {
+                            break;
+                        }
+                    } else if is_chunked && is_chunked_body_complete(body) {
+                        break;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && header_end.is_some() => {
+                // Google GFE 及住宅/中转代理在 HTTP/1.1 Connection: close 响应发完后常直接发 TCP FIN，
+                // 不发 TLS close_notify；rustls 会报 UnexpectedEof，但完整 HTTP 响应已在缓冲区内。
+                break;
+            }
+            Err(e) => {
+                return Err(OAuthError::Network(format!("读取 OAuth 响应失败: {e}")));
+            }
         }
-        let remain = MAX_OAUTH_HTTP_BODY.saturating_sub(out.len());
-        if remain == 0 {
-            break;
-        }
-        out.extend_from_slice(&chunk[..n.min(remain)]);
     }
     Ok(out)
 }
@@ -1654,12 +1782,87 @@ pub async fn fetch_google_userinfo(
     })
 }
 
-// ==================== 5. Google Cloud Code / Antigravity 实时订阅等级与模型配额查询 ====================
+// ==================== 5. Google Cloud Code / Antigravity 实时订阅等级与官方分组配额查询 ====================
 
+/// 对标 Antigravity IDE / cockpit-tools：消费级与 Pro/Ultra 账号优先走 daily-cloudcode-pa，回退 prod
 const CLOUDCODE_ENDPOINTS: &[&str] = &[
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
+    "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
 ];
+
+const AGY_CLOUDCODE_IDE_VERSION: &str = "2.25.0";
+const AGY_CLOUDCODE_CL: &str = "1003475615";
+
+fn cloudcode_os_arch() -> (&'static str, &'static str, &'static str) {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "linux" => "linux",
+        _ => "windows",
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "amd64",
+    };
+    let platform = match (os, arch) {
+        ("darwin", "arm64") => "DARWIN_ARM64",
+        ("darwin", "amd64") => "DARWIN_AMD64",
+        ("linux", "arm64") => "LINUX_ARM64",
+        ("linux", "amd64") => "LINUX_AMD64",
+        _ => "WINDOWS_AMD64",
+    };
+    (os, arch, platform)
+}
+
+fn is_retired_argon_bucket(id: &str) -> bool {
+    let low = id.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "argon" | "argon:weekly" | "argon:5h" | "gemini-argon" | "gemini-argon-wtu"
+    ) || (low.starts_with("gemini-argon-") && (low.ends_with("-weekly") || low.ends_with("-5h")))
+}
+
+/// 判断桶 key 是否属于 Antigravity 官方规范四槽位（Gemini 5h/7d + Claude 5h/7d）
+pub fn is_canonical_agy_quota_bucket_key(key: &str) -> bool {
+    matches!(key, "gemini:5h" | "gemini:weekly" | "claude:5h" | "claude:weekly")
+}
+
+/// 判断持久化配额快照是否已升级为新版官方 `cloudcode_summary` 规范四槽位结构
+pub fn is_canonical_agy_quota_snapshot(quota: &AccountQuotaSnapshot) -> bool {
+    quota.source == "cloudcode_summary"
+        && !quota.buckets.is_empty()
+        && quota
+            .buckets
+            .iter()
+            .all(|b| is_canonical_agy_quota_bucket_key(&b.key))
+}
+
+fn canonical_bucket_rank(key: &str) -> u8 {
+    match key {
+        "gemini:5h" => 0,
+        "gemini:weekly" => 1,
+        "claude:5h" => 2,
+        "claude:weekly" => 3,
+        _ => 4,
+    }
+}
+
+fn apply_weekly_exhaustion_blocking(buckets: &mut [AccountQuotaBucket]) {
+    let gemini_weekly_zero = buckets
+        .iter()
+        .any(|b| b.key == "gemini:weekly" && b.remaining_percent <= 0);
+    let claude_weekly_zero = buckets
+        .iter()
+        .any(|b| b.key == "claude:weekly" && b.remaining_percent <= 0);
+
+    for b in buckets.iter_mut() {
+        if (b.key == "gemini:5h" && gemini_weekly_zero)
+            || (b.key == "claude:5h" && claude_weekly_zero)
+        {
+            b.blocked_by_weekly = true;
+            b.tone = "critical".to_string();
+        }
+    }
+}
 
 fn normalize_google_plan_tier(raw_id: Option<&str>, raw_name: Option<&str>) -> Option<(String, String)> {
     let combined = format!(
@@ -1761,7 +1964,217 @@ fn tone_for_remaining_percent(pct: i32) -> String {
     }
 }
 
-/// 解析 fetchAvailableModels 响应，按核心模型族汇总最保守剩余配额与重置倒计时
+fn infer_quota_window_tag(raw_hint: &str, reset_iso: Option<&str>, now_ts: i64) -> Option<&'static str> {
+    let lower = raw_hint.to_ascii_lowercase();
+    if lower.contains("7d")
+        || lower.contains("7 day")
+        || lower.contains("7-day")
+        || lower.contains("week")
+        || lower.contains("168h")
+    {
+        return Some("7d");
+    }
+    if lower.contains("5h")
+        || lower.contains("5 hour")
+        || lower.contains("5-hour")
+        || lower.contains("5hr")
+    {
+        return Some("5h");
+    }
+    if lower.contains("24h") || lower.contains("daily") || lower.contains("1 day") {
+        return Some("24h");
+    }
+    if let Some(iso) = reset_iso {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
+            let diff = dt.timestamp() - now_ts;
+            if diff > 30 * 3600 {
+                return Some("7d");
+            }
+            if diff > 0 && diff <= 12 * 3600 {
+                return Some("5h");
+            }
+        }
+    }
+    None
+}
+
+/// 解析 retrieveUserQuotaSummary 响应（对标 cockpit-tools antigravity_quota_summary.rs）：
+/// - 识别官方 bucketId（gemini:5h / gemini:weekly / 3p:5h / 3p:weekly）并将 3p 映射为 Claude
+/// - 过滤已退役的 argon 历史桶
+/// - 周配额耗尽（0%）时自动标记对应 5h 窗口 blocked_by_weekly = true
+pub fn parse_cloudcode_quota_summary(body: &str, now_ts: i64) -> Vec<AccountQuotaBucket> {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+
+    let mut raw_entries: Vec<(String, &serde_json::Map<String, Value>)> = Vec::new();
+    if let Some(groups) = val.get("groups").and_then(Value::as_array) {
+        for g in groups {
+            let g_name = g
+                .get("displayName")
+                .or_else(|| g.get("display_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if let Some(bs) = g.get("buckets").and_then(Value::as_array) {
+                for b in bs {
+                    if let Some(obj) = b.as_object() {
+                        raw_entries.push((g_name.clone(), obj));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(bs) = val.get("buckets").and_then(Value::as_array) {
+        for b in bs {
+            if let Some(obj) = b.as_object() {
+                raw_entries.push((String::new(), obj));
+            }
+        }
+    }
+
+    let mut merged: std::collections::HashMap<String, AccountQuotaBucket> =
+        std::collections::HashMap::new();
+
+    for (g_name, obj) in raw_entries {
+        let bucket_id = obj
+            .get("bucketId")
+            .or_else(|| obj.get("bucket_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if is_retired_argon_bucket(bucket_id) || is_retired_argon_bucket(&g_name) {
+            continue;
+        }
+        if obj.get("disabled").and_then(Value::as_bool) == Some(true)
+            && obj.get("remainingFraction").is_none()
+            && obj.get("remaining_fraction").is_none()
+        {
+            continue;
+        }
+        let Some(frac) = obj
+            .get("remainingFraction")
+            .or_else(|| obj.get("remaining_fraction"))
+            .and_then(Value::as_f64)
+        else {
+            continue;
+        };
+        let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let reset_at = obj
+            .get("resetTime")
+            .or_else(|| obj.get("reset_time"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let reset_hint = reset_at
+            .as_deref()
+            .and_then(|iso| format_reset_countdown(iso, now_ts));
+
+        let display_name = obj
+            .get("displayName")
+            .or_else(|| obj.get("display_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let desc = obj.get("description").and_then(Value::as_str).unwrap_or("");
+        let window_raw = obj.get("window").and_then(Value::as_str).unwrap_or("");
+
+        // 解析周期（5h / weekly）
+        let id_low = bucket_id.to_ascii_lowercase();
+        let period_str: Option<&'static str> = if window_raw.eq_ignore_ascii_case("weekly")
+            || window_raw.eq_ignore_ascii_case("7d")
+            || id_low.ends_with("weekly")
+            || id_low.ends_with("7d")
+        {
+            Some("weekly")
+        } else if window_raw.eq_ignore_ascii_case("5h") || id_low.ends_with("5h") {
+            Some("5h")
+        } else {
+            let combined_hint = format!("{window_raw} {display_name} {bucket_id} {desc}");
+            match infer_quota_window_tag(&combined_hint, reset_at.as_deref(), now_ts) {
+                Some("7d") => Some("weekly"),
+                Some("5h") => Some("5h"),
+                _ => None,
+            }
+        };
+
+        // 剥离周期后缀解析官方 group_key（关键："3p" => "claude"）
+        let raw_prefix = if !id_low.is_empty() {
+            let stripped = id_low
+                .strip_suffix("weekly")
+                .or_else(|| id_low.strip_suffix("5h"))
+                .or_else(|| id_low.strip_suffix("7d"))
+                .unwrap_or(id_low.as_str())
+                .trim_end_matches([':', '-', '_']);
+            if stripped.is_empty() {
+                id_low.as_str()
+            } else {
+                stripped
+            }
+        } else {
+            ""
+        };
+        if is_retired_argon_bucket(raw_prefix) {
+            continue;
+        }
+
+        let combined_low = format!("{g_name} {display_name} {desc}").to_ascii_lowercase();
+        let family = if raw_prefix == "3p"
+            || raw_prefix.contains("claude")
+            || combined_low.contains("claude")
+            || combined_low.contains("anthropic")
+        {
+            "claude"
+        } else if raw_prefix.starts_with("gemini") || combined_low.contains("gemini") {
+            "gemini"
+        } else {
+            ""
+        };
+
+        // 严格收口为规范四槽位（Gemini · 5h / 7d 与 Claude · 5h / 7d），丢弃未知实验桶与杂项（避免混出 "5h 额度" / "Gemini Flash" 等）
+        let (key, label, norm_period) = match (family, period_str) {
+            ("gemini", Some("5h")) => ("gemini:5h", "Gemini · 5h", "5h"),
+            ("gemini", Some("weekly")) => ("gemini:weekly", "Gemini · 7d", "weekly"),
+            ("claude", Some("5h")) => ("claude:5h", "Claude · 5h", "5h"),
+            ("claude", Some("weekly")) => ("claude:weekly", "Claude · 7d", "weekly"),
+            ("gemini", None) => ("gemini:5h", "Gemini · 5h", "5h"),
+            ("claude", None) => ("claude:5h", "Claude · 5h", "5h"),
+            _ => continue,
+        };
+
+        let cand = AccountQuotaBucket {
+            key: key.to_string(),
+            label: label.to_string(),
+            period: Some(norm_period.to_string()),
+            remaining_percent: pct,
+            reset_at,
+            reset_hint,
+            blocked_by_weekly: false,
+            tone: tone_for_remaining_percent(pct),
+        };
+        merged
+            .entry(key.to_string())
+            .and_modify(|existing| {
+                if cand.remaining_percent < existing.remaining_percent {
+                    *existing = cand.clone();
+                }
+            })
+            .or_insert(cand);
+    }
+
+    let mut list: Vec<AccountQuotaBucket> = merged.into_values().collect();
+    list.sort_by(|a, b| {
+        canonical_bucket_rank(&a.key)
+            .cmp(&canonical_bucket_rank(&b.key))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    apply_weekly_exhaustion_blocking(&mut list);
+    list.truncate(4);
+    list
+}
+
+/// 解析 fetchAvailableModels 响应（仅在 retrieveUserQuotaSummary 不可用时作兜底）
 pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQuotaBucket> {
     let Ok(val) = serde_json::from_str::<Value>(body) else {
         return Vec::new();
@@ -1770,8 +2183,8 @@ pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQ
         return Vec::new();
     };
 
-    let mut groups: std::collections::BTreeMap<&'static str, (String, i32, Option<String>, Option<String>)> =
-        std::collections::BTreeMap::new();
+    let mut merged: std::collections::HashMap<String, AccountQuotaBucket> =
+        std::collections::HashMap::new();
 
     for (model_id, meta) in models_obj {
         let Some(qi) = meta.get("quotaInfo").and_then(Value::as_object) else {
@@ -1790,6 +2203,12 @@ pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQ
         let reset_hint = reset_at
             .as_deref()
             .and_then(|iso| format_reset_countdown(iso, now_ts));
+        let win_tag = infer_quota_window_tag("", reset_at.as_deref(), now_ts);
+        let period = match win_tag {
+            Some("7d") => Some("weekly"),
+            Some("5h") => Some("5h"),
+            _ => None,
+        };
 
         let lower = model_id.to_ascii_lowercase();
         let display_lower = meta
@@ -1799,43 +2218,48 @@ pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQ
             .to_ascii_lowercase();
         let combined = format!("{lower} {display_lower}");
 
-        let (group_key, default_label) = if combined.contains("claude") {
-            ("2_claude", "Claude 4.5")
+        let (key, label) = if combined.contains("claude") {
+            match period {
+                Some("weekly") => ("claude:weekly", "Claude · 7d"),
+                _ => ("claude:5h", "Claude · 5h"),
+            }
         } else if combined.contains("gemini") && combined.contains("pro") {
-            ("1_gemini_pro", "Gemini Pro")
-        } else if combined.contains("gemini") && combined.contains("flash") {
-            ("3_gemini_flash", "Gemini Flash")
+            match period {
+                Some("weekly") => ("gemini:weekly", "Gemini · 7d"),
+                _ => ("gemini:5h", "Gemini · 5h"),
+            }
         } else {
             continue;
         };
 
-        groups
-            .entry(group_key)
-            .and_modify(|entry| {
-                if pct < entry.1 {
-                    entry.1 = pct;
-                    entry.2 = reset_at.clone();
-                    entry.3 = reset_hint.clone();
-                }
-            })
-            .or_insert_with(|| (default_label.to_string(), pct, reset_at, reset_hint));
-    }
-
-    groups
-        .into_iter()
-        .take(3)
-        .map(|(k, (label, pct, reset_at, reset_hint))| AccountQuotaBucket {
-            key: k.to_string(),
-            label,
+        let cand = AccountQuotaBucket {
+            key: key.to_string(),
+            label: label.to_string(),
+            period: period.map(str::to_string),
             remaining_percent: pct,
             reset_at,
             reset_hint,
+            blocked_by_weekly: false,
             tone: tone_for_remaining_percent(pct),
-        })
-        .collect()
+        };
+        merged
+            .entry(key.to_string())
+            .and_modify(|existing| {
+                if cand.remaining_percent < existing.remaining_percent {
+                    *existing = cand.clone();
+                }
+            })
+            .or_insert(cand);
+    }
+
+    let mut list: Vec<AccountQuotaBucket> = merged.into_values().collect();
+    list.sort_by(|a, b| canonical_bucket_rank(&a.key).cmp(&canonical_bucket_rank(&b.key)));
+    apply_weekly_exhaustion_blocking(&mut list);
+    list.truncate(4);
+    list
 }
 
-/// 经由目标账号专属绑定节点查询 Google Cloud Code 实时订阅等级（ULTRA/PRO/FREE）与分模型剩余配额
+/// 经由目标账号专属绑定节点查询 Google Cloud Code 实时订阅等级（ULTRA/PRO/FREE）与官方分组配额（对标 cockpit-tools）
 pub async fn fetch_antigravity_plan_and_quota(
     connector: &UpstreamConnector,
     relay_node: Option<&ProxyNode>,
@@ -1846,15 +2270,33 @@ pub async fn fetch_antigravity_plan_and_quota(
     if access_token.trim().is_empty() {
         return None;
     }
+    let (os, arch, platform) = cloudcode_os_arch();
     let auth_header = format!("Bearer {}", access_token.trim());
+    let load_ua = format!(
+        "antigravity/{AGY_CLOUDCODE_IDE_VERSION} {os}/{arch} google-api-nodejs-client/10.3.0"
+    );
+    let cc_ua = format!(
+        "antigravity/{AGY_CLOUDCODE_IDE_VERSION} (aidev_client; os_type={os}; arch={arch}; cl={AGY_CLOUDCODE_CL})"
+    );
     let load_body = json!({
         "metadata": {
-            "ideType": "IDE_UNSPECIFIED",
-            "platform": "PLATFORM_UNSPECIFIED",
-            "pluginType": "GEMINI"
+            "ideName": "antigravity",
+            "ideType": "ANTIGRAVITY",
+            "ideVersion": AGY_CLOUDCODE_IDE_VERSION,
+            "platform": platform
         }
     })
     .to_string();
+
+    let load_headers = [
+        ("Authorization", auth_header.as_str()),
+        ("User-Agent", load_ua.as_str()),
+        ("X-Goog-Api-Client", "gl-node/22.21.1"),
+    ];
+    let cc_headers = [
+        ("Authorization", auth_header.as_str()),
+        ("User-Agent", cc_ua.as_str()),
+    ];
 
     let mut plan_tier: Option<String> = None;
     let mut plan_label: Option<String> = None;
@@ -1863,15 +2305,16 @@ pub async fn fetch_antigravity_plan_and_quota(
 
     for ep in CLOUDCODE_ENDPOINTS {
         let url = format!("{ep}/v1internal:loadCodeAssist");
-        if let Ok((status, body)) = http_json_over_node(
+        if let Ok((status, body)) = http_json_over_node_with_timeout(
             connector,
             relay_node,
             landing_node,
             settings,
             "POST",
             &url,
-            &[("Authorization", &auth_header)],
+            &load_headers,
             Some(("application/json", &load_body)),
+            6,
         )
         .await
         {
@@ -1886,27 +2329,76 @@ pub async fn fetch_antigravity_plan_and_quota(
         }
     }
 
-    let mut buckets = Vec::new();
-    let models_ep = active_endpoint.unwrap_or(CLOUDCODE_ENDPOINTS[0]);
-    let models_url = format!("{models_ep}/v1internal:fetchAvailableModels");
-    let models_body = match project_id.as_deref() {
-        Some(pid) => json!({ "project": pid }).to_string(),
-        None => "{}".to_string(),
+    let mut ordered_eps: Vec<&str> = Vec::with_capacity(CLOUDCODE_ENDPOINTS.len());
+    if let Some(ep) = active_endpoint {
+        ordered_eps.push(ep);
+    }
+    for ep in CLOUDCODE_ENDPOINTS {
+        if !ordered_eps.contains(ep) {
+            ordered_eps.push(ep);
+        }
+    }
+
+    let proj_body = match project_id.as_deref() {
+        Some(pid) if pid != "aicode-consumers" => json!({ "project": pid }).to_string(),
+        _ => "{}".to_string(),
     };
-    if let Ok((status, body)) = http_json_over_node(
-        connector,
-        relay_node,
-        landing_node,
-        settings,
-        "POST",
-        &models_url,
-        &[("Authorization", &auth_header)],
-        Some(("application/json", &models_body)),
-    )
-    .await
-    {
-        if (200..300).contains(&status) {
-            buckets = parse_cloudcode_available_models(&body, Utc::now().timestamp());
+    let now_ts = Utc::now().timestamp();
+
+    // 1. 优先拉取 v1internal:retrieveUserQuotaSummary（官方权威 5h + 7d 分组配额：gemini + 3p/claude）
+    let mut buckets = Vec::new();
+    let mut source_tag = "cloudcode_summary";
+    for ep in &ordered_eps {
+        let summary_url = format!("{ep}/v1internal:retrieveUserQuotaSummary");
+        if let Ok((status, body)) = http_json_over_node_with_timeout(
+            connector,
+            relay_node,
+            landing_node,
+            settings,
+            "POST",
+            &summary_url,
+            &cc_headers,
+            Some(("application/json", &proj_body)),
+            5,
+        )
+        .await
+        {
+            if (200..300).contains(&status) {
+                let parsed = parse_cloudcode_quota_summary(&body, now_ts);
+                if !parsed.is_empty() {
+                    buckets = parsed;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. 仅在 retrieveUserQuotaSummary 未返回数据时，回退到 v1internal:fetchAvailableModels
+    if buckets.is_empty() {
+        source_tag = "cloudcode_models";
+        for ep in &ordered_eps {
+            let models_url = format!("{ep}/v1internal:fetchAvailableModels");
+            if let Ok((status, body)) = http_json_over_node_with_timeout(
+                connector,
+                relay_node,
+                landing_node,
+                settings,
+                "POST",
+                &models_url,
+                &cc_headers,
+                Some(("application/json", &proj_body)),
+                5,
+            )
+            .await
+            {
+                if (200..300).contains(&status) {
+                    let parsed = parse_cloudcode_available_models(&body, now_ts);
+                    if !parsed.is_empty() {
+                        buckets = parsed;
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -1918,7 +2410,7 @@ pub async fn fetch_antigravity_plan_and_quota(
         plan_tier,
         plan_label,
         buckets,
-        source: "cloudcode_live".to_string(),
+        source: source_tag.to_string(),
         fetched_at: Some(chrono::Local::now().fixed_offset()),
         error: None,
     })
@@ -2086,12 +2578,61 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
         }"#;
         let buckets = parse_cloudcode_available_models(models_json, now);
         assert_eq!(buckets.len(), 2);
-        assert_eq!(buckets[0].label, "Gemini Pro");
+        assert_eq!(buckets[0].key, "gemini:5h");
+        assert_eq!(buckets[0].label, "Gemini · 5h");
         assert_eq!(buckets[0].remaining_percent, 86);
         assert_eq!(buckets[0].tone, "ok");
-        assert_eq!(buckets[1].label, "Claude 4.5");
+        assert_eq!(buckets[1].key, "claude:5h");
+        assert_eq!(buckets[1].label, "Claude · 5h");
         assert_eq!(buckets[1].remaining_percent, 12);
         assert_eq!(buckets[1].tone, "critical");
+
+        // 官方 retrieveUserQuotaSummary 格式：3p 映射 Claude、过滤退役 argon 桶、7d=0 联动阻断 5h
+        let summary_json = r#"{
+            "groups": [
+                {
+                    "displayName": "Gemini",
+                    "buckets": [
+                        { "bucketId": "gemini:5h", "window": "5h", "remainingFraction": 0.92, "resetTime": "2026-12-02T05:00:00Z" },
+                        { "bucketId": "gemini:weekly", "window": "weekly", "remainingFraction": 0.74, "resetTime": "2026-12-08T00:00:00Z" }
+                    ]
+                },
+                {
+                    "displayName": "Third Party",
+                    "buckets": [
+                        { "bucketId": "3p:5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "2026-12-02T05:00:00Z" },
+                        { "bucketId": "3p:weekly", "window": "weekly", "remainingFraction": 0.0, "resetTime": "2026-12-08T00:00:00Z" }
+                    ]
+                },
+                {
+                    "displayName": "Argon",
+                    "buckets": [
+                        { "bucketId": "argon:weekly", "window": "weekly", "remainingFraction": 0.5, "resetTime": "2026-12-08T00:00:00Z" }
+                    ]
+                },
+                {
+                    "displayName": "Experimental",
+                    "buckets": [
+                        { "bucketId": "unknown:5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "2026-12-02T05:00:00Z" },
+                        { "bucketId": "tab_autocomplete:weekly", "window": "weekly", "remainingFraction": 0.9, "resetTime": "2026-12-08T00:00:00Z" }
+                    ]
+                }
+            ]
+        }"#;
+        let sb = parse_cloudcode_quota_summary(summary_json, now);
+        assert_eq!(sb.len(), 4);
+        assert!(sb.iter().all(|b| is_canonical_agy_quota_bucket_key(&b.key)));
+        assert_eq!(sb[0].key, "gemini:5h");
+        assert_eq!(sb[0].label, "Gemini · 5h");
+        assert!(!sb[0].blocked_by_weekly);
+        assert_eq!(sb[1].key, "gemini:weekly");
+        assert_eq!(sb[1].label, "Gemini · 7d");
+        assert_eq!(sb[2].key, "claude:5h");
+        assert_eq!(sb[2].label, "Claude · 5h");
+        assert!(sb[2].blocked_by_weekly);
+        assert_eq!(sb[3].key, "claude:weekly");
+        assert_eq!(sb[3].label, "Claude · 7d");
+        assert_eq!(sb[3].remaining_percent, 0);
     }
 
     #[test]
@@ -2113,5 +2654,58 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
             vec!["1071006060591-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com"]
         );
         assert_eq!(secs, vec![fake_sec1, fake_sec2]);
+    }
+
+    #[tokio::test]
+    async fn http_response_reader_handles_chunked_content_length_and_rustls_unexpected_eof() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        struct UnexpectedEofStream {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl AsyncRead for UnexpectedEofStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.pos < self.data.len() {
+                    let take = (self.data.len() - self.pos).min(buf.remaining());
+                    buf.put_slice(&self.data[self.pos..self.pos + take]);
+                    self.pos += take;
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )))
+                }
+            }
+        }
+
+        // 1. 无 Content-Length / 无 chunked，响应体发完后直接触发 rustls UnexpectedEof -> 应正常返回完整响应
+        let raw_close = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"access_token\":\"ok\"}";
+        let mut s1 = UnexpectedEofStream { data: raw_close.to_vec(), pos: 0 };
+        let got1 = read_http_response_bounded(&mut s1).await.expect("close-delimited eof ok");
+        assert_eq!(got1, raw_close);
+
+        // 2. 带 Content-Length -> 读满立即返回，根本不会触发后续 UnexpectedEof
+        let raw_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let mut s2 = UnexpectedEofStream { data: raw_cl.to_vec(), pos: 0 };
+        let got2 = read_http_response_bounded(&mut s2).await.expect("content-length ok");
+        assert_eq!(got2, raw_cl);
+
+        // 3. Transfer-Encoding: chunked -> 读到 0\r\n\r\n 立即返回
+        let raw_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n";
+        let mut s3 = UnexpectedEofStream { data: raw_chunked.to_vec(), pos: 0 };
+        let got3 = read_http_response_bounded(&mut s3).await.expect("chunked ok");
+        assert_eq!(got3, raw_chunked);
+
+        // 4. 响应头尚未收齐就断链 -> 必须继续报错
+        let mut s4 = UnexpectedEofStream { data: b"HTTP/1.1 200".to_vec(), pos: 0 };
+        assert!(read_http_response_bounded(&mut s4).await.is_err());
     }
 }

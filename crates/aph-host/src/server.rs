@@ -2674,6 +2674,12 @@ async fn api_update_preferences(
             p.seat_sort_mode = sm.to_string();
         }
     }
+    if let Some(mins) = req.account_quota_refresh_minutes {
+        p.account_quota_refresh_minutes = mins.clamp(0, 120);
+    }
+    if let Some(all) = req.account_quota_refresh_all {
+        p.account_quota_refresh_all = all;
+    }
     let redacted = p.to_redacted_copy();
     let _ = coord.store.save(&d);
     coord.bump_revision();

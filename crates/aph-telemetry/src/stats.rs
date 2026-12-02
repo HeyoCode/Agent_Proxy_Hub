@@ -663,7 +663,10 @@ impl UsageStatsService {
                         now,
                     ));
                 }
-            } else if seat.id.eq_ignore_ascii_case("claude") {
+            } else if seat.id.eq_ignore_ascii_case("claude")
+                || seat.id.eq_ignore_ascii_case("agy")
+                || seat.id.eq_ignore_ascii_case("antigravity")
+            {
                 source_kind = "local_estimate".to_string();
                 let mut block_cutoff = now - ChronoDuration::hours(5);
                 if let Some(rs) = reset_since {
@@ -685,7 +688,7 @@ impl UsageStatsService {
                     .map(|first| first + ChronoDuration::hours(5));
 
                 windows.push(QuotaWindowDto {
-                    key: "claude-5h".to_string(),
+                    key: format!("{}-5h", seat.id.to_ascii_lowercase()),
                     label: "5h 用量".to_string(),
                     window_minutes: 300,
                     used_percent: None,
@@ -710,8 +713,8 @@ impl UsageStatsService {
                 if !seat_week.is_empty() {
                     let w_tokens: i64 = seat_week.iter().map(|e| e.total_tokens()).sum();
                     windows.push(QuotaWindowDto {
-                        key: "claude-7d".to_string(),
-                        label: "近 7 日用量".to_string(),
+                        key: format!("{}-7d", seat.id.to_ascii_lowercase()),
+                        label: "7d 用量".to_string(),
                         window_minutes: 10080,
                         used_percent: None,
                         used_display: format!("{} Tokens", format_compact_token_count(w_tokens)),

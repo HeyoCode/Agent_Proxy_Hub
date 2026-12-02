@@ -7,8 +7,8 @@ use aph_apps::{
     build_google_oauth_authorize_url, decode_jwt_email_unverified,
     discover_local_antigravity_oauth_candidates, exchange_google_auth_code,
     fetch_antigravity_plan_and_quota, fetch_google_userinfo, generate_totp_now,
-    normalize_totp_secret, parse_account_import_batch, parse_manual_oauth_callback,
-    read_local_antigravity_credential, refresh_google_access_token,
+    is_canonical_agy_quota_snapshot, normalize_totp_secret, parse_account_import_batch,
+    parse_manual_oauth_callback, read_local_antigravity_credential, refresh_google_access_token,
     resolve_oauth_client_candidates, write_local_antigravity_credential, AntigravityTokenBundle,
     OAuthClientConfig, OAuthError, OAuthTokenResponse,
 };
@@ -100,16 +100,16 @@ fn cache_verified_oauth_pair_if_auto(coord: &HubCoordinator, cfg: &OAuthClientCo
         return;
     }
     let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
-    let has_saved = d
+    let same_saved = d
         .preferences
         .agy_oauth_client_id
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
+        .is_some_and(|s| s == cfg.client_id)
         && d.preferences
             .agy_oauth_client_secret
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-    if !has_saved {
+            .is_some_and(|s| s == cfg.client_secret);
+    if !same_saved {
         d.preferences.agy_oauth_client_id = Some(cfg.client_id.clone());
         d.preferences.agy_oauth_client_secret = Some(cfg.client_secret.clone());
         d.preferences.has_agy_oauth_client_secret = true;
@@ -193,7 +193,13 @@ async fn best_effort_fetch_agy_quota(
         return None;
     }
     let tok = access_token.map(str::trim).filter(|s| !s.is_empty())?;
-    fetch_antigravity_plan_and_quota(&coord.connector, relay, landing, iso, tok).await
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        fetch_antigravity_plan_and_quota(&coord.connector, relay, landing, iso, tok),
+    )
+    .await
+    .ok()
+    .flatten()
 }
 
 fn resolve_account_route(
@@ -988,7 +994,7 @@ pub async fn api_refresh_agy_account(
             let dto = acct.to_public_dto(ae.as_deref(), art.as_deref());
             let _ = coord.store.save(&d);
             coord.bump_revision();
-            ok_json(json!({ "ok": true, "nodeName": landing.name, "account": dto }))
+    ok_json(json!({ "ok": true, "nodeName": landing.name, "account": dto }))
         }
         Err(OAuthError::Revoked(msg)) => {
             let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1011,6 +1017,214 @@ pub async fn api_refresh_agy_account(
             err_json(StatusCode::BAD_GATEWAY, msg)
         }
     }
+}
+
+/// 记录旧缓存一次性升级迁刷尝试时间，避免网络/账号异常时每分钟重复重试
+fn legacy_migration_attempt_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const LEGACY_MIGRATION_COOLDOWN_SECS: i64 = 30 * 60;
+
+/// 后台定时静默刷新到期的 Antigravity 账号配额（尊重 60s 缓存防抖、用户设定刷新周期、单号专属出口隔离，并对旧版本非规范缓存自动执行一次性升级迁刷）
+pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) -> bool {
+    let (interval_mins, refresh_all, candidates_snapshot) = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let mins = d.preferences.account_quota_refresh_minutes;
+        if d.accounts.is_empty() {
+            return false;
+        }
+        let all = d.preferences.account_quota_refresh_all;
+        let (ae, art) = coord.read_cached_local_active_hints();
+        let now_ts = Utc::now().timestamp();
+        let interval_secs = if mins > 0 {
+            i64::from(mins.clamp(1, 120)) * 60
+        } else {
+            0
+        };
+        let min_debounce_secs = 60i64;
+        let effective_wait = interval_secs.max(min_debounce_secs);
+        let attempt_map = legacy_migration_attempt_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // (is_active, is_legacy_migration, id, rt, existing_at, exp_ts, bound_node_id)
+        let mut due: Vec<(bool, bool, String, String, Option<String>, i64, Option<String>)> =
+            Vec::new();
+        for a in &d.accounts {
+            if !a.platform.eq_ignore_ascii_case("antigravity") {
+                continue;
+            }
+            if a.status.eq_ignore_ascii_case("revoked") {
+                continue;
+            }
+            let Some(rt) = a.refresh_token.clone().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let is_active = art
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_some_and(|r| r == rt)
+                || ae
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
+
+            // 旧版缓存检测：从未拉取过、或 source 不是新版 cloudcode_summary、或含非规范旧桶 key（如 1_gemini_pro / 5_gemini_flash / 1_5h）
+            let needs_legacy_migration = a
+                .quota
+                .as_ref()
+                .is_none_or(|q| !is_canonical_agy_quota_snapshot(q));
+
+            if needs_legacy_migration {
+                let last_attempt = attempt_map.get(&a.id).copied().unwrap_or(0);
+                if now_ts - last_attempt >= LEGACY_MIGRATION_COOLDOWN_SECS {
+                    due.push((
+                        is_active,
+                        true,
+                        a.id.clone(),
+                        rt,
+                        a.access_token.clone(),
+                        a.expiry_timestamp,
+                        a.bound_node_id.clone(),
+                    ));
+                    continue;
+                }
+            }
+
+            if mins <= 0 {
+                continue;
+            }
+            if !all && !is_active {
+                continue;
+            }
+            let last_sync = a
+                .quota
+                .as_ref()
+                .and_then(|q| q.fetched_at)
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0);
+            if now_ts - last_sync < effective_wait {
+                continue;
+            }
+            due.push((
+                is_active,
+                false,
+                a.id.clone(),
+                rt,
+                a.access_token.clone(),
+                a.expiry_timestamp,
+                a.bound_node_id.clone(),
+            ));
+        }
+        // 优先刷新当前激活账号，其次一次性升级迁刷旧缓存账号
+        due.sort_by_key(|item| (!item.0, !item.1));
+        (mins, all, due)
+    };
+
+    if candidates_snapshot.is_empty() {
+        return false;
+    }
+
+    let oauth_candidates = resolve_oauth_candidates(coord).ok();
+    let mut changed = false;
+    let mut refreshed_cnt = 0usize;
+    let mut migrated_cnt = 0usize;
+
+    for (idx, (_is_active, is_migration, id, rt, existing_at, exp_ts, bound_node_id)) in
+        candidates_snapshot.into_iter().enumerate()
+    {
+        if coord.shutdown_token.is_cancelled() {
+            break;
+        }
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        }
+        if is_migration {
+            if let Ok(mut map) = legacy_migration_attempt_map().lock() {
+                map.insert(id.clone(), Utc::now().timestamp());
+            }
+        }
+        let Ok((landing, relay, iso)) = resolve_account_route(coord, bound_node_id.as_deref()) else {
+            continue;
+        };
+
+        let now_ts = Utc::now().timestamp();
+        let mut active_token = existing_at.filter(|s| !s.trim().is_empty() && exp_ts > now_ts + 120);
+        let mut new_token_info: Option<(String, Option<String>, i64)> = None;
+
+        // 优先复用未过期的 Access Token 直接拉取 Cloud Code 配额，零额外 OAuth 刷新开销
+        let mut quota_snap = if let Some(ref at) = active_token {
+            best_effort_fetch_agy_quota(coord, relay.as_ref(), &landing, &iso, Some(at)).await
+        } else {
+            None
+        };
+
+        // 若 Access Token 已过期或需要续期，再走专属节点刷新一次 OAuth Token
+        if quota_snap.is_none() {
+            if let Some(ref cands) = oauth_candidates {
+                if let Ok((tok, _cfg)) =
+                    refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, cands, &rt).await
+                {
+                    let new_exp = Utc::now().timestamp() + tok.expires_in;
+                    active_token = Some(tok.access_token.clone());
+                    new_token_info = Some((tok.access_token.clone(), tok.id_token, new_exp));
+                    quota_snap = best_effort_fetch_agy_quota(
+                        coord,
+                        relay.as_ref(),
+                        &landing,
+                        &iso,
+                        active_token.as_deref(),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        if quota_snap.is_some() || new_token_info.is_some() {
+            let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
+                if let Some((at, idt, new_exp)) = new_token_info {
+                    acct.access_token = Some(at);
+                    if idt.is_some() {
+                        acct.id_token = idt;
+                    }
+                    acct.expiry_timestamp = new_exp;
+                    acct.status = "valid".to_string();
+                    acct.last_error = None;
+                    acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                }
+                if let Some(q) = quota_snap {
+                    if q.plan_tier.is_some() {
+                        acct.plan_tier = q.plan_tier.clone();
+                    }
+                    if is_migration && is_canonical_agy_quota_snapshot(&q) {
+                        migrated_cnt += 1;
+                    }
+                    acct.quota = Some(q);
+                }
+                let _ = coord.store.save(&d);
+                changed = true;
+                refreshed_cnt += 1;
+            }
+            drop(d);
+            // 每迁刷完一个账号立即推送前端修订号，避免等待整批结束
+            coord.bump_revision();
+        }
+    }
+
+    if refreshed_cnt > 0 {
+        HubEventLogger::default_logger().info(
+            "ACCOUNT",
+            format!(
+                "后台自动同步完成：已更新 {refreshed_cnt} 个 Antigravity 账号配额（含旧缓存升级迁刷 {migrated_cnt} 个 · 周期={interval_mins}m · 范围={}）",
+                if refresh_all { "全部有效号" } else { "当前激活号" }
+            ),
+        );
+    }
+    changed
 }
 
 // ==================== 9. 一键切号并联动专线启动（互斥锁 + 预检先行 + 失败回滚） ====================

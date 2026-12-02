@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.2.2";
+    pub const VERSION: &'static str = "2.2.3";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -767,6 +767,16 @@ pub struct HubUiPreferences {
     pub last_run_version: Option<String>,
     #[serde(default = "default_seat_sort_mode")]
     pub seat_sort_mode: String,
+    /// 账号池配额后台自动刷新间隔（分钟；0 表示关闭，默认 5 分钟）
+    #[serde(default = "default_account_quota_refresh_minutes")]
+    pub account_quota_refresh_minutes: i32,
+    /// 为 true 时后台轮询刷新账号池全部有效账号；默认 false 仅刷新当前激活账号
+    #[serde(default)]
+    pub account_quota_refresh_all: bool,
+}
+
+fn default_account_quota_refresh_minutes() -> i32 {
+    5
 }
 
 impl Default for HubUiPreferences {
@@ -790,6 +800,8 @@ impl Default for HubUiPreferences {
             has_agy_oauth_client_secret: false,
             last_run_version: None,
             seat_sort_mode: default_seat_sort_mode(),
+            account_quota_refresh_minutes: default_account_quota_refresh_minutes(),
+            account_quota_refresh_all: false,
         }
     }
 }
@@ -840,6 +852,8 @@ impl HubUiPreferences {
             } else {
                 "frequency".to_string()
             },
+            account_quota_refresh_minutes: self.account_quota_refresh_minutes.clamp(0, 120),
+            account_quota_refresh_all: self.account_quota_refresh_all,
         }
     }
 }
@@ -1484,10 +1498,14 @@ fn default_account_status() -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountQuotaBucket {
+    /// 规范化键名，如 "gemini:5h" | "gemini:weekly" | "claude:5h" | "claude:weekly"
     #[serde(default)]
     pub key: String,
     #[serde(default)]
     pub label: String,
+    /// 周期标识："5h" | "weekly" | 其他
+    #[serde(default)]
+    pub period: Option<String>,
     /// 剩余百分比 0..=100
     #[serde(default)]
     pub remaining_percent: i32,
@@ -1495,6 +1513,9 @@ pub struct AccountQuotaBucket {
     pub reset_at: Option<String>,
     #[serde(default)]
     pub reset_hint: Option<String>,
+    /// 当对应模型族周配额耗尽（0%）导致 5h 窗口实际不可用时为 true（对标 cockpit-tools blockedByWeekly）
+    #[serde(default)]
+    pub blocked_by_weekly: bool,
     /// "ok" | "indigo" | "warn" | "critical"
     #[serde(default = "default_tone_ok")]
     pub tone: String,

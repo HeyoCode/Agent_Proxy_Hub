@@ -348,8 +348,8 @@ export const SettingsView: React.FC<Props> = ({
         <div className="surface-card surface-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <div>
-              <div className="card-title-sm">Antigravity 账号授权适配</div>
-              <div className="card-subtitle-sm">自动适配本机已安装的 Antigravity 客户端，普通用户无需手动配置</div>
+              <div className="card-title-sm">Antigravity 账号授权与配额自动刷新</div>
+              <div className="card-subtitle-sm">自动适配本机客户端并按设定频率静默刷新官方 5h / 7d 分组配额</div>
             </div>
             <span className={`pill-tag ${oauthDetected ? 'tag-emerald' : 'tag-amber'}`}>
               {oauthDetected ? '✓ 已就绪' : '待检测'}
@@ -361,6 +361,42 @@ export const SettingsView: React.FC<Props> = ({
             <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
               首次通过「Google OAuth 授权」或「导入 RT」时将自动匹配并加密缓存于本地保险库，全程经独立出口节点请求，不暴露任何凭据。
             </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 2 }}>
+            <div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>账号配额后台自动刷新周期（内置 60s 缓存防抖）</div>
+              <select
+                className="clean-input"
+                value={prefs.accountQuotaRefreshMinutes ?? 5}
+                onChange={e => {
+                  const mins = Number(e.target.value);
+                  void savePreferences(
+                    { accountQuotaRefreshMinutes: mins },
+                    mins === 0 ? '已关闭账号配额后台自动刷新' : `已设为每 ${mins} 分钟静默刷新账号配额`
+                  );
+                }}
+              >
+                <option value={0}>关闭自动刷新（仅手动检活时刷新）</option>
+                <option value={5}>每 5 分钟（推荐 · 及时跟踪 5h / 7d 窗口）</option>
+                <option value={10}>每 10 分钟</option>
+                <option value={15}>每 15 分钟</option>
+                <option value={30}>每 30 分钟</option>
+              </select>
+            </div>
+
+            <label className="agy-inline-switch" title="开启后后台按 800ms 串行节流轮询所有未失效账号；关闭时仅刷新当前正在使用的激活账号以降低请求频率">
+              <input
+                type="checkbox"
+                checked={Boolean(prefs.accountQuotaRefreshAll)}
+                disabled={(prefs.accountQuotaRefreshMinutes ?? 5) === 0}
+                onChange={e => void savePreferences(
+                  { accountQuotaRefreshAll: e.target.checked },
+                  e.target.checked ? '已开启：后台将轮询刷新账号池全部有效账号' : '已设为仅刷新当前激活账号配额'
+                )}
+              />
+              <span>后台轮询刷新账号池全部有效账号（默认仅刷当前激活号）</span>
+            </label>
           </div>
 
           <div>

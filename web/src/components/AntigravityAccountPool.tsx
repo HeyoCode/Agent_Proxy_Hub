@@ -6,7 +6,8 @@ import {
   AccountSwitchStep,
   OverviewResponse,
   api,
-  formatCompactTokens
+  formatCompactTokens,
+  normalizeAgyQuotaBuckets
 } from '../api';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { TierBadge } from './TierBadge';
@@ -31,6 +32,17 @@ const AVATAR_GRADIENTS = [
 function formatTotpDisplay(code?: string | null): string {
   if (!code || code.length !== 6) return code ?? '—';
   return `${code.slice(0, 3)} ${code.slice(3)}`;
+}
+
+function formatRelativeSync(iso?: string | null): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 45) return '刚刚同步';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前同步`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前同步`;
+  return `${Math.floor(diffSec / 86400)} 天前同步`;
 }
 
 function formatExpiryLabel(expiryTimestamp: number, status: string): { text: string; tone: 'emerald' | 'amber' | 'coral' | 'slate' } {
@@ -559,8 +571,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             {refreshingAll ? '检活中...' : '↻ 全部检活'}
           </button>
           {onOpenSettings && (
-            <button type="button" className="btn-pill btn-soft btn-sm" onClick={onOpenSettings}>
-              ⚙ 同步与设置
+            <button
+              type="button"
+              className="btn-pill btn-soft btn-sm"
+              title="前往系统设置调整账号配额自动刷新频率或 WebDAV 同步"
+              onClick={onOpenSettings}
+            >
+              ⚙ 自动刷新：{(data.preferences?.accountQuotaRefreshMinutes ?? 5) > 0
+                ? `${data.preferences?.accountQuotaRefreshMinutes ?? 5}分钟`
+                : '已关闭'}
             </button>
           )}
         </div>
@@ -664,15 +683,21 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             const isVaultOpen = openVaultId === acct.id;
             const isBusy = busyId === acct.id;
             const initial = (acct.email?.[0] || 'A').toUpperCase();
-            const buckets = acct.quota?.buckets ?? [];
-            const minRemainingPct = buckets.length > 0 ? Math.min(...buckets.map(b => b.remainingPercent)) : null;
-            const isLowQuota = minRemainingPct !== null && minRemainingPct <= 20;
+            const normQuota = normalizeAgyQuotaBuckets(acct.quota);
+            const buckets = normQuota.buckets;
+            const isLegacyQuota = normQuota.isLegacyCache && buckets.length === 0;
+            const hasBlockedByWeekly = buckets.some(b => b.blockedByWeekly);
+            const activePcts = buckets.filter(b => !b.blockedByWeekly).map(b => b.remainingPercent);
+            const minRemainingPct = activePcts.length > 0 ? Math.min(...activePcts) : null;
+            const isCritQuota = hasBlockedByWeekly || (minRemainingPct !== null && minRemainingPct <= 10);
+            const isLowQuota = !isCritQuota && minRemainingPct !== null && minRemainingPct <= 20;
+            const syncRel = formatRelativeSync(acct.quota?.fetchedAt ?? acct.lastRefreshedAt);
             const showActiveTelemetry = acct.isActive && agyQuotaTelemetry && (agyQuotaTelemetry.todayTokens > 0 || (agyQuotaTelemetry.todayRequests ?? 0) > 0);
 
             return (
               <div
                 key={acct.id}
-                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''} ${isLowQuota && acct.status !== 'revoked' ? 'is-low' : ''}`}
+                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''} ${(isLowQuota || isCritQuota) && acct.status !== 'revoked' ? 'is-low' : ''}`}
               >
                 <div className="agy-card-head">
                   <div className="agy-card-id">
@@ -695,46 +720,95 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                           {acct.source === 'oauth' ? 'OAuth 授权' : acct.source === 'local' ? '本机捕获' : 'RT 导入'}
                         </span>
                         {acct.label && <span className="agy-label-txt">{acct.label}</span>}
+                        {syncRel && <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>{syncRel}</span>}
                       </div>
                     </div>
                   </div>
-                  <span className={`agy-pill ${isLowQuota && acct.status !== 'revoked' ? 'amber' : expInfo.tone} mono`}>
-                    {isLowQuota && acct.status !== 'revoked' ? '配额偏低' : expInfo.text}
+                  <span className={`agy-pill ${isCritQuota && acct.status !== 'revoked' ? 'coral' : (isLowQuota && acct.status !== 'revoked' ? 'amber' : expInfo.tone)} mono`}>
+                    {isCritQuota && acct.status !== 'revoked'
+                      ? (hasBlockedByWeekly ? '周限额触顶' : '建议切号')
+                      : (isLowQuota && acct.status !== 'revoked' ? '配额偏低' : expInfo.text)}
                   </span>
                 </div>
 
-                {/* 账号卡片实时配额与用量信息块 */}
-                {(buckets.length > 0 || showActiveTelemetry) && (
-                  <div className={`acc-quota-box ${isLowQuota ? 'is-warn' : ''}`}>
+                {/* 账号卡片官方分组实时配额块（严格收口为规范四槽位，彻底杜绝旧缓存混显） */}
+                {(buckets.length > 0 || isLegacyQuota || showActiveTelemetry) && (
+                  <div className={`acc-quota-box ${isCritQuota ? 'is-crit' : (isLowQuota ? 'is-warn' : '')}`}>
                     <div className="acc-quota-head">
-                      <span style={isLowQuota ? { color: 'var(--accent-amber-text)', fontWeight: 600 } : undefined}>
-                        {isLowQuota
-                          ? '⚠ 部分模型配额偏低，建议留意切号'
-                          : (acct.quota?.planLabel || 'Antigravity 实时模型配额')}
+                      <span
+                        style={
+                          isCritQuota
+                            ? { color: 'var(--accent-coral-text)', fontWeight: 600 }
+                            : isLowQuota
+                              ? { color: 'var(--accent-amber-text)', fontWeight: 600 }
+                              : undefined
+                        }
+                      >
+                        {hasBlockedByWeekly
+                          ? '⚠ 周配额已耗尽，已联动锁定对应 5h 窗口防误导'
+                          : isLowQuota
+                            ? '⚠ 部分模型配额偏低，建议留意切号'
+                            : (acct.quota?.planLabel
+                                ? `${acct.quota.planLabel} · 官方分组配额`
+                                : 'Antigravity 官方分组配额')}
                       </span>
-                      {showActiveTelemetry && agyQuotaTelemetry && (
+                      {showActiveTelemetry && agyQuotaTelemetry ? (
                         <span className="mono">
                           今日 {formatCompactTokens(agyQuotaTelemetry.todayTokens)} · {agyQuotaTelemetry.todayRequests ?? 0} 次
                         </span>
-                      )}
+                      ) : isLegacyQuota ? (
+                        <span className="mono" style={{ color: 'var(--text-muted)' }}>旧缓存升级中</span>
+                      ) : syncRel ? (
+                        <span className="mono">{syncRel}</span>
+                      ) : null}
                     </div>
                     {buckets.length > 0 ? (
                       <div className="acc-quota-grid">
-                        {buckets.slice(0, 2).map(b => (
-                          <div key={b.key} className="q-metric">
-                            <div className="q-metric-top">
-                              <span className="q-name">{b.label}</span>
-                              <span className={`q-pct ${b.tone}`}>{b.remainingPercent}%</span>
+                        {buckets.slice(0, 4).map(b => {
+                          const isBlocked = Boolean(b.blockedByWeekly);
+                          return (
+                            <div key={b.key} className={`q-cell ${isBlocked ? 'is-blocked' : ''}`}>
+                              <div className="q-metric-top">
+                                <span className="q-name">{b.label}</span>
+                                <span className={`q-pct ${isBlocked ? 'neutral' : b.tone}`}>
+                                  {isBlocked ? '—' : `${b.remainingPercent}%`}
+                                </span>
+                              </div>
+                              <div className="q-track">
+                                {!isBlocked && (
+                                  <div
+                                    className={`q-fill ${b.tone}`}
+                                    style={{ width: `${Math.max(2, Math.min(100, b.remainingPercent))}%` }}
+                                  />
+                                )}
+                              </div>
+                              <div className="q-sub">
+                                <span style={isBlocked ? { color: 'var(--accent-coral-text)' } : undefined}>
+                                  {isBlocked
+                                    ? '受 7d 上限阻断'
+                                    : b.remainingPercent <= 0
+                                      ? '已耗尽'
+                                      : b.period === 'weekly'
+                                        ? '周剩余'
+                                        : '剩余配额'}
+                                </span>
+                                {!isBlocked && <span className="mono">{b.resetHint ?? '实时'}</span>}
+                              </div>
                             </div>
-                            <div className="q-track">
-                              <div className={`q-fill ${b.tone}`} style={{ width: `${Math.max(2, Math.min(100, b.remainingPercent))}%` }} />
-                            </div>
-                            <div className="q-sub">
-                              <span>{b.remainingPercent <= 15 ? '即将触顶' : b.remainingPercent >= 80 ? '配额充裕' : '正常可用'}</span>
-                              <span className="mono">{b.resetHint ?? '实时'}</span>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
+                      </div>
+                    ) : isLegacyQuota ? (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 11.5, color: 'var(--text-secondary)', padding: '6px 2px' }}>
+                        <span>后台正在自动同步新版 Gemini / Claude 5h &amp; 7d 官方配额…</span>
+                        <button
+                          type="button"
+                          className="btn-pill btn-soft btn-xs"
+                          disabled={isBusy}
+                          onClick={() => void handleRefreshOne(acct)}
+                        >
+                          {isBusy ? '同步中...' : '立即同步'}
+                        </button>
                       </div>
                     ) : (
                       showActiveTelemetry && agyQuotaTelemetry && (
@@ -1133,23 +1207,42 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               />
             </div>
 
-            {rtImportResults && rtImportResults.some(r => !r.ok) && (
-              <div className="agy-parse-preview" style={{ borderColor: 'rgba(242, 121, 115, 0.45)', background: 'rgba(242, 121, 115, 0.08)' }}>
-                <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--accent-coral-text)', marginBottom: 4 }}>
-                  导入失败明细（共 {rtImportResults.filter(r => !r.ok).length} 条失败）
-                </div>
-                {rtImportResults.filter(r => !r.ok).slice(0, 8).map(r => (
-                  <div key={`${r.lineNumber}-${r.message}`} className="agy-parse-row" style={{ alignItems: 'flex-start', gap: 8 }}>
-                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-primary)', flexShrink: 0 }}>
-                      #{r.lineNumber} {r.email ? maskEmail(r.email, privacyMode) : ''}
-                    </span>
-                    <span style={{ fontSize: 11, color: 'var(--accent-coral-text)', textAlign: 'right', wordBreak: 'break-word' }}>
-                      {r.message}
-                    </span>
+            {rtImportResults && rtImportResults.some(r => !r.ok) && (() => {
+              const okCnt = rtImportResults.filter(r => r.ok).length;
+              const failList = rtImportResults.filter(r => !r.ok);
+              return (
+                <div
+                  className="agy-parse-preview"
+                  style={{
+                    borderColor: okCnt > 0 ? 'rgba(251, 191, 36, 0.45)' : 'rgba(242, 121, 115, 0.45)',
+                    background: okCnt > 0 ? 'rgba(251, 191, 36, 0.08)' : 'rgba(242, 121, 115, 0.08)'
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      color: okCnt > 0 ? 'var(--accent-amber-text)' : 'var(--accent-coral-text)',
+                      marginBottom: 4
+                    }}
+                  >
+                    {okCnt > 0
+                      ? `已成功加密入库 ${okCnt} 条，另有 ${failList.length} 条跳过 / 失败：`
+                      : `导入失败明细（共 ${failList.length} 条失败）`}
                   </div>
-                ))}
-              </div>
-            )}
+                  {failList.slice(0, 8).map(r => (
+                    <div key={`${r.lineNumber}-${r.message}`} className="agy-parse-row" style={{ alignItems: 'flex-start', gap: 8 }}>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-primary)', flexShrink: 0 }}>
+                        #{r.lineNumber} {r.email ? maskEmail(r.email, privacyMode) : ''}
+                      </span>
+                      <span style={{ fontSize: 11, color: 'var(--accent-coral-text)', textAlign: 'right', wordBreak: 'break-word' }}>
+                        {r.message}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
 
             {rtPreview && rtPreview.items.length > 0 && (
               <div className="agy-parse-preview">

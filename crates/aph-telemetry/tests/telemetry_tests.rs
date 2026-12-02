@@ -235,6 +235,25 @@ fn external_and_oauth_quota_parsers_handle_noise_and_fractions() {
     let cursor_json = "{\"gpt-4\":{\"numRequests\":150,\"maxRequestUsage\":500}}";
     let cursor = MultiPlatformQuotaClient::parse_cursor_usage_json(cursor_json, now, 65, 85).unwrap();
     assert_eq!(cursor.windows[0].used_percent, Some(30.0));
+
+    let codex_json = r#"{
+        "plan_type": "plus",
+        "rate_limit": {
+            "primary_window": { "used_percent": 22, "limit_window_seconds": 18000, "reset_after_seconds": 7200 },
+            "secondary_window": { "used_percent": 39, "limit_window_seconds": 604800, "reset_after_seconds": 345600 }
+        },
+        "code_review_rate_limit": {
+            "primary_window": { "used_percent": 6, "limit_window_seconds": 604800 }
+        }
+    }"#;
+    let codex = MultiPlatformQuotaClient::parse_codex_wham_usage_json(codex_json, now, 65, 85).unwrap();
+    assert_eq!(codex.plan_badge.as_deref(), Some("PLUS"));
+    assert_eq!(codex.windows.len(), 2);
+    assert_eq!(codex.windows[0].used_percent, Some(22.0));
+    assert_eq!(codex.windows[0].used_display, "余 78%");
+    assert_eq!(codex.windows[1].used_percent, Some(39.0));
+    assert_eq!(codex.windows[1].used_display, "余 61%");
+    assert_eq!(codex.credits_badge.as_deref(), Some("Code Review 94%"));
 }
 
 #[test]

@@ -978,7 +978,13 @@ impl MultiPlatformQuotaClient {
                 changed = true;
             }
         }
-        if !cfg.enable_copilot_quota && !cfg.enable_cursor_quota {
+        let codex_seat_enabled = doc.seats.iter().any(|s| {
+            (s.id.eq_ignore_ascii_case("chatgpt") || s.id.eq_ignore_ascii_case("codex"))
+                && s.enabled
+                && s.local_port > 0
+        });
+        let has_codex_auth = codex_seat_enabled && try_read_local_codex_auth().is_some();
+        if !cfg.enable_copilot_quota && !cfg.enable_cursor_quota && !has_codex_auth {
             return changed;
         }
         let Ok(_permit) = self.gate.try_acquire() else {
@@ -1010,6 +1016,9 @@ impl MultiPlatformQuotaClient {
         }
         if cfg.enable_cursor_quota && self.should_refresh("cursor", now, poll_min, force) {
             changed |= self.refresh_cursor_async(doc, now, warn_pct, crit_pct).await;
+        }
+        if has_codex_auth && self.should_refresh("chatgpt", now, poll_min, force) {
+            changed |= self.refresh_codex_async(doc, now, warn_pct, crit_pct).await;
         }
 
         changed
@@ -1175,6 +1184,145 @@ impl MultiPlatformQuotaClient {
             return true;
         }
         false
+    }
+
+    /// 对标 cockpit-tools：经 chatgpt 席位独立出口直连 chatgpt.com/backend-api/wham/usage 拉取官方 5h / 7d 配额
+    async fn refresh_codex_async(
+        &self,
+        doc: &HubStateDocument,
+        now: DateTime<FixedOffset>,
+        warn_pct: i32,
+        crit_pct: i32,
+    ) -> bool {
+        const SEAT_ID: &str = "chatgpt";
+        let seat = doc
+            .seats
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case("chatgpt") || s.id.eq_ignore_ascii_case("codex"))
+            .filter(|s| s.enabled && s.local_port > 0);
+        let Some(seat) = seat else {
+            return false;
+        };
+        let Some((access_token, account_id)) = try_read_local_codex_auth() else {
+            return false;
+        };
+        let Ok(http) = build_seat_proxy_client(seat.local_port, Duration::from_secs(10)) else {
+            return false;
+        };
+
+        let mut req = http
+            .get("https://chatgpt.com/backend-api/wham/usage")
+            .bearer_auth(access_token)
+            .header("Accept", "application/json");
+        if let Some(acc_id) = account_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req.header("ChatGPT-Account-Id", acc_id);
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        let status = resp.status().as_u16();
+        if status == 429 {
+            self.apply_backoff(SEAT_ID, now, "Codex 配额接口限流 (429)，已自动退避冷却");
+            return true;
+        }
+        if !(200..300).contains(&status) {
+            return false;
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if let Some(parsed) = Self::parse_codex_wham_usage_json(&body, now, warn_pct, crit_pct) {
+            self.clear_backoff(SEAT_ID);
+            self.set_snap(SEAT_ID, parsed);
+            return true;
+        }
+        false
+    }
+
+    pub fn parse_codex_wham_usage_json(
+        json: &str,
+        now: DateTime<FixedOffset>,
+        warn_pct: i32,
+        crit_pct: i32,
+    ) -> Option<LiveQuotaSnapshot> {
+        if json.trim().is_empty() {
+            return None;
+        }
+        let root = serde_json::from_str::<Value>(json).ok()?;
+        let plan_badge = get_str(&root, "plan_type").map(|s| s.to_ascii_uppercase());
+
+        let parse_win = |win: &Value, key: &str, default_mins: i32| -> Option<QuotaWindowDto> {
+            let used = get_f64(win, "used_percent")?.clamp(0.0, 100.0);
+            let rem = round1((100.0 - used).clamp(0.0, 100.0));
+            let window_secs = win
+                .get("limit_window_seconds")
+                .and_then(|v| v.as_i64())
+                .filter(|&s| s > 0);
+            let window_mins = window_secs
+                .map(|s| ((s + 59) / 60) as i32)
+                .unwrap_or(default_mins);
+            let resets_at = get_datetime(win, "reset_at").or_else(|| {
+                win.get("reset_after_seconds")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&s| s >= 0)
+                    .map(|s| now + ChronoDuration::seconds(s))
+            });
+            let label = format_window_label(window_mins);
+            let tone = if used >= crit_pct as f64 {
+                "critical"
+            } else if used >= warn_pct as f64 {
+                "warn"
+            } else {
+                "ok"
+            };
+            Some(QuotaWindowDto {
+                key: key.to_string(),
+                label,
+                window_minutes: window_mins,
+                used_percent: Some(round1(used)),
+                used_display: format!("余 {}%", fmt_pct(rem)),
+                sub_display: resets_at.map(|r| format_countdown(r, now)),
+                resets_at,
+                is_native_server_percent: true,
+                tone: tone.to_string(),
+            })
+        };
+
+        let mut windows = Vec::new();
+        if let Some(rl) = root.get("rate_limit").filter(|v| v.is_object()) {
+            if let Some(pw) = rl.get("primary_window").filter(|v| v.is_object()) {
+                if let Some(dto) = parse_win(pw, "codex-5h", 300) {
+                    windows.push(dto);
+                }
+            }
+            if let Some(sw) = rl.get("secondary_window").filter(|v| v.is_object()) {
+                if let Some(dto) = parse_win(sw, "codex-7d", 10080) {
+                    windows.push(dto);
+                }
+            }
+        }
+        if windows.is_empty() {
+            return None;
+        }
+
+        let credits_badge = root
+            .get("code_review_rate_limit")
+            .and_then(|v| v.get("primary_window"))
+            .and_then(|w| get_f64(w, "used_percent"))
+            .map(|u| {
+                let rem = (100.0 - u.clamp(0.0, 100.0)).round() as i32;
+                format!("Code Review {rem}%")
+            });
+
+        Some(LiveQuotaSnapshot {
+            seat_id: "chatgpt".to_string(),
+            source_kind: "oauth_api".to_string(),
+            plan_badge,
+            credits_badge,
+            windows,
+            fetched_at: now,
+            error: None,
+        })
     }
 
     pub fn parse_copilot_quota_json(
@@ -1355,6 +1503,71 @@ impl MultiPlatformQuotaClient {
             );
         }
     }
+}
+
+fn try_read_local_codex_auth() -> Option<(String, Option<String>)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+        let trimmed = codex_home.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed).join("auth.json"));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".codex").join("auth.json"));
+    }
+    for p in candidates {
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let tokens = val.get("tokens").unwrap_or(&val);
+        let Some(access_token) = get_str(tokens, "access_token") else {
+            continue;
+        };
+        let account_id = get_str(tokens, "account_id")
+            .or_else(|| get_str(&val, "account_id"))
+            .or_else(|| decode_jwt_chatgpt_account_id(&access_token));
+        return Some((access_token, account_id));
+    }
+    None
+}
+
+fn decode_jwt_chatgpt_account_id(jwt: &str) -> Option<String> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = decode_b64url_nopad(payload_b64)?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    val.get("https://api.openai.com/auth")
+        .and_then(|a| get_str(a, "chatgpt_account_id"))
+        .or_else(|| get_str(&val, "chatgpt_account_id"))
+}
+
+fn decode_b64url_nopad(input: &str) -> Option<Vec<u8>> {
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let v: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn try_read_local_copilot_token() -> Option<String> {

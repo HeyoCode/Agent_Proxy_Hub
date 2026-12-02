@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agent-proxy-hub"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "aph-core",
  "aph-host",
@@ -112,7 +112,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "aph-apps"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "aph-core",
  "aph-net",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "aph-cli"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "aph-core",
  "reqwest 0.12.28",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "aph-core"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "aph-host"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "aph-apps",
  "aph-core",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "aph-net"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "aes-gcm",
  "aph-core",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "aph-telemetry"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "aph-core",
  "aph-net",

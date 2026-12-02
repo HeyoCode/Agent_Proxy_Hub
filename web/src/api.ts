@@ -154,14 +154,18 @@ export interface HubUiPreferences {
   agyOauthClientSecret?: string | null;
   hasAgyOauthClientSecret?: boolean;
   seatSortMode?: 'frequency' | 'manual';
+  accountQuotaRefreshMinutes?: number;
+  accountQuotaRefreshAll?: boolean;
 }
 
 export interface AccountQuotaBucket {
   key: string;
   label: string;
+  period?: '5h' | 'weekly' | string | null;
   remainingPercent: number;
   resetAt?: string | null;
   resetHint?: string | null;
+  blockedByWeekly?: boolean;
   tone: 'ok' | 'indigo' | 'warn' | 'critical' | string;
 }
 
@@ -172,6 +176,60 @@ export interface AccountQuotaSnapshot {
   source: string;
   fetchedAt?: string | null;
   error?: string | null;
+}
+
+export const CANONICAL_AGY_BUCKET_META: Record<
+  string,
+  { order: number; label: string; shortLabel: string; period: '5h' | 'weekly' }
+> = {
+  'gemini:5h': { order: 0, label: 'Gemini · 5h', shortLabel: 'Gemini 5h', period: '5h' },
+  'gemini:weekly': { order: 1, label: 'Gemini · 7d', shortLabel: 'Gemini 7d', period: 'weekly' },
+  'claude:5h': { order: 2, label: 'Claude · 5h', shortLabel: 'Claude 5h', period: '5h' },
+  'claude:weekly': { order: 3, label: 'Claude · 7d', shortLabel: 'Claude 7d', period: 'weekly' }
+};
+
+export interface NormalizedAgyQuota {
+  buckets: AccountQuotaBucket[];
+  isLegacyCache: boolean;
+}
+
+/**
+ * 严格收口 Antigravity 账号配额槽位，仅保留规范四槽位（Gemini · 5h/7d 与 Claude · 5h/7d），
+ * 自动屏蔽历史旧版本遗留的 Gemini Flash / Gemini Pro / Claude 4.5 / 5h 额度等非规范缓存键。
+ */
+export function normalizeAgyQuotaBuckets(quota?: AccountQuotaSnapshot | null): NormalizedAgyQuota {
+  if (!quota || !Array.isArray(quota.buckets) || quota.buckets.length === 0) {
+    return { buckets: [], isLegacyCache: false };
+  }
+  const byKey = new Map<string, AccountQuotaBucket>();
+  let hasNonCanonical = false;
+  for (const b of quota.buckets) {
+    const meta = CANONICAL_AGY_BUCKET_META[b.key];
+    if (!meta) {
+      hasNonCanonical = true;
+      continue;
+    }
+    const existing = byKey.get(b.key);
+    const normalized: AccountQuotaBucket = {
+      ...b,
+      label: meta.label,
+      period: meta.period
+    };
+    if (!existing || normalized.remainingPercent < existing.remainingPercent) {
+      byKey.set(b.key, normalized);
+    }
+  }
+  const canonical = Array.from(byKey.values()).sort(
+    (a, b) =>
+      (CANONICAL_AGY_BUCKET_META[a.key]?.order ?? 99) -
+      (CANONICAL_AGY_BUCKET_META[b.key]?.order ?? 99)
+  );
+  const isLegacySource =
+    Boolean(quota.source) &&
+    quota.source !== 'cloudcode_summary' &&
+    quota.source !== 'cloudcode_models';
+  const isLegacyCache = canonical.length === 0 || hasNonCanonical || isLegacySource;
+  return { buckets: canonical, isLegacyCache };
 }
 
 export interface AccountPublicDto {
@@ -920,7 +978,7 @@ export const api = {
     }>('/api/accounts/antigravity/import-rt', {
       method: 'POST',
       body: JSON.stringify(body)
-    }, 60000),
+    }, 180000),
   importLocalAgyAccount: () =>
     requestJson<{ ok: boolean; account: AccountPublicDto; accounts: AccountPublicDto[] }>(
       '/api/accounts/antigravity/import-local',
@@ -956,7 +1014,7 @@ export const api = {
     requestJson<{ ok: boolean; nodeName: string; account: AccountPublicDto }>(
       `/api/accounts/antigravity/${encodeURIComponent(id)}/refresh`,
       { method: 'POST' },
-      20000
+      30000
     ),
   switchAgyAccount: (id: string, body?: { autoRestart?: boolean; resetUsageAnchor?: boolean; syncSeatNode?: boolean }) =>
     requestJson<{

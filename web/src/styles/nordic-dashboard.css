@@ -3834,6 +3834,10 @@ html[data-theme="light"] .tier-free {
   border-color: rgba(251, 191, 36, 0.38);
   background: rgba(251, 191, 36, 0.06);
 }
+.acc-quota-box.is-crit {
+  border-color: rgba(242, 121, 115, 0.44);
+  background: rgba(242, 121, 115, 0.06);
+}
 .acc-quota-head {
   display: flex;
   align-items: center;
@@ -3845,8 +3849,32 @@ html[data-theme="light"] .tier-free {
 .acc-quota-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 9px;
+  gap: 7px 9px;
 }
+.acc-quota-grid.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+/* 对标 cockpit-tools 的独立圆角小格子（卡片与右栏通用） */
+.q-cell {
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+html[data-theme="light"] .q-cell {
+  background: rgba(255, 255, 255, 0.72);
+}
+.q-cell.is-blocked {
+  border-color: rgba(242, 121, 115, 0.36);
+  background: rgba(242, 121, 115, 0.07);
+}
+.q-pct.neutral { color: var(--text-muted); }
 
 /* 通用紧凑型双列配额进度条（账号卡片与右侧栏复用） */
 .q-metric {
@@ -3963,4 +3991,11 @@ html[data-theme="light"] .tier-free {
   color: var(--insp-sub);
   padding-top: 6px;
   border-top: 1px solid var(--insp-border);
+}
+.ipq-claude-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--insp-border);
 }
