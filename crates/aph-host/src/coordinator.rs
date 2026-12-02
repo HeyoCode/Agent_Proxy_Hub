@@ -8,8 +8,8 @@ use aph_apps::{
 };
 use aph_core::{
     AccountPoolSummaryDto, AccountPublicDto, AppSeat, AppUpdateService, HubEventLogger,
-    HubStateDocument, HubStateStore, LiveQuotaSnapshot, ProjectMetadata, ProxyProtocol,
-    StorageMaintenanceService, SubscriptionSource,
+    HubStateDocument, HubStateStore, LiveQuotaSnapshot, PlatformPoolSummaryDto, ProjectMetadata,
+    ProxyProtocol, StorageMaintenanceService, SubscriptionSource,
 };
 use aph_net::{
     CleanDnsResolver, MixedProxyServer, NodeHealthChecker, NodePurityAnalyzer, PhysicalNicManager,
@@ -51,10 +51,15 @@ struct WsOverviewCache {
 #[derive(Debug, Clone)]
 pub struct OAuthSessionRecord {
     pub session_id: String,
+    pub platform: String,
     pub state_token: String,
     pub oauth_client_id: String,
     pub redirect_uri: String,
     pub auth_url: String,
+    pub code_verifier: Option<String>,
+    pub user_code: Option<String>,
+    pub verification_url: Option<String>,
+    pub device_auth_id: Option<String>,
     pub bound_node_id: Option<String>,
     pub label: Option<String>,
     /// "pending" | "exchanging" | "completed" | "cancelled" | "error"
@@ -95,6 +100,7 @@ pub struct HubCoordinator {
     pub shutdown_token: CancellationToken,
     ws_cache: Mutex<Option<WsOverviewCache>>,
     local_cred_cache: Mutex<Option<(Instant, Option<String>, Option<String>)>>,
+    multi_cred_cache: Mutex<HashMap<String, (Instant, Option<aph_apps::LocalPlatformCredential>)>>,
 }
 
 impl HubCoordinator {
@@ -196,6 +202,7 @@ impl HubCoordinator {
             shutdown_token: CancellationToken::new(),
             ws_cache: Mutex::new(None),
             local_cred_cache: Mutex::new(None),
+            multi_cred_cache: Mutex::new(HashMap::new()),
         });
 
         Ok(coord)
@@ -286,7 +293,8 @@ impl HubCoordinator {
                         .refresh_async(&live_doc, false)
                         .await;
                     let c4 = crate::accounts_api::refresh_due_agy_accounts_background(&coord).await;
-                    if c1 || c2 || c3 || c4 {
+                    let c5 = crate::multi_accounts_api::refresh_due_multi_platform_accounts_background(&coord).await;
+                    if c1 || c2 || c3 || c4 || c5 {
                         coord.bump_revision();
                     }
 
@@ -483,6 +491,112 @@ impl HubCoordinator {
         if let Ok(mut guard) = self.local_cred_cache.lock() {
             *guard = None;
         }
+        if let Ok(mut guard) = self.multi_cred_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    /// 5 秒 TTL 缓存读取 Codex / Claude Code / Gemini CLI 当前本机激活凭据摘要
+    pub fn read_cached_platform_local_cred(
+        &self,
+        platform: &str,
+    ) -> Option<aph_apps::LocalPlatformCredential> {
+        let Some(norm) = aph_apps::normalize_platform_id(platform) else {
+            return None;
+        };
+        if let Ok(guard) = self.multi_cred_cache.lock() {
+            if let Some((at, val)) = guard.get(norm) {
+                if at.elapsed() < Duration::from_secs(5) {
+                    return val.clone();
+                }
+            }
+        }
+        let read_keyring = self.custom_user_home.is_none();
+        let val = match norm {
+            aph_apps::PLATFORM_CODEX => {
+                aph_apps::read_local_codex_credential(self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
+            aph_apps::PLATFORM_CLAUDE => aph_apps::read_local_claude_credential(
+                self.custom_user_home.as_deref(),
+                read_keyring,
+            )
+            .ok()
+            .flatten(),
+            aph_apps::PLATFORM_GEMINI_CLI => {
+                aph_apps::read_local_gemini_cli_credential(self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
+            _ => None,
+        };
+        if let Ok(mut guard) = self.multi_cred_cache.lock() {
+            guard.insert(norm.to_string(), (Instant::now(), val.clone()));
+        }
+        val
+    }
+
+    /// 构造指定平台的账号池摘要（同时兼容 Antigravity / Codex / Claude Code / Gemini CLI）
+    pub fn build_platform_pool_summary(
+        &self,
+        d: &HubStateDocument,
+        platform: &str,
+    ) -> PlatformPoolSummaryDto {
+        let norm = aph_apps::normalize_platform_id(platform).unwrap_or(aph_apps::PLATFORM_ANTIGRAVITY);
+        if norm == aph_apps::PLATFORM_ANTIGRAVITY {
+            let agy = self.build_account_pool_summary(d);
+            let active_mode = agy
+                .accounts
+                .iter()
+                .find(|a| a.is_active)
+                .map(|a| a.auth_mode.clone());
+            return PlatformPoolSummaryDto {
+                platform: norm.to_string(),
+                display_name: aph_apps::platform_display_name(norm).to_string(),
+                seat_id: aph_apps::platform_primary_seat_id(norm).to_string(),
+                total_count: agy.total_count,
+                active_account_id: agy.active_account_id,
+                active_email: agy.active_email.clone(),
+                active_auth_mode: active_mode,
+                local_detected: agy.active_email.is_some(),
+                accounts: agy.accounts,
+            };
+        }
+
+        let local = self.read_cached_platform_local_cred(norm);
+        let active_email_hint = local.as_ref().map(|c| c.email.as_str());
+        let active_rt_hint = local.as_ref().and_then(|c| c.refresh_token.as_deref());
+        let active_api_key_hint = local.as_ref().and_then(|c| c.api_key.as_deref());
+        let accounts: Vec<AccountPublicDto> = d
+            .accounts
+            .iter()
+            .filter(|a| aph_apps::normalize_platform_id(&a.platform) == Some(norm))
+            .map(|a| a.to_public_dto_ext(active_email_hint, active_rt_hint, active_api_key_hint))
+            .collect();
+        let active_acct = accounts.iter().find(|a| a.is_active);
+        PlatformPoolSummaryDto {
+            platform: norm.to_string(),
+            display_name: aph_apps::platform_display_name(norm).to_string(),
+            seat_id: aph_apps::platform_primary_seat_id(norm).to_string(),
+            total_count: accounts.len(),
+            active_account_id: active_acct.map(|a| a.id.clone()),
+            active_email: active_acct
+                .map(|a| a.email.clone())
+                .or_else(|| local.as_ref().map(|c| c.email.clone())),
+            active_auth_mode: active_acct
+                .map(|a| a.auth_mode.clone())
+                .or_else(|| local.as_ref().map(|c| c.auth_mode.clone())),
+            local_detected: local.is_some(),
+            accounts,
+        }
+    }
+
+    pub fn build_all_platform_pools(&self, d: &HubStateDocument) -> Vec<PlatformPoolSummaryDto> {
+        aph_apps::PHASE1_PLATFORMS
+            .iter()
+            .map(|p| self.build_platform_pool_summary(d, p))
+            .collect()
     }
 
     /// 5 秒 TTL 缓存读取本机 Antigravity 当前激活凭据摘要（仅 email 与 rt 用于匹配，绝不暴露前端）
@@ -500,11 +614,13 @@ impl HubCoordinator {
             read_keyring,
         ) {
             Ok(Some(bundle)) => {
-                let email = bundle
-                    .id_token
-                    .as_deref()
-                    .and_then(decode_jwt_email_unverified)
-                    .map(|(e, _)| e);
+                let email = bundle.email.or_else(|| {
+                    bundle
+                        .id_token
+                        .as_deref()
+                        .and_then(decode_jwt_email_unverified)
+                        .map(|(e, _)| e)
+                });
                 (email, Some(bundle.refresh_token))
             }
             _ => (None, None),
@@ -536,7 +652,7 @@ impl HubCoordinator {
 
     /// 构造总览完整 JSON 负载（锁外采集网卡、进程接管、流量与配额快照）
     pub fn build_overview_payload(&self) -> Value {
-        let (iso_snap, mut ordered_seats, inst_snap, pref_snap, redacted_nodes, sub_dtos, account_pool, mut quota_doc_snap) = {
+        let (iso_snap, mut ordered_seats, inst_snap, pref_snap, redacted_nodes, sub_dtos, account_pool, platform_pools, mut quota_doc_snap) = {
             let d = self.doc.lock().unwrap_or_else(|e| e.into_inner());
             let mut seats = d.seats.clone();
             seats.sort_by(|a, b| {
@@ -553,6 +669,7 @@ impl HubCoordinator {
                 ..HubStateDocument::default()
             };
             let pool = self.build_account_pool_summary(&d);
+            let multi_pools = self.build_all_platform_pools(&d);
             (
                 d.isolation.to_redacted_copy(),
                 seats,
@@ -561,6 +678,7 @@ impl HubCoordinator {
                 d.nodes.iter().map(|n| n.to_redacted_copy()).collect::<Vec<_>>(),
                 d.subscriptions.iter().map(|s| s.to_public_dto()).collect::<Vec<_>>(),
                 pool,
+                multi_pools,
                 quota_doc,
             )
         };
@@ -622,6 +740,7 @@ impl HubCoordinator {
             "nodes": redacted_nodes,
             "subscriptions": sub_dtos,
             "accountPool": account_pool,
+            "platformPools": platform_pools,
             "trafficSnapshots": traffic,
             "seatTakeovers": seat_takeovers,
             "quotaSummary": quota_summary,

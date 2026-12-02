@@ -1,0 +1,2105 @@
+//! 多应用账号管理统一核心引擎（Phase 1：Codex / ChatGPT + Claude Code + Gemini CLI，并兼容 Antigravity）
+//! - 严格经由账号独立绑定节点（UpstreamConnector::connect_chain）执行 OAuth 换码、Device Code 轮询、Token 续期与官方配额查询
+//! - 零第三方 client_secret 硬编码（全部使用公开 PKCE / Device Flow / 本机自动发现）
+//! - 原子凭据切换 + 失败自动回滚 + 代理接管配置无损保留
+
+use crate::agy_accounts::{
+    decode_jwt_email_unverified, http_json_over_node, normalize_totp_secret, OAuthError,
+    OAuthTokenResponse,
+};
+use aph_core::{
+    AccountQuotaBucket, AccountQuotaSnapshot, IsolationSettings, ManagedAccount, ProxyNode,
+};
+use aph_net::UpstreamConnector;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
+use base64::Engine;
+use chrono::{DateTime, Local, Utc};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use url::Url;
+
+// ==================== 1. 平台元数据与能力注册表 ====================
+
+pub const PLATFORM_ANTIGRAVITY: &str = "antigravity";
+pub const PLATFORM_CODEX: &str = "codex";
+pub const PLATFORM_CLAUDE: &str = "claude";
+pub const PLATFORM_GEMINI_CLI: &str = "gemini-cli";
+
+pub const PHASE1_PLATFORMS: &[&str] = &[
+    PLATFORM_ANTIGRAVITY,
+    PLATFORM_CODEX,
+    PLATFORM_CLAUDE,
+    PLATFORM_GEMINI_CLI,
+];
+
+/// 将前端/路由/席位别名规范化为统一平台 ID
+pub fn normalize_platform_id(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => Some(PLATFORM_ANTIGRAVITY),
+        "codex" | "chatgpt" | "chatgpt-desktop" | "openai" => Some(PLATFORM_CODEX),
+        "claude" | "claude-code" | "claude-desktop" | "anthropic" => Some(PLATFORM_CLAUDE),
+        "gemini-cli" | "gemini" => Some(PLATFORM_GEMINI_CLI),
+        _ => None,
+    }
+}
+
+/// 由平台 ID 映射到主代理席位 ID
+pub fn platform_primary_seat_id(platform: &str) -> &'static str {
+    match normalize_platform_id(platform).unwrap_or(PLATFORM_ANTIGRAVITY) {
+        PLATFORM_CODEX => "chatgpt",
+        PLATFORM_CLAUDE => "claude",
+        PLATFORM_GEMINI_CLI => "gemini-cli",
+        _ => "agy",
+    }
+}
+
+pub fn platform_display_name(platform: &str) -> &'static str {
+    match normalize_platform_id(platform).unwrap_or(PLATFORM_ANTIGRAVITY) {
+        PLATFORM_CODEX => "Codex / ChatGPT",
+        PLATFORM_CLAUDE => "Claude Code",
+        PLATFORM_GEMINI_CLI => "Gemini CLI",
+        _ => "Antigravity",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformCapabilitiesDto {
+    pub platform: String,
+    pub display_name: String,
+    pub seat_id: String,
+    pub is_cli: bool,
+    pub supports_oauth: bool,
+    pub supports_device_code: bool,
+    pub supports_api_key: bool,
+    pub supports_local_capture: bool,
+    pub supports_import: bool,
+    pub supports_isolated_launch: bool,
+    pub credential_path_hint: String,
+}
+
+pub fn list_phase1_platform_capabilities() -> Vec<PlatformCapabilitiesDto> {
+    vec![
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_ANTIGRAVITY.to_string(),
+            display_name: "Antigravity".to_string(),
+            seat_id: "agy".to_string(),
+            is_cli: false,
+            supports_oauth: true,
+            supports_device_code: false,
+            supports_api_key: false,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "系统凭据管理器 / jetski-standalone-oauth-token".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_CODEX.to_string(),
+            display_name: "Codex / ChatGPT".to_string(),
+            seat_id: "chatgpt".to_string(),
+            is_cli: true,
+            supports_oauth: true,
+            supports_device_code: true,
+            supports_api_key: true,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "~/.codex/auth.json".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_CLAUDE.to_string(),
+            display_name: "Claude Code".to_string(),
+            seat_id: "claude".to_string(),
+            is_cli: true,
+            supports_oauth: true,
+            supports_device_code: false,
+            supports_api_key: true,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "~/.claude/.credentials.json / settings.json".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_GEMINI_CLI.to_string(),
+            display_name: "Gemini CLI".to_string(),
+            seat_id: "gemini-cli".to_string(),
+            is_cli: true,
+            supports_oauth: true,
+            supports_device_code: false,
+            supports_api_key: true,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: true,
+            credential_path_hint: "~/.gemini/oauth_creds.json".to_string(),
+        },
+    ]
+}
+
+// ==================== 2. 通用 PKCE / JWT / 原子文件工具 ====================
+
+/// 生成标准 RFC 7636 PKCE (code_verifier, S256 code_challenge)
+pub fn generate_pkce_pair() -> (String, String) {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let verifier = BASE64_URL.encode(bytes);
+    let digest = Sha256::digest(verifier.as_bytes());
+    let challenge = BASE64_URL.encode(digest);
+    (verifier, challenge)
+}
+
+pub fn decode_jwt_payload_unverified(jwt: &str) -> Option<Value> {
+    let mut parts = jwt.trim().split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let bytes = BASE64_URL.decode(payload_b64.as_bytes()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn format_reset_countdown_from_ts(reset_ts: i64, now_ts: i64) -> String {
+    let diff = reset_ts - now_ts;
+    if diff <= 60 {
+        return "即将重置".to_string();
+    }
+    let hours = diff / 3600;
+    let mins = (diff % 3600) / 60;
+    if hours >= 24 {
+        let days = hours / 24;
+        format!("{days}d{}h 重置", hours % 24)
+    } else if hours > 0 {
+        format!("{hours}h{mins:02}m 重置")
+    } else {
+        format!("{mins}m 重置")
+    }
+}
+
+fn tone_for_remaining(pct: i32) -> String {
+    if pct <= 15 {
+        "critical".to_string()
+    } else if pct <= 35 {
+        "warn".to_string()
+    } else if pct >= 70 {
+        "ok".to_string()
+    } else {
+        "indigo".to_string()
+    }
+}
+
+fn form_urlencode(pairs: &[(&str, &str)]) -> String {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        ser.append_pair(k, v);
+    }
+    ser.finish()
+}
+
+fn resolve_home_dir(custom_home: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(h) = custom_home {
+        return Ok(h.to_path_buf());
+    }
+    dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())
+}
+
+fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败 ({}): {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!(
+        "aph_tmp_{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    fs::write(&tmp, content).map_err(|e| format!("写入临时凭据文件失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        // Windows 覆盖已存在文件时尝试先备份再落盘
+        let backup = path.with_extension("aph_bak");
+        let had_orig = path.exists();
+        if had_orig {
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(path, &backup);
+        }
+        if let Err(e2) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            if had_orig && backup.exists() {
+                let _ = fs::rename(&backup, path);
+            }
+            return Err(format!("原子替换凭据文件失败: {e} / {e2}"));
+        }
+        let _ = fs::remove_file(&backup);
+    }
+    Ok(())
+}
+
+/// 统一本机捕获到的活跃凭据快照
+#[derive(Debug, Clone, Default)]
+pub struct LocalPlatformCredential {
+    pub platform: String,
+    pub auth_mode: String,
+    pub email: String,
+    pub display_name: Option<String>,
+    pub plan_tier: Option<String>,
+    pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
+    pub id_token: Option<String>,
+    pub api_key: Option<String>,
+    pub expiry_timestamp: i64,
+    pub provider_meta: BTreeMap<String, String>,
+    pub note: Option<String>,
+}
+
+/// 通用多平台导入解析条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformImportItem {
+    pub line_number: usize,
+    pub email: Option<String>,
+    pub auth_mode: String,
+    pub refresh_token: Option<String>,
+    pub access_token: Option<String>,
+    pub id_token: Option<String>,
+    pub api_key: Option<String>,
+    pub api_base_url: Option<String>,
+    pub account_password: Option<String>,
+    pub recovery_email: Option<String>,
+    pub totp_secret: Option<String>,
+    pub label: Option<String>,
+    pub provider_meta: BTreeMap<String, String>,
+    pub valid: bool,
+    pub error: Option<String>,
+}
+
+// ==================== 3. Codex / ChatGPT 多账号引擎（对标 cockpit-tools） ====================
+
+pub const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub const CODEX_OAUTH_AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
+pub const CODEX_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const CODEX_OAUTH_SCOPES: &str =
+    "openid profile email offline_access api.connectors.read api.connectors.invoke";
+pub const CODEX_OAUTH_ORIGINATOR: &str = "Codex Desktop";
+pub const CODEX_OAUTH_CALLBACK_PORT: u16 = 1455;
+pub const CODEX_DEVICE_USERCODE_URL: &str =
+    "https://auth.openai.com/api/accounts/deviceauth/usercode";
+pub const CODEX_DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
+pub const CODEX_DEVICE_VERIFICATION_URL: &str = "https://auth.openai.com/codex/device";
+pub const CODEX_DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
+pub const CODEX_WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+fn codex_identity_ua() -> String {
+    format!(
+        "{}/{} ({}; {})",
+        CODEX_OAUTH_ORIGINATOR,
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CodexJwtClaims {
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub chatgpt_account_id: Option<String>,
+    pub plan_type: Option<String>,
+    pub exp: i64,
+}
+
+pub fn extract_codex_jwt_claims(id_token: Option<&str>, access_token: Option<&str>) -> CodexJwtClaims {
+    let mut claims = CodexJwtClaims::default();
+    for tok in [id_token, access_token].into_iter().flatten() {
+        let Some(val) = decode_jwt_payload_unverified(tok) else {
+            continue;
+        };
+        if claims.email.is_none() {
+            claims.email = val
+                .get("email")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    val.get("https://api.openai.com/profile")
+                        .and_then(|p| p.get("email"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if claims.name.is_none() {
+            claims.name = val
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(auth_obj) = val.get("https://api.openai.com/auth").and_then(Value::as_object) {
+            if claims.chatgpt_account_id.is_none() {
+                claims.chatgpt_account_id = auth_obj
+                    .get("chatgpt_account_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            if claims.plan_type.is_none() {
+                claims.plan_type = auth_obj
+                    .get("chatgpt_plan_type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_uppercase());
+            }
+        }
+        if claims.exp <= 0 {
+            if let Some(e) = val.get("exp").and_then(Value::as_i64) {
+                claims.exp = e;
+            }
+        }
+    }
+    claims
+}
+
+pub fn build_codex_oauth_authorize_url(
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+) -> Result<String, String> {
+    let mut url = Url::parse(CODEX_OAUTH_AUTH_URL).map_err(|e| e.to_string())?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", CODEX_OAUTH_CLIENT_ID)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", CODEX_OAUTH_SCOPES)
+        .append_pair("code_challenge", code_challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("id_token_add_organizations", "true")
+        .append_pair("codex_cli_simplified_flow", "true")
+        .append_pair("originator", CODEX_OAUTH_ORIGINATOR)
+        .append_pair("state", state);
+    Ok(url.to_string())
+}
+
+fn parse_openai_oauth_response(status: u16, body: &str) -> Result<OAuthTokenResponse, OAuthError> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|_| OAuthError::Protocol(format!("OpenAI OAuth 返回非 JSON 响应 (HTTP {status})")))?;
+    if !(200..300).contains(&status) {
+        let code = val
+            .get("error")
+            .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(Value::as_str)))
+            .unwrap_or("oauth_error");
+        let desc = val
+            .get("error_description")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("error").and_then(|e| e.get("message")).and_then(Value::as_str))
+            .unwrap_or("OpenAI OAuth 拒绝了该请求");
+        if code.eq_ignore_ascii_case("invalid_grant")
+            || code.eq_ignore_ascii_case("refresh_token_reused")
+            || code.eq_ignore_ascii_case("refresh_token_expired")
+        {
+            return Err(OAuthError::Revoked(format!(
+                "Codex Refresh Token 已失效 ({code}: {desc})"
+            )));
+        }
+        return Err(OAuthError::Protocol(format!(
+            "OpenAI OAuth 返回 HTTP {status} ({code}): {desc}"
+        )));
+    }
+    let access_token = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OAuthError::Protocol("OpenAI OAuth 响应缺少 access_token".to_string()))?
+        .to_string();
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let id_token = val
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let expires_in = val.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
+    let token_type = val
+        .get("token_type")
+        .and_then(Value::as_str)
+        .unwrap_or("Bearer")
+        .to_string();
+    Ok(OAuthTokenResponse {
+        access_token,
+        refresh_token,
+        id_token,
+        expires_in,
+        token_type,
+    })
+}
+
+pub async fn exchange_codex_auth_code(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+    endpoint_override: Option<&str>,
+) -> Result<OAuthTokenResponse, OAuthError> {
+    let endpoint = endpoint_override.unwrap_or(CODEX_OAUTH_TOKEN_URL);
+    let ua = codex_identity_ua();
+    let form = form_urlencode(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", CODEX_OAUTH_CLIENT_ID),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", code_verifier),
+    ]);
+    let (status, body) = http_json_over_node(
+        connector,
+        relay,
+        landing,
+        iso,
+        "POST",
+        endpoint,
+        &[("User-Agent", &ua), ("originator", CODEX_OAUTH_ORIGINATOR)],
+        Some(("application/x-www-form-urlencoded", &form)),
+    )
+    .await?;
+    parse_openai_oauth_response(status, &body)
+}
+
+pub async fn refresh_codex_access_token(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    refresh_token: &str,
+    endpoint_override: Option<&str>,
+) -> Result<OAuthTokenResponse, OAuthError> {
+    let endpoint = endpoint_override.unwrap_or(CODEX_OAUTH_TOKEN_URL);
+    let ua = codex_identity_ua();
+    let form = form_urlencode(&[
+        ("grant_type", "refresh_token"),
+        ("client_id", CODEX_OAUTH_CLIENT_ID),
+        ("refresh_token", refresh_token),
+    ]);
+    let (status, body) = http_json_over_node(
+        connector,
+        relay,
+        landing,
+        iso,
+        "POST",
+        endpoint,
+        &[("User-Agent", &ua), ("originator", CODEX_OAUTH_ORIGINATOR)],
+        Some(("application/x-www-form-urlencoded", &form)),
+    )
+    .await?;
+    parse_openai_oauth_response(status, &body)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexDeviceAuthStart {
+    pub device_auth_id: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval_seconds: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum CodexDevicePollOutcome {
+    Pending,
+    Authorized {
+        authorization_code: String,
+        code_verifier: String,
+    },
+    Error(String),
+}
+
+pub async fn start_codex_device_auth(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+) -> Result<CodexDeviceAuthStart, OAuthError> {
+    let ua = codex_identity_ua();
+    let payload = json!({ "client_id": CODEX_OAUTH_CLIENT_ID }).to_string();
+    let (status, body) = http_json_over_node(
+        connector,
+        relay,
+        landing,
+        iso,
+        "POST",
+        CODEX_DEVICE_USERCODE_URL,
+        &[("User-Agent", &ua), ("originator", CODEX_OAUTH_ORIGINATOR)],
+        Some(("application/json", &payload)),
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(OAuthError::Protocol(format!(
+            "申请 Codex Device Code 失败 (HTTP {status}): {}",
+            body.chars().take(160).collect::<String>()
+        )));
+    }
+    let val: Value = serde_json::from_str(&body)
+        .map_err(|_| OAuthError::Protocol("Device Code 接口返回非 JSON".to_string()))?;
+    let device_auth_id = val
+        .get("device_auth_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OAuthError::Protocol("缺少 device_auth_id".to_string()))?
+        .to_string();
+    let user_code = val
+        .get("user_code")
+        .or_else(|| val.get("usercode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OAuthError::Protocol("缺少 user_code".to_string()))?
+        .to_string();
+    let interval_seconds = val
+        .get("interval")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(5)
+        .clamp(3, 15);
+    Ok(CodexDeviceAuthStart {
+        device_auth_id,
+        user_code,
+        verification_url: CODEX_DEVICE_VERIFICATION_URL.to_string(),
+        interval_seconds,
+    })
+}
+
+pub async fn poll_codex_device_auth(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    device_auth_id: &str,
+    user_code: &str,
+) -> CodexDevicePollOutcome {
+    let ua = codex_identity_ua();
+    let payload = json!({
+        "device_auth_id": device_auth_id,
+        "user_code": user_code
+    })
+    .to_string();
+    let res = http_json_over_node(
+        connector,
+        relay,
+        landing,
+        iso,
+        "POST",
+        CODEX_DEVICE_TOKEN_URL,
+        &[("User-Agent", &ua), ("originator", CODEX_OAUTH_ORIGINATOR)],
+        Some(("application/json", &payload)),
+    )
+    .await;
+    let Ok((status, body)) = res else {
+        return CodexDevicePollOutcome::Pending;
+    };
+    if status == 403 || status == 404 || status == 428 || status == 429 {
+        return CodexDevicePollOutcome::Pending;
+    }
+    if !(200..300).contains(&status) {
+        if body.contains("authorization_pending") || body.contains("slow_down") {
+            return CodexDevicePollOutcome::Pending;
+        }
+        return CodexDevicePollOutcome::Error(format!("Device Code 授权失败 (HTTP {status})"));
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return CodexDevicePollOutcome::Pending;
+    };
+    let code = val
+        .get("authorization_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let verifier = val
+        .get("code_verifier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (code, verifier) {
+        (Some(c), Some(v)) => CodexDevicePollOutcome::Authorized {
+            authorization_code: c.to_string(),
+            code_verifier: v.to_string(),
+        },
+        _ => CodexDevicePollOutcome::Pending,
+    }
+}
+
+/// 解析官方 chatgpt.com/backend-api/wham/usage 响应为统一 AccountQuotaSnapshot
+pub fn parse_codex_wham_quota_snapshot(body: &str, now_ts: i64) -> Option<AccountQuotaSnapshot> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    let raw_plan = val
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (plan_tier, plan_label) = match raw_plan.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("pro") => (Some("PRO".to_string()), Some("ChatGPT Pro".to_string())),
+        Some("plus") => (Some("PLUS".to_string()), Some("ChatGPT Plus".to_string())),
+        Some("team") => (Some("TEAM".to_string()), Some("ChatGPT Team".to_string())),
+        Some("enterprise") => (
+            Some("ENTERPRISE".to_string()),
+            Some("ChatGPT Enterprise".to_string()),
+        ),
+        Some("free") => (Some("FREE".to_string()), Some("ChatGPT Free".to_string())),
+        Some(other) => (Some(other.to_ascii_uppercase()), Some(format!("ChatGPT {other}"))),
+        None => (None, None),
+    };
+
+    let mut buckets = Vec::new();
+    let parse_win = |win: &Value, key: &str, label: &str, period: &str| -> Option<AccountQuotaBucket> {
+        let used = win.get("used_percent").and_then(Value::as_f64)?;
+        let rem = (100.0 - used.clamp(0.0, 100.0)).round() as i32;
+        let reset_ts = win.get("reset_at").and_then(Value::as_i64).or_else(|| {
+            win.get("reset_after_seconds")
+                .and_then(Value::as_i64)
+                .map(|s| now_ts + s)
+        });
+        let reset_at = reset_ts.and_then(|ts| DateTime::from_timestamp(ts, 0).map(|d| d.to_rfc3339()));
+        let reset_hint = reset_ts
+            .map(|ts| format_reset_countdown_from_ts(ts, now_ts))
+            .or_else(|| if rem >= 100 { Some("满额".to_string()) } else { None });
+        Some(AccountQuotaBucket {
+            key: key.to_string(),
+            label: label.to_string(),
+            period: Some(period.to_string()),
+            remaining_percent: rem.clamp(0, 100),
+            reset_at,
+            reset_hint,
+            blocked_by_weekly: false,
+            tone: tone_for_remaining(rem),
+        })
+    };
+
+    if let Some(rl) = val.get("rate_limit") {
+        if let Some(p) = rl.get("primary_window") {
+            if let Some(b) = parse_win(p, "codex:5h", "5h 主窗口", "5h") {
+                buckets.push(b);
+            }
+        }
+        if let Some(s) = rl.get("secondary_window") {
+            if let Some(b) = parse_win(s, "codex:weekly", "7d 周窗口", "weekly") {
+                buckets.push(b);
+            }
+        }
+    }
+    if let Some(cr) = val.get("code_review_rate_limit").and_then(|v| v.get("primary_window")) {
+        if let Some(b) = parse_win(cr, "codex:code_review", "Code Review", "weekly") {
+            buckets.push(b);
+        }
+    }
+
+    // 若 7d 周窗口耗尽，联动标记 5h 主窗口阻断
+    let weekly_zero = buckets
+        .iter()
+        .any(|b| b.key == "codex:weekly" && b.remaining_percent <= 0);
+    if weekly_zero {
+        for b in &mut buckets {
+            if b.key == "codex:5h" {
+                b.blocked_by_weekly = true;
+                b.tone = "critical".to_string();
+            }
+        }
+    }
+
+    if plan_tier.is_none() && buckets.is_empty() {
+        return None;
+    }
+
+    Some(AccountQuotaSnapshot {
+        plan_tier,
+        plan_label,
+        buckets,
+        source: "codex_wham".to_string(),
+        fetched_at: Some(Local::now().fixed_offset()),
+        error: None,
+    })
+}
+
+pub async fn fetch_codex_plan_and_quota(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+) -> Option<AccountQuotaSnapshot> {
+    if access_token.trim().is_empty() {
+        return None;
+    }
+    let auth = format!("Bearer {}", access_token.trim());
+    let ua = codex_identity_ua();
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Authorization", &auth),
+        ("User-Agent", &ua),
+        ("originator", CODEX_OAUTH_ORIGINATOR),
+    ];
+    if let Some(aid) = chatgpt_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("ChatGPT-Account-Id", aid));
+    }
+    let (status, body) = http_json_over_node(
+        connector,
+        relay,
+        landing,
+        iso,
+        "GET",
+        CODEX_WHAM_USAGE_URL,
+        &headers,
+        None,
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    parse_codex_wham_quota_snapshot(&body, Utc::now().timestamp())
+}
+
+pub fn codex_home_dir(custom_home: Option<&Path>) -> Result<PathBuf, String> {
+    if custom_home.is_none() {
+        if let Ok(env_dir) = std::env::var("CODEX_HOME") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed));
+            }
+        }
+    }
+    Ok(resolve_home_dir(custom_home)?.join(".codex"))
+}
+
+pub fn read_local_codex_credential(
+    custom_home: Option<&Path>,
+) -> Result<Option<LocalPlatformCredential>, String> {
+    let dir = codex_home_dir(custom_home)?;
+    let auth_path = dir.join("auth.json");
+    if !auth_path.is_file() {
+        let encrypted_age = dir.join("secrets").join("codex_auth.age");
+        if encrypted_age.is_file() {
+            return Err(
+                "检测到新版 Codex 加密凭据文件 (~/.codex/secrets/codex_auth.age)，请使用「OAuth PKCE / Device Code 授权」直接添加账号，或在 ~/.codex/config.toml 中设置 features.secret_auth_storage = false 后再捕获。"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&auth_path).map_err(|e| format!("读取 ~/.codex/auth.json 失败: {e}"))?;
+    let val: Value = serde_json::from_str(&raw).map_err(|_| "解析 ~/.codex/auth.json 失败".to_string())?;
+
+    let tokens = val.get("tokens").and_then(Value::as_object);
+    let access_token = tokens
+        .and_then(|t| t.get("access_token"))
+        .or_else(|| val.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let refresh_token = tokens
+        .and_then(|t| t.get("refresh_token"))
+        .or_else(|| val.get("refresh_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let id_token = tokens
+        .and_then(|t| t.get("id_token"))
+        .or_else(|| val.get("id_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let account_id = tokens
+        .and_then(|t| t.get("account_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let api_key = val
+        .get("OPENAI_API_KEY")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if access_token.is_none() && refresh_token.is_none() && api_key.is_none() {
+        return Ok(None);
+    }
+
+    let claims = extract_codex_jwt_claims(id_token.as_deref(), access_token.as_deref());
+    let mut meta = BTreeMap::new();
+    if let Some(aid) = account_id.or(claims.chatgpt_account_id) {
+        meta.insert("chatgpt_account_id".to_string(), aid);
+    }
+    let auth_mode = if access_token.is_none() && refresh_token.is_none() && api_key.is_some() {
+        "api_key".to_string()
+    } else {
+        "oauth".to_string()
+    };
+    let email = claims.email.unwrap_or_else(|| {
+        if auth_mode == "api_key" {
+            let suffix: String = api_key
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("OpenAI API Key (…{suffix})")
+        } else {
+            "codex-local@openai.local".to_string()
+        }
+    });
+
+    Ok(Some(LocalPlatformCredential {
+        platform: PLATFORM_CODEX.to_string(),
+        auth_mode,
+        email,
+        display_name: claims.name,
+        plan_tier: claims.plan_type,
+        access_token,
+        refresh_token,
+        id_token,
+        api_key,
+        expiry_timestamp: claims.exp,
+        provider_meta: meta,
+        note: None,
+    }))
+}
+
+/// 原子写入 ~/.codex/auth.json（支持 OAuth 与 API Key 双模式）
+pub fn write_local_codex_credential(
+    acct: &ManagedAccount,
+    custom_home: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let dir = codex_home_dir(custom_home)?;
+    let auth_path = dir.join("auth.json");
+    let now_iso = Utc::now().to_rfc3339();
+    let payload = if acct.auth_mode.eq_ignore_ascii_case("api_key") {
+        let key = acct
+            .api_key_secret()
+            .ok_or_else(|| "该 Codex 账号缺少 API Key".to_string())?;
+        json!({
+            "OPENAI_API_KEY": key,
+            "last_refresh": now_iso
+        })
+    } else {
+        let at = acct
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "该 Codex 账号缺少有效 Access Token，请先检活刷新".to_string())?;
+        let mut tokens = serde_json::Map::new();
+        tokens.insert("access_token".to_string(), Value::String(at.to_string()));
+        if let Some(rt) = acct.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            tokens.insert("refresh_token".to_string(), Value::String(rt.to_string()));
+        }
+        if let Some(idt) = acct.id_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            tokens.insert("id_token".to_string(), Value::String(idt.to_string()));
+        }
+        if let Some(aid) = acct
+            .provider_meta
+            .get("chatgpt_account_id")
+            .filter(|s| !s.trim().is_empty())
+        {
+            tokens.insert("account_id".to_string(), Value::String(aid.clone()));
+        }
+        json!({
+            "OPENAI_API_KEY": Value::Null,
+            "tokens": Value::Object(tokens),
+            "last_refresh": now_iso
+        })
+    };
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
+    atomic_write_bytes(&auth_path, &bytes)?;
+    Ok(vec![auth_path.to_string_lossy().into_owned()])
+}
+
+// ==================== 4. Claude Code 多账号引擎（OAuth PKCE + API Key 双模式） ====================
+
+pub const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+pub const CLAUDE_OAUTH_AUTH_URL: &str = "https://claude.ai/oauth/authorize";
+pub const CLAUDE_OAUTH_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
+pub const CLAUDE_OAUTH_SCOPES: &str = "org:create_api_key user:profile user:inference";
+pub const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+pub const CLAUDE_CODE_USER_AGENT: &str = "claude-code/2.1.0";
+
+pub fn build_claude_oauth_authorize_url(
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+) -> Result<String, String> {
+    let mut url = Url::parse(CLAUDE_OAUTH_AUTH_URL).map_err(|e| e.to_string())?;
+    url.query_pairs_mut()
+        .append_pair("code", "true")
+        .append_pair("client_id", CLAUDE_OAUTH_CLIENT_ID)
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("scope", CLAUDE_OAUTH_SCOPES)
+        .append_pair("code_challenge", code_challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", state);
+    Ok(url.to_string())
+}
+
+fn parse_claude_oauth_token_response(status: u16, body: &str) -> Result<(OAuthTokenResponse, Option<String>, Option<String>), OAuthError> {
+    let val: Value = serde_json::from_str(body)
+        .map_err(|_| OAuthError::Protocol(format!("Anthropic OAuth 返回非 JSON (HTTP {status})")))?;
+    if !(200..300).contains(&status) {
+        let code = val.get("error").and_then(Value::as_str).unwrap_or("oauth_error");
+        let desc = val
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or("Anthropic OAuth 拒绝了该请求");
+        if code.eq_ignore_ascii_case("invalid_grant") {
+            return Err(OAuthError::Revoked(format!(
+                "Claude Refresh Token 已失效 ({code}: {desc})"
+            )));
+        }
+        return Err(OAuthError::Protocol(format!(
+            "Anthropic OAuth 返回 HTTP {status} ({code}): {desc}"
+        )));
+    }
+    let access_token = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| OAuthError::Protocol("Anthropic OAuth 响应缺少 access_token".to_string()))?
+        .to_string();
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let expires_in = val.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
+    let email = val
+        .get("account")
+        .and_then(|a| a.get("email_address"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let org_uuid = val
+        .get("organization")
+        .and_then(|o| o.get("uuid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((
+        OAuthTokenResponse {
+            access_token,
+            refresh_token,
+            id_token: None,
+            expires_in,
+            token_type: "Bearer".to_string(),
+        },
+        email,
+        org_uuid,
+    ))
+}
+
+pub async fn exchange_claude_auth_code(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    code: &str,
+    state: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+    endpoint_override: Option<&str>,
+) -> Result<(OAuthTokenResponse, Option<String>, Option<String>), OAuthError> {
+    let endpoint = endpoint_override.unwrap_or(CLAUDE_OAUTH_TOKEN_URL);
+    // Claude Code 回调有时附带 #state 后缀，提取纯 code 部分
+    let clean_code = code.split('#').next().unwrap_or(code).trim();
+    let payload = json!({
+        "grant_type": "authorization_code",
+        "client_id": CLAUDE_OAUTH_CLIENT_ID,
+        "code": clean_code,
+        "state": state,
+        "redirect_uri": redirect_uri,
+        "code_verifier": code_verifier
+    })
+    .to_string();
+    let (status, body) = http_json_over_node(
+        connector,
+        relay,
+        landing,
+        iso,
+        "POST",
+        endpoint,
+        &[("User-Agent", CLAUDE_CODE_USER_AGENT)],
+        Some(("application/json", &payload)),
+    )
+    .await?;
+    parse_claude_oauth_token_response(status, &body)
+}
+
+pub async fn refresh_claude_access_token(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    refresh_token: &str,
+    endpoint_override: Option<&str>,
+) -> Result<(OAuthTokenResponse, Option<String>, Option<String>), OAuthError> {
+    let endpoint = endpoint_override.unwrap_or(CLAUDE_OAUTH_TOKEN_URL);
+    let payload = json!({
+        "grant_type": "refresh_token",
+        "client_id": CLAUDE_OAUTH_CLIENT_ID,
+        "refresh_token": refresh_token
+    })
+    .to_string();
+    let (status, body) = http_json_over_node(
+        connector,
+        relay,
+        landing,
+        iso,
+        "POST",
+        endpoint,
+        &[("User-Agent", CLAUDE_CODE_USER_AGENT)],
+        Some(("application/json", &payload)),
+    )
+    .await?;
+    parse_claude_oauth_token_response(status, &body)
+}
+
+/// 解析 Anthropic 官方 /api/oauth/usage 响应为统一 AccountQuotaSnapshot（4 规范槽位）
+pub fn parse_claude_usage_quota_snapshot(body: &str, now_ts: i64) -> Option<AccountQuotaSnapshot> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    let mut buckets = Vec::new();
+
+    for (field, key, label, period) in [
+        ("five_hour", "claude:5h", "5h 会话", "5h"),
+        ("seven_day", "claude:weekly", "7d 全模型", "weekly"),
+        ("seven_day_sonnet", "claude:sonnet", "7d Sonnet", "weekly"),
+        ("seven_day_opus", "claude:opus", "7d Opus", "weekly"),
+    ] {
+        let Some(obj) = val.get(field).and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(util) = obj.get("utilization").and_then(Value::as_f64) else {
+            continue;
+        };
+        let used = if util > 0.0 && util <= 1.0 {
+            util * 100.0
+        } else {
+            util
+        };
+        let rem = (100.0 - used.clamp(0.0, 100.0)).round() as i32;
+        let reset_at = obj
+            .get("resets_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let reset_hint = reset_at
+            .as_deref()
+            .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
+            .map(|dt| format_reset_countdown_from_ts(dt.timestamp(), now_ts))
+            .or_else(|| if rem >= 100 { Some("满额".to_string()) } else { None });
+        buckets.push(AccountQuotaBucket {
+            key: key.to_string(),
+            label: label.to_string(),
+            period: Some(period.to_string()),
+            remaining_percent: rem.clamp(0, 100),
+            reset_at,
+            reset_hint,
+            blocked_by_weekly: false,
+            tone: tone_for_remaining(rem),
+        });
+    }
+
+    let weekly_zero = buckets
+        .iter()
+        .any(|b| b.key == "claude:weekly" && b.remaining_percent <= 0);
+    if weekly_zero {
+        for b in &mut buckets {
+            if b.key == "claude:5h" {
+                b.blocked_by_weekly = true;
+                b.tone = "critical".to_string();
+            }
+        }
+    }
+
+    if buckets.is_empty() {
+        return None;
+    }
+
+    let has_opus = buckets.iter().any(|b| b.key == "claude:opus");
+    let (plan_tier, plan_label) = if has_opus {
+        (Some("MAX".to_string()), Some("Claude Max".to_string()))
+    } else {
+        (Some("PRO".to_string()), Some("Claude Pro".to_string()))
+    };
+
+    Some(AccountQuotaSnapshot {
+        plan_tier,
+        plan_label,
+        buckets,
+        source: "claude_oauth".to_string(),
+        fetched_at: Some(Local::now().fixed_offset()),
+        error: None,
+    })
+}
+
+pub async fn fetch_claude_plan_and_quota(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    access_token: &str,
+) -> Option<AccountQuotaSnapshot> {
+    if access_token.trim().is_empty() {
+        return None;
+    }
+    let auth = format!("Bearer {}", access_token.trim());
+    let (status, body) = http_json_over_node(
+        connector,
+        relay,
+        landing,
+        iso,
+        "GET",
+        CLAUDE_OAUTH_USAGE_URL,
+        &[
+            ("Authorization", &auth),
+            ("User-Agent", CLAUDE_CODE_USER_AGENT),
+            ("anthropic-beta", "oauth-2025-04-20"),
+        ],
+        None,
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    parse_claude_usage_quota_snapshot(&body, Utc::now().timestamp())
+}
+
+pub fn claude_config_dir(custom_home: Option<&Path>) -> Result<PathBuf, String> {
+    if custom_home.is_none() {
+        if let Ok(env_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed));
+            }
+        }
+    }
+    Ok(resolve_home_dir(custom_home)?.join(".claude"))
+}
+
+pub fn read_local_claude_credential(
+    custom_home: Option<&Path>,
+    read_keyring: bool,
+) -> Result<Option<LocalPlatformCredential>, String> {
+    let dir = claude_config_dir(custom_home)?;
+
+    // 1. 优先读取 macOS Keychain（对标 cockpit-tools）
+    #[cfg(target_os = "macos")]
+    let raw_cred_json: Option<String> = if read_keyring {
+        std::process::Command::new("security")
+            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| fs::read_to_string(dir.join(".credentials.json")).ok())
+    } else {
+        fs::read_to_string(dir.join(".credentials.json")).ok()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let raw_cred_json: Option<String> = {
+        let _ = read_keyring;
+        fs::read_to_string(dir.join(".credentials.json")).ok()
+    };
+
+    // 检查 settings.json 中是否处于 API Key 模式
+    let settings_path = dir.join("settings.json");
+    let settings_val: Option<Value> = fs::read_to_string(&settings_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let env_api_key = settings_val
+        .as_ref()
+        .and_then(|v| v.get("env"))
+        .and_then(|e| {
+            e.get("ANTHROPIC_API_KEY")
+                .or_else(|| e.get("ANTHROPIC_AUTH_TOKEN"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let env_base_url = settings_val
+        .as_ref()
+        .and_then(|v| v.get("env"))
+        .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(key) = env_api_key {
+        let suffix: String = key
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let mut meta = BTreeMap::new();
+        if let Some(url) = env_base_url {
+            meta.insert("api_base_url".to_string(), url);
+        }
+        return Ok(Some(LocalPlatformCredential {
+            platform: PLATFORM_CLAUDE.to_string(),
+            auth_mode: "api_key".to_string(),
+            email: format!("Claude API Key (…{suffix})"),
+            plan_tier: Some("API KEY".to_string()),
+            api_key: Some(key),
+            provider_meta: meta,
+            ..LocalPlatformCredential::default()
+        }));
+    }
+
+    let Some(raw) = raw_cred_json else {
+        return Ok(None);
+    };
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|_| "解析 ~/.claude/.credentials.json 失败".to_string())?;
+    let oauth = val.get("claudeAiOauth").unwrap_or(&val);
+    let access_token = oauth
+        .get("accessToken")
+        .or_else(|| oauth.get("access_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let refresh_token = oauth
+        .get("refreshToken")
+        .or_else(|| oauth.get("refresh_token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if access_token.is_none() && refresh_token.is_none() {
+        return Ok(None);
+    }
+    let expires_ms = oauth
+        .get("expiresAt")
+        .or_else(|| oauth.get("expires_at"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let expiry_ts = if expires_ms > 10_000_000_000 {
+        expires_ms / 1000
+    } else {
+        expires_ms
+    };
+    let sub_type = oauth
+        .get("subscriptionType")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+
+    // 尝试从 ~/.claude.json 读取 oauthAccount.emailAddress（Claude Code 官方缓存路径）
+    let mut email = oauth
+        .get("email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if email.is_none() {
+        if let Ok(home) = resolve_home_dir(custom_home) {
+            if let Ok(claude_state) = fs::read_to_string(home.join(".claude.json")) {
+                if let Ok(sv) = serde_json::from_str::<Value>(&claude_state) {
+                    email = sv
+                        .get("oauthAccount")
+                        .and_then(|o| o.get("emailAddress"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+
+    Ok(Some(LocalPlatformCredential {
+        platform: PLATFORM_CLAUDE.to_string(),
+        auth_mode: "oauth".to_string(),
+        email: email.unwrap_or_else(|| "claude-local@anthropic.local".to_string()),
+        plan_tier: sub_type,
+        access_token,
+        refresh_token,
+        expiry_timestamp: expiry_ts,
+        ..LocalPlatformCredential::default()
+    }))
+}
+
+/// 原子切换 Claude Code 凭据（OAuth 写 .credentials.json + 清理 settings.json API Key；API Key 写 settings.json env 且严格保留 HTTP_PROXY/HTTPS_PROXY 代理接管项）
+pub fn write_local_claude_credential(
+    acct: &ManagedAccount,
+    custom_home: Option<&Path>,
+    write_keyring: bool,
+) -> Result<Vec<String>, String> {
+    let dir = claude_config_dir(custom_home)?;
+    let settings_path = dir.join("settings.json");
+    let cred_path = dir.join(".credentials.json");
+    let mut targets = Vec::new();
+
+    let mut settings_root: Value = if settings_path.is_file() {
+        fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .filter(|v: &Value| v.is_object())
+            .unwrap_or_else(|| json!({}))
+    } else {
+        json!({})
+    };
+
+    if acct.auth_mode.eq_ignore_ascii_case("api_key") {
+        let key = acct
+            .api_key_secret()
+            .ok_or_else(|| "该 Claude 账号缺少 API Key".to_string())?;
+        let env_obj = settings_root
+            .as_object_mut()
+            .unwrap()
+            .entry("env".to_string())
+            .or_insert_with(|| json!({}));
+        if !env_obj.is_object() {
+            *env_obj = json!({});
+        }
+        let env_map = env_obj.as_object_mut().unwrap();
+        env_map.insert("ANTHROPIC_API_KEY".to_string(), Value::String(key));
+        env_map.remove("ANTHROPIC_AUTH_TOKEN");
+        if let Some(base) = acct
+            .provider_meta
+            .get("api_base_url")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            env_map.insert("ANTHROPIC_BASE_URL".to_string(), Value::String(base.to_string()));
+        } else {
+            env_map.remove("ANTHROPIC_BASE_URL");
+        }
+        if let Some(model) = acct
+            .provider_meta
+            .get("model_override")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            env_map.insert("ANTHROPIC_MODEL".to_string(), Value::String(model.to_string()));
+        }
+        let bytes = serde_json::to_vec_pretty(&settings_root).map_err(|e| e.to_string())?;
+        atomic_write_bytes(&settings_path, &bytes)?;
+        targets.push(settings_path.to_string_lossy().into_owned());
+        return Ok(targets);
+    }
+
+    // OAuth 模式：写入 .credentials.json（macOS 同步 Keychain），并清理 settings.json 中残留的 API Key 避免覆盖 OAuth 登录态（保留 HTTP_PROXY/HTTPS_PROXY）
+    let at = acct
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "该 Claude 账号缺少有效 Access Token，请先检活刷新".to_string())?;
+    let mut oauth_obj = serde_json::Map::new();
+    oauth_obj.insert("accessToken".to_string(), Value::String(at.to_string()));
+    if let Some(rt) = acct.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        oauth_obj.insert("refreshToken".to_string(), Value::String(rt.to_string()));
+    }
+    if acct.expiry_timestamp > 0 {
+        oauth_obj.insert(
+            "expiresAt".to_string(),
+            Value::Number(serde_json::Number::from(acct.expiry_timestamp * 1000)),
+        );
+    }
+    if let Some(ref tier) = acct.plan_tier {
+        oauth_obj.insert(
+            "subscriptionType".to_string(),
+            Value::String(tier.to_ascii_lowercase()),
+        );
+    }
+    let cred_doc = json!({ "claudeAiOauth": Value::Object(oauth_obj) });
+    let cred_bytes = serde_json::to_vec_pretty(&cred_doc).map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        if write_keyring {
+            let user = std::env::var("USER").unwrap_or_else(|_| "claude".to_string());
+            let json_str = String::from_utf8_lossy(&cred_bytes).into_owned();
+            let status = std::process::Command::new("security")
+                .args([
+                    "add-generic-password",
+                    "-U",
+                    "-a",
+                    &user,
+                    "-s",
+                    "Claude Code-credentials",
+                    "-w",
+                    &json_str,
+                ])
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                targets.push("macOS Keychain (Claude Code-credentials)".to_string());
+            } else {
+                atomic_write_bytes(&cred_path, &cred_bytes)?;
+                targets.push(cred_path.to_string_lossy().into_owned());
+            }
+        } else {
+            atomic_write_bytes(&cred_path, &cred_bytes)?;
+            targets.push(cred_path.to_string_lossy().into_owned());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = write_keyring;
+        atomic_write_bytes(&cred_path, &cred_bytes)?;
+        targets.push(cred_path.to_string_lossy().into_owned());
+    }
+
+    // 清理 settings.json 中可能压制 OAuth 的 API Key 环境变量，严格保留 HTTP_PROXY / HTTPS_PROXY 等接管项
+    if let Some(env_map) = settings_root
+        .as_object_mut()
+        .and_then(|m| m.get_mut("env"))
+        .and_then(Value::as_object_mut)
+    {
+        let removed_any = env_map.remove("ANTHROPIC_API_KEY").is_some()
+            | env_map.remove("ANTHROPIC_AUTH_TOKEN").is_some()
+            | env_map.remove("ANTHROPIC_BASE_URL").is_some();
+        if removed_any {
+            let bytes = serde_json::to_vec_pretty(&settings_root).map_err(|e| e.to_string())?;
+            atomic_write_bytes(&settings_path, &bytes)?;
+            targets.push(format!("{} (已清理 API Key 冲突)", settings_path.display()));
+        }
+    }
+
+    Ok(targets)
+}
+
+// ==================== 5. Gemini CLI 多账号引擎（~/.gemini/oauth_creds.json + GEMINI_CLI_HOME 隔离） ====================
+
+pub fn gemini_cli_dir(custom_home: Option<&Path>) -> Result<PathBuf, String> {
+    if custom_home.is_none() {
+        if let Ok(env_dir) = std::env::var("GEMINI_CLI_HOME") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Ok(PathBuf::from(trimmed).join(".gemini"));
+            }
+        }
+    }
+    Ok(resolve_home_dir(custom_home)?.join(".gemini"))
+}
+
+pub fn read_local_gemini_cli_credential(
+    custom_home: Option<&Path>,
+) -> Result<Option<LocalPlatformCredential>, String> {
+    let dir = gemini_cli_dir(custom_home)?;
+    let oauth_path = dir.join("oauth_creds.json");
+    if oauth_path.is_file() {
+        let raw = fs::read_to_string(&oauth_path)
+            .map_err(|e| format!("读取 ~/.gemini/oauth_creds.json 失败: {e}"))?;
+        let val: Value = serde_json::from_str(&raw)
+            .map_err(|_| "解析 ~/.gemini/oauth_creds.json 失败".to_string())?;
+        let access_token = val
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let refresh_token = val
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let id_token = val
+            .get("id_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if access_token.is_some() || refresh_token.is_some() {
+            let exp_ms = val.get("expiry_date").and_then(Value::as_i64).unwrap_or(0);
+            let expiry_ts = if exp_ms > 10_000_000_000 {
+                exp_ms / 1000
+            } else {
+                exp_ms
+            };
+            let jwt_hint = id_token.as_deref().and_then(decode_jwt_email_unverified);
+            let mut email = jwt_hint.as_ref().map(|(e, _)| e.clone());
+            let display_name = jwt_hint.and_then(|(_, n)| n);
+            if email.is_none() {
+                if let Ok(ga) = fs::read_to_string(dir.join("google_accounts.json")) {
+                    if let Ok(gv) = serde_json::from_str::<Value>(&ga) {
+                        email = gv
+                            .get("active")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                }
+            }
+            return Ok(Some(LocalPlatformCredential {
+                platform: PLATFORM_GEMINI_CLI.to_string(),
+                auth_mode: "oauth".to_string(),
+                email: email.unwrap_or_else(|| "gemini-local@google.local".to_string()),
+                display_name,
+                access_token,
+                refresh_token,
+                id_token,
+                expiry_timestamp: expiry_ts,
+                ..LocalPlatformCredential::default()
+            }));
+        }
+    }
+
+    // 兜底检查 ~/.gemini/.env 中的 GEMINI_API_KEY
+    let env_path = dir.join(".env");
+    if env_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&env_path) {
+            for line in raw.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("GEMINI_API_KEY=") {
+                    let key = rest.trim().trim_matches('"').trim_matches('\'');
+                    if !key.is_empty() {
+                        let suffix: String = key
+                            .chars()
+                            .rev()
+                            .take(4)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        return Ok(Some(LocalPlatformCredential {
+                            platform: PLATFORM_GEMINI_CLI.to_string(),
+                            auth_mode: "api_key".to_string(),
+                            email: format!("Gemini API Key (…{suffix})"),
+                            plan_tier: Some("API KEY".to_string()),
+                            api_key: Some(key.to_string()),
+                            ..LocalPlatformCredential::default()
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+pub fn write_local_gemini_cli_credential(
+    acct: &ManagedAccount,
+    custom_home: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let dir = gemini_cli_dir(custom_home)?;
+    write_gemini_cli_credential_into_dir(acct, &dir)
+}
+
+/// 为 Gemini CLI 准备独立 GEMINI_CLI_HOME 隔离目录（不覆盖全局 ~/.gemini）
+pub fn prepare_isolated_gemini_cli_home(
+    acct: &ManagedAccount,
+    hub_data_dir: &Path,
+) -> Result<PathBuf, String> {
+    let safe_id: String = acct
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let profile_home = hub_data_dir
+        .join("profiles")
+        .join("gemini-cli")
+        .join(if safe_id.is_empty() { "default" } else { &safe_id });
+    let gemini_dir = profile_home.join(".gemini");
+    write_gemini_cli_credential_into_dir(acct, &gemini_dir)?;
+    Ok(profile_home)
+}
+
+fn write_gemini_cli_credential_into_dir(
+    acct: &ManagedAccount,
+    gemini_dir: &Path,
+) -> Result<Vec<String>, String> {
+    if acct.auth_mode.eq_ignore_ascii_case("api_key") {
+        let key = acct
+            .api_key_secret()
+            .ok_or_else(|| "该 Gemini CLI 账号缺少 API Key".to_string())?;
+        let env_path = gemini_dir.join(".env");
+        let existing = fs::read_to_string(&env_path).unwrap_or_default();
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("GEMINI_API_KEY="))
+            .map(str::to_string)
+            .collect();
+        lines.push(format!("GEMINI_API_KEY={key}"));
+        let content = lines.join("\n") + "\n";
+        atomic_write_bytes(&env_path, content.as_bytes())?;
+        return Ok(vec![env_path.to_string_lossy().into_owned()]);
+    }
+
+    let at = acct
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "该 Gemini CLI 账号缺少有效 Access Token，请先检活刷新".to_string())?;
+    let mut obj = serde_json::Map::new();
+    obj.insert("access_token".to_string(), Value::String(at.to_string()));
+    if let Some(rt) = acct.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        obj.insert("refresh_token".to_string(), Value::String(rt.to_string()));
+    }
+    if let Some(idt) = acct.id_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        obj.insert("id_token".to_string(), Value::String(idt.to_string()));
+    }
+    obj.insert("token_type".to_string(), Value::String("Bearer".to_string()));
+    if acct.expiry_timestamp > 0 {
+        obj.insert(
+            "expiry_date".to_string(),
+            Value::Number(serde_json::Number::from(acct.expiry_timestamp * 1000)),
+        );
+    }
+    let oauth_path = gemini_dir.join("oauth_creds.json");
+    let bytes = serde_json::to_vec_pretty(&Value::Object(obj)).map_err(|e| e.to_string())?;
+    atomic_write_bytes(&oauth_path, &bytes)?;
+
+    let accounts_path = gemini_dir.join("google_accounts.json");
+    if !acct.email.trim().is_empty() {
+        let ga = json!({ "active": acct.email, "old": [] });
+        let _ = atomic_write_bytes(
+            &accounts_path,
+            &serde_json::to_vec_pretty(&ga).unwrap_or_default(),
+        );
+    }
+    Ok(vec![oauth_path.to_string_lossy().into_owned()])
+}
+
+// ==================== 6. 通用多平台导入解析器（auth.json / .credentials.json / API Key / 分隔行） ====================
+
+pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<PlatformImportItem> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let norm_p = normalize_platform_id(platform).unwrap_or(PLATFORM_CODEX);
+
+    // 1. 尝试整段 JSON（支持 auth.json / .credentials.json / oauth_creds.json / cockpit-tools 数组）
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let arr = if let Some(a) = val.as_array() {
+                a.clone()
+            } else if let Some(a) = val.get("accounts").and_then(Value::as_array) {
+                a.clone()
+            } else {
+                vec![val]
+            };
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.into_iter().enumerate() {
+                out.push(parse_platform_json_item(norm_p, i + 1, &item));
+            }
+            return out;
+        }
+    }
+
+    // 2. 逐行解析（支持 API Key / Refresh Token / email----password----2fa----rt）
+    let mut out = Vec::new();
+    for (idx, raw_line) in raw_text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let line_no = idx + 1;
+        // 检测 API Key（sk-ant-... / sk-... / AIza...）或 base_url|key
+        if line.starts_with("sk-") || line.starts_with("AIza") {
+            let suffix: String = line
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            out.push(PlatformImportItem {
+                line_number: line_no,
+                email: Some(format!("{} API Key (…{suffix})", platform_display_name(norm_p))),
+                auth_mode: "api_key".to_string(),
+                refresh_token: None,
+                access_token: None,
+                id_token: None,
+                api_key: Some(line.to_string()),
+                api_base_url: None,
+                account_password: None,
+                recovery_email: None,
+                totp_secret: None,
+                label: None,
+                provider_meta: BTreeMap::new(),
+                valid: true,
+                error: None,
+            });
+            continue;
+        }
+
+        // 支持分隔符行：email----password----2fa----rt 或 rt_...
+        let parts: Vec<&str> = if line.contains("----") {
+            line.split("----").map(str::trim).collect()
+        } else if line.contains('|') {
+            line.split('|').map(str::trim).collect()
+        } else {
+            vec![line]
+        };
+
+        let mut email = None;
+        let mut rt = None;
+        let mut api_key = None;
+        let mut api_base_url = None;
+        let mut password = None;
+        let mut totp = None;
+
+        for p in &parts {
+            if p.is_empty() {
+                continue;
+            }
+            if p.starts_with("http://") || p.starts_with("https://") {
+                api_base_url = Some((*p).to_string());
+            } else if p.starts_with("sk-") || p.starts_with("AIza") {
+                api_key = Some((*p).to_string());
+            } else if p.starts_with("rt_")
+                || p.starts_with("1//")
+                || p.starts_with("sk-ant-ort")
+                || (p.len() >= 36 && !p.contains('@') && !p.contains(' '))
+            {
+                rt = Some((*p).to_string());
+            } else if p.contains('@') && p.contains('.') && email.is_none() {
+                email = Some((*p).to_string());
+            } else if totp.is_none() && normalize_totp_secret(p).is_ok() && p.len() >= 16 {
+                totp = normalize_totp_secret(p).ok();
+            } else if password.is_none() && email.is_some() {
+                password = Some((*p).to_string());
+            }
+        }
+
+        if let Some(k) = api_key {
+            let suffix: String = k
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            out.push(PlatformImportItem {
+                line_number: line_no,
+                email: email.or_else(|| Some(format!("{} API Key (…{suffix})", platform_display_name(norm_p)))),
+                auth_mode: "api_key".to_string(),
+                refresh_token: None,
+                access_token: None,
+                id_token: None,
+                api_key: Some(k),
+                api_base_url,
+                account_password: password,
+                recovery_email: None,
+                totp_secret: totp,
+                label: None,
+                provider_meta: BTreeMap::new(),
+                valid: true,
+                error: None,
+            });
+        } else if let Some(token) = rt {
+            out.push(PlatformImportItem {
+                line_number: line_no,
+                email,
+                auth_mode: "oauth".to_string(),
+                refresh_token: Some(token),
+                access_token: None,
+                id_token: None,
+                api_key: None,
+                api_base_url: None,
+                account_password: password,
+                recovery_email: None,
+                totp_secret: totp,
+                label: None,
+                provider_meta: BTreeMap::new(),
+                valid: true,
+                error: None,
+            });
+        } else {
+            out.push(PlatformImportItem {
+                line_number: line_no,
+                email,
+                auth_mode: "oauth".to_string(),
+                refresh_token: None,
+                access_token: None,
+                id_token: None,
+                api_key: None,
+                api_base_url: None,
+                account_password: None,
+                recovery_email: None,
+                totp_secret: None,
+                label: None,
+                provider_meta: BTreeMap::new(),
+                valid: false,
+                error: Some("未识别到有效的 Refresh Token 或 API Key".to_string()),
+            });
+        }
+    }
+    out
+}
+
+fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) -> PlatformImportItem {
+    let nested = item
+        .get("tokens")
+        .or_else(|| item.get("claudeAiOauth"))
+        .or_else(|| item.get("token"))
+        .filter(|v| v.is_object());
+    let get_field = |names: &[&str]| -> Option<String> {
+        for n in names {
+            if let Some(s) = item.get(*n).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+            if let Some(s) = nested
+                .and_then(|o| o.get(*n))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+
+    let rt = get_field(&["refresh_token", "refreshToken"]);
+    let at = get_field(&["access_token", "accessToken"]);
+    let idt = get_field(&["id_token", "idToken"]);
+    let api_key = get_field(&["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "api_key", "apiKey"]);
+    let api_base_url = get_field(&["api_base_url", "apiBaseUrl", "ANTHROPIC_BASE_URL", "baseUrl"]);
+    let mut email = get_field(&["email", "emailAddress"]);
+    let label = get_field(&["label", "name", "note"]);
+    let password = get_field(&["password", "account_password"]);
+    let recovery = get_field(&["recovery_email", "recoveryEmail"]);
+    let totp = get_field(&["two_factor_secret", "totp_secret", "totpSecret", "2fa"])
+        .and_then(|s| normalize_totp_secret(&s).ok());
+    let mut meta = BTreeMap::new();
+    if let Some(aid) = get_field(&["account_id", "chatgpt_account_id", "chatgptAccountId"]) {
+        meta.insert("chatgpt_account_id".to_string(), aid);
+    }
+
+    if platform == PLATFORM_CODEX {
+        let claims = extract_codex_jwt_claims(idt.as_deref(), at.as_deref());
+        if email.is_none() {
+            email = claims.email;
+        }
+        if !meta.contains_key("chatgpt_account_id") {
+            if let Some(aid) = claims.chatgpt_account_id {
+                meta.insert("chatgpt_account_id".to_string(), aid);
+            }
+        }
+    } else if platform == PLATFORM_GEMINI_CLI && email.is_none() {
+        email = idt
+            .as_deref()
+            .and_then(decode_jwt_email_unverified)
+            .map(|(e, _)| e);
+    }
+
+    let is_api_key = rt.is_none() && at.is_none() && api_key.is_some();
+    let valid = rt.is_some() || at.is_some() || api_key.is_some();
+    PlatformImportItem {
+        line_number,
+        email,
+        auth_mode: if is_api_key { "api_key" } else { "oauth" }.to_string(),
+        refresh_token: rt,
+        access_token: at,
+        id_token: idt,
+        api_key,
+        api_base_url,
+        account_password: password,
+        recovery_email: recovery,
+        totp_secret: totp,
+        label,
+        provider_meta: meta,
+        valid,
+        error: if valid {
+            None
+        } else {
+            Some("JSON 中缺少 refresh_token / access_token / api_key".to_string())
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_pair_generates_rfc7636_s256_challenge() {
+        let (verifier, challenge) = generate_pkce_pair();
+        assert!(verifier.len() >= 43);
+        assert!(!challenge.contains('='));
+        let expected = BASE64_URL.encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(challenge, expected);
+    }
+
+    #[test]
+    fn codex_oauth_url_and_wham_quota_parser_and_atomic_switch() {
+        let url = build_codex_oauth_authorize_url(
+            "http://localhost:1455/auth/callback",
+            "st123",
+            "chal456",
+        )
+        .expect("codex auth url");
+        assert!(url.contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann"));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("originator=Codex+Desktop"));
+
+        let now = 1_796_200_000i64;
+        let wham_json = r#"{
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": { "used_percent": 22.0, "reset_after_seconds": 7200 },
+                "secondary_window": { "used_percent": 100.0, "reset_after_seconds": 86400 }
+            },
+            "code_review_rate_limit": {
+                "primary_window": { "used_percent": 0.0, "reset_after_seconds": 172800 }
+            }
+        }"#;
+        let snap = parse_codex_wham_quota_snapshot(wham_json, now).expect("wham snap");
+        assert_eq!(snap.plan_tier.as_deref(), Some("PLUS"));
+        assert_eq!(snap.buckets.len(), 3);
+        assert_eq!(snap.buckets[0].key, "codex:5h");
+        assert!(snap.buckets[0].blocked_by_weekly); // 7d=0% 联动阻断 5h
+        assert_eq!(snap.buckets[1].key, "codex:weekly");
+        assert_eq!(snap.buckets[1].remaining_percent, 0);
+        assert_eq!(snap.buckets[2].key, "codex:code_review");
+        assert_eq!(snap.buckets[2].remaining_percent, 100);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut acct = ManagedAccount {
+            platform: PLATFORM_CODEX.to_string(),
+            email: "tester@openai.local".to_string(),
+            auth_mode: "oauth".to_string(),
+            access_token: Some("at_codex_123".to_string()),
+            refresh_token: Some("rt_codex_456".to_string()),
+            ..ManagedAccount::default()
+        };
+        acct.provider_meta
+            .insert("chatgpt_account_id".to_string(), "acct_demo_01".to_string());
+        write_local_codex_credential(&acct, Some(dir.path())).expect("write codex auth");
+        let loaded = read_local_codex_credential(Some(dir.path()))
+            .expect("read codex")
+            .expect("present");
+        assert_eq!(loaded.access_token.as_deref(), Some("at_codex_123"));
+        assert_eq!(loaded.refresh_token.as_deref(), Some("rt_codex_456"));
+        assert_eq!(
+            loaded.provider_meta.get("chatgpt_account_id").map(String::as_str),
+            Some("acct_demo_01")
+        );
+    }
+
+    #[test]
+    fn claude_usage_parser_and_proxy_preserving_api_key_and_oauth_switch() {
+        let now = 1_796_200_000i64;
+        let usage_json = r#"{
+            "five_hour": { "utilization": 0.28, "resets_at": "2026-12-03T04:00:00Z" },
+            "seven_day": { "utilization": 16.0, "resets_at": "2026-12-08T00:00:00Z" },
+            "seven_day_sonnet": { "utilization": 9.0, "resets_at": "2026-12-08T00:00:00Z" },
+            "seven_day_opus": { "utilization": 52.0, "resets_at": "2026-12-08T00:00:00Z" }
+        }"#;
+        let snap = parse_claude_usage_quota_snapshot(usage_json, now).expect("claude snap");
+        assert_eq!(snap.plan_tier.as_deref(), Some("MAX"));
+        assert_eq!(snap.buckets.len(), 4);
+        assert_eq!(snap.buckets[0].remaining_percent, 72);
+        assert_eq!(snap.buckets[3].key, "claude:opus");
+        assert_eq!(snap.buckets[3].remaining_percent, 48);
+
+        // 模拟已接管的 ~/.claude/settings.json（带 HTTP_PROXY/HTTPS_PROXY）
+        let dir = tempfile::tempdir().expect("tempdir");
+        let claude_dir = dir.path().join(".claude");
+        fs::create_dir_all(&claude_dir).expect("mkdir");
+        fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"env":{"HTTP_PROXY":"http://127.0.0.1:17891","HTTPS_PROXY":"http://127.0.0.1:17891"}}"#,
+        )
+        .expect("seed settings");
+
+        // 1. 切换至 API Key 模式 -> 必须保留代理变量
+        let mut api_acct = ManagedAccount {
+            platform: PLATFORM_CLAUDE.to_string(),
+            email: "Corp Key".to_string(),
+            auth_mode: "api_key".to_string(),
+            ..ManagedAccount::default()
+        };
+        api_acct.set_api_key_secret(Some("sk-ant-api03-TESTKEY1234".to_string()));
+        api_acct
+            .provider_meta
+            .insert("api_base_url".to_string(), "https://relay.example.com".to_string());
+        write_local_claude_credential(&api_acct, Some(dir.path()), false).expect("write api key");
+        let settings_after_key = fs::read_to_string(claude_dir.join("settings.json")).expect("read");
+        assert!(settings_after_key.contains("127.0.0.1:17891"));
+        assert!(settings_after_key.contains("sk-ant-api03-TESTKEY1234"));
+        assert!(settings_after_key.contains("https://relay.example.com"));
+
+        // 2. 切回 OAuth 模式 -> 清理 API Key 冲突但继续保留代理变量
+        let oauth_acct = ManagedAccount {
+            platform: PLATFORM_CLAUDE.to_string(),
+            email: "pro@anthropic.local".to_string(),
+            auth_mode: "oauth".to_string(),
+            access_token: Some("sk-ant-oat01-TEST".to_string()),
+            refresh_token: Some("sk-ant-ort01-TEST".to_string()),
+            expiry_timestamp: 1_900_000_000,
+            ..ManagedAccount::default()
+        };
+        write_local_claude_credential(&oauth_acct, Some(dir.path()), false).expect("write oauth");
+        let settings_after_oauth = fs::read_to_string(claude_dir.join("settings.json")).expect("read");
+        assert!(settings_after_oauth.contains("127.0.0.1:17891"));
+        assert!(!settings_after_oauth.contains("sk-ant-api03-TESTKEY1234"));
+        let cred = read_local_claude_credential(Some(dir.path()), false)
+            .expect("read claude")
+            .expect("present");
+        assert_eq!(cred.auth_mode, "oauth");
+        assert_eq!(cred.access_token.as_deref(), Some("sk-ant-oat01-TEST"));
+    }
+
+    #[test]
+    fn gemini_cli_capture_switch_and_isolated_home_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub_dir = tempfile::tempdir().expect("hub dir");
+        let acct = ManagedAccount {
+            id: "acct_gm01".to_string(),
+            platform: PLATFORM_GEMINI_CLI.to_string(),
+            email: "dev@gmail.com".to_string(),
+            auth_mode: "oauth".to_string(),
+            access_token: Some("ya29.gemini_test".to_string()),
+            refresh_token: Some("1//0g_gemini_rt".to_string()),
+            expiry_timestamp: 1_900_000_000,
+            ..ManagedAccount::default()
+        };
+        write_local_gemini_cli_credential(&acct, Some(dir.path())).expect("write gemini");
+        let loaded = read_local_gemini_cli_credential(Some(dir.path()))
+            .expect("read gemini")
+            .expect("present");
+        assert_eq!(loaded.email, "dev@gmail.com");
+        assert_eq!(loaded.refresh_token.as_deref(), Some("1//0g_gemini_rt"));
+
+        let iso_home = prepare_isolated_gemini_cli_home(&acct, hub_dir.path()).expect("isolated");
+        assert!(iso_home.join(".gemini").join("oauth_creds.json").is_file());
+    }
+}

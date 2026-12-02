@@ -198,6 +198,11 @@ impl HubStateStore {
                     acct.totp_secret = Some(self.vault.unprotect(totp));
                 }
             }
+            if let Some(ref extra) = acct.extra_secrets {
+                if !extra.is_empty() {
+                    acct.extra_secrets = Some(self.vault.unprotect(extra));
+                }
+            }
         }
         if let Some(ref k) = doc.isolation.ipqs_api_key {
             if !k.is_empty() {
@@ -348,6 +353,7 @@ impl HubStateStore {
                 account_password: protect_opt(acct.account_password.as_deref())?,
                 recovery_email: protect_opt(acct.recovery_email.as_deref())?,
                 totp_secret: protect_opt(acct.totp_secret.as_deref())?,
+                extra_secrets: protect_opt(acct.extra_secrets.as_deref())?,
                 ..acct.clone()
             });
         }
@@ -681,6 +687,8 @@ mod tests {
             status: "valid".to_string(),
             ..ManagedAccount::default()
         };
+        let mut acct = acct;
+        acct.set_api_key_secret(Some("sk-ant-api03-SUPER_SECRET_KEY_999".to_string()));
         doc.accounts.push(acct);
         store.save(&doc).expect("save");
 
@@ -691,6 +699,7 @@ mod tests {
         assert!(!disk_raw.contains("P@ssw0rd!VerySecret99"));
         assert!(!disk_raw.contains("backup.secret@outlook.com"));
         assert!(!disk_raw.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!disk_raw.contains("SUPER_SECRET_KEY_999"));
 
         let reloaded = store.load_or_create_default().expect("reload");
         assert_eq!(reloaded.accounts.len(), 1);
@@ -699,10 +708,12 @@ mod tests {
         assert_eq!(a.account_password.as_deref(), Some("P@ssw0rd!VerySecret99"));
         assert_eq!(a.recovery_email.as_deref(), Some("backup.secret@outlook.com"));
         assert_eq!(a.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert_eq!(a.api_key_secret().as_deref(), Some("sk-ant-api03-SUPER_SECRET_KEY_999"));
 
         let dto = a.to_public_dto(Some("tester.vault@example.com"), None);
         assert!(dto.is_active);
         assert!(dto.has_refresh_token);
+        assert!(dto.has_api_key);
         assert!(dto.has_password);
         assert!(dto.has_recovery_email);
         assert!(dto.has_totp);
@@ -710,6 +721,7 @@ mod tests {
         assert!(!dto_json.contains("SUPER_SECRET"));
         assert!(!dto_json.contains("P@ssw0rd"));
         assert!(!dto_json.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!dto_json.contains("SUPER_SECRET_KEY_999"));
 
         // WebDAV 默认不同步高敏账号凭据
         let enc_default = WebDavSyncService::encrypt_document(&reloaded, "sync-pass-1234").expect("enc");

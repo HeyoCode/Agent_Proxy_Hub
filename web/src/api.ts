@@ -238,7 +238,9 @@ export interface AccountPublicDto {
   email: string;
   displayName?: string | null;
   label?: string | null;
-  source: 'oauth' | 'rt' | 'local' | string;
+  source: 'oauth' | 'rt' | 'local' | 'device_code' | 'api_key' | string;
+  authMode?: 'oauth' | 'api_key' | 'token' | 'device_code' | 'local' | string;
+  providerMeta?: Record<string, string>;
   planTier?: string | null;
   quota?: AccountQuotaSnapshot | null;
   boundNodeId?: string | null;
@@ -247,6 +249,7 @@ export interface AccountPublicDto {
   expiryTimestamp: number;
   isActive: boolean;
   hasRefreshToken: boolean;
+  hasApiKey?: boolean;
   hasPassword: boolean;
   hasRecoveryEmail: boolean;
   hasTotp: boolean;
@@ -258,6 +261,7 @@ export interface AccountPublicDto {
 export interface AccountSecretsDto {
   id: string;
   email: string;
+  apiKey?: string | null;
   password?: string | null;
   recoveryEmail?: string | null;
   totpSecret?: string | null;
@@ -271,6 +275,29 @@ export interface AccountPoolSummaryDto {
   activeAccountId?: string | null;
   activeEmail?: string | null;
   accounts: AccountPublicDto[];
+}
+
+export type AccountPlatformId = 'antigravity' | 'codex' | 'claude' | 'gemini-cli';
+
+export interface PlatformPoolSummaryDto {
+  platform: AccountPlatformId | string;
+  displayName: string;
+  seatId: string;
+  totalCount: number;
+  activeAccountId?: string | null;
+  activeEmail?: string | null;
+  activeAuthMode?: string | null;
+  localDetected: boolean;
+  accounts: AccountPublicDto[];
+}
+
+export function seatIdToAccountPlatform(seatId?: string | null): AccountPlatformId | null {
+  const s = (seatId ?? '').trim().toLowerCase();
+  if (s === 'agy' || s === 'antigravity') return 'antigravity';
+  if (s === 'chatgpt' || s === 'chatgpt-desktop' || s === 'codex') return 'codex';
+  if (s === 'claude' || s === 'claude-desktop' || s === 'claude-code') return 'claude';
+  if (s === 'gemini-cli' || s === 'gemini') return 'gemini-cli';
+  return null;
 }
 
 export interface AccountImportPreviewItem {
@@ -508,6 +535,7 @@ export interface OverviewResponse {
   nodes: ProxyNode[];
   subscriptions?: SubscriptionSourceDto[];
   accountPool?: AccountPoolSummaryDto;
+  platformPools?: PlatformPoolSummaryDto[];
   trafficSnapshots: SeatTrafficSnapshot[];
   seatTakeovers?: SeatTakeoverStatus[];
   quotaSummary?: QuotaOverviewDto | null;
@@ -1054,6 +1082,154 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ sessionId })
     }),
+
+  // 统一多应用账号管理 API（Phase 1：Codex / Claude Code / Gemini CLI + Antigravity）
+  captureLocalPlatformAccount: (platform: AccountPlatformId) =>
+    requestJson<{ ok: boolean; account: AccountPublicDto; accounts: AccountPublicDto[] }>(
+      `/api/accounts/${encodeURIComponent(platform)}/capture-local`,
+      { method: 'POST' },
+      25000
+    ),
+  addPlatformApiKey: (
+    platform: AccountPlatformId,
+    body: {
+      name?: string;
+      apiKey: string;
+      apiBaseUrl?: string;
+      modelOverride?: string;
+      boundNodeId?: string;
+      label?: string;
+    }
+  ) =>
+    requestJson<{ ok: boolean; account: AccountPublicDto; accounts: AccountPublicDto[] }>(
+      `/api/accounts/${encodeURIComponent(platform)}/add-api-key`,
+      { method: 'POST', body: JSON.stringify(body) },
+      15000
+    ),
+  previewPlatformImport: (platform: AccountPlatformId, rawText: string) =>
+    requestJson<{
+      total: number;
+      validCount: number;
+      credentialCount: number;
+      items: Array<AccountImportPreviewItem & { authMode?: string; hasApiKey?: boolean }>;
+    }>(`/api/accounts/${encodeURIComponent(platform)}/import-preview`, {
+      method: 'POST',
+      body: JSON.stringify({ rawText })
+    }),
+  importPlatformAccounts: (
+    platform: AccountPlatformId,
+    body: { rawText: string; boundNodeId?: string; labelPrefix?: string; skipVerify?: boolean }
+  ) =>
+    requestJson<{
+      importedCount: number;
+      failedCount: number;
+      results: Array<{ lineNumber: number; ok: boolean; id?: string; email?: string | null; message: string }>;
+      accounts: AccountPublicDto[];
+    }>(`/api/accounts/${encodeURIComponent(platform)}/import`, { method: 'POST', body: JSON.stringify(body) }, 180000),
+  startPlatformOAuth: (
+    platform: AccountPlatformId,
+    body: { boundNodeId?: string; label?: string; openBrowser?: boolean; mode?: 'oauth' | 'device_code' }
+  ) =>
+    requestJson<{
+      sessionId: string;
+      mode?: 'oauth' | 'device_code';
+      authUrl: string;
+      redirectUri: string;
+      userCode?: string;
+      verificationUrl?: string;
+      intervalSeconds?: number;
+      status: string;
+      message?: string;
+    }>(`/api/accounts/${encodeURIComponent(platform)}/oauth/start`, { method: 'POST', body: JSON.stringify(body) }, 20000),
+  getPlatformOAuthStatus: (platform: AccountPlatformId, sessionId: string) =>
+    requestJson<{
+      sessionId: string;
+      platform?: string;
+      status: 'pending' | 'exchanging' | 'completed' | 'cancelled' | 'error';
+      message?: string | null;
+      redirectUri: string;
+      userCode?: string | null;
+      verificationUrl?: string | null;
+      account?: AccountPublicDto | null;
+    }>(`/api/accounts/${encodeURIComponent(platform)}/oauth/status?sessionId=${encodeURIComponent(sessionId)}`),
+  submitPlatformOAuthManual: (platform: AccountPlatformId, sessionId: string, callbackInput: string) =>
+    requestJson<{ ok: boolean; account: AccountPublicDto }>(
+      `/api/accounts/${encodeURIComponent(platform)}/oauth/callback-manual`,
+      { method: 'POST', body: JSON.stringify({ sessionId, callbackInput }) },
+      35000
+    ),
+  cancelPlatformOAuth: (platform: AccountPlatformId, sessionId: string) =>
+    requestJson<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(platform)}/oauth/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId })
+    }),
+  queryPlatformAccountSecrets: (platform: AccountPlatformId, id: string) =>
+    requestJson<AccountSecretsDto>(
+      `/api/accounts/${encodeURIComponent(platform)}/${encodeURIComponent(id)}/secrets`,
+      { method: 'POST', cache: 'no-store' }
+    ),
+  updatePlatformAccount: (
+    platform: AccountPlatformId,
+    id: string,
+    body: {
+      label?: string;
+      planTier?: string;
+      clearPlanTier?: boolean;
+      boundNodeId?: string;
+      clearBoundNode?: boolean;
+      accountPassword?: string;
+      clearPassword?: boolean;
+      recoveryEmail?: string;
+      clearRecoveryEmail?: boolean;
+      totpSecret?: string;
+      clearTotp?: boolean;
+      apiKey?: string;
+      clearApiKey?: boolean;
+      apiBaseUrl?: string;
+      clearApiBaseUrl?: boolean;
+      modelOverride?: string;
+    }
+  ) =>
+    requestJson<AccountPublicDto>(
+      `/api/accounts/${encodeURIComponent(platform)}/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(body) }
+    ),
+  deletePlatformAccount: (platform: AccountPlatformId, id: string) =>
+    requestJson<{ removed: number }>(
+      `/api/accounts/${encodeURIComponent(platform)}/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    ),
+  refreshPlatformAccount: (platform: AccountPlatformId, id: string) =>
+    requestJson<{ ok: boolean; nodeName: string; account: AccountPublicDto }>(
+      `/api/accounts/${encodeURIComponent(platform)}/${encodeURIComponent(id)}/refresh`,
+      { method: 'POST' },
+      35000
+    ),
+  switchPlatformAccount: (
+    platform: AccountPlatformId,
+    id: string,
+    body: {
+      autoRestart?: boolean;
+      syncSeatNode?: boolean;
+      resetUsageAnchor?: boolean;
+      launchTerminal?: boolean;
+      isolatedHome?: boolean;
+    }
+  ) =>
+    requestJson<{
+      ok: boolean;
+      switchedEmail: string;
+      nodeName: string;
+      writtenTargets: string[];
+      launched: boolean;
+      message: string;
+      steps: AccountSwitchStep[];
+      accounts: AccountPublicDto[];
+    }>(
+      `/api/accounts/${encodeURIComponent(platform)}/${encodeURIComponent(id)}/switch`,
+      { method: 'POST', body: JSON.stringify(body) },
+      45000
+    ),
   getInstances: () => requestJson<ManagedAppInstance[]>('/api/instances'),
   createInstance: (body: { baseSeatId: string; name: string; profileDir?: string; boundNodeId?: string; extraArgs?: string; workingDirectory?: string }) =>
     requestJson<ManagedAppInstance>('/api/instances', { method: 'POST', body: JSON.stringify(body) }),

@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.2.4";
+    pub const VERSION: &'static str = "2.3.0";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -1490,6 +1490,10 @@ fn default_account_platform() -> String {
     "antigravity".to_string()
 }
 
+fn default_auth_mode() -> String {
+    "oauth".to_string()
+}
+
 fn default_account_status() -> String {
     "unverified".to_string()
 }
@@ -1553,10 +1557,19 @@ pub struct ManagedAccount {
     pub display_name: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
-    /// 账号接入来源："oauth" | "rt" | "local"
+    /// 账号接入来源："oauth" | "rt" | "local" | "device_code" | "api_key"
     #[serde(default)]
     pub source: String,
-    /// 订阅类型角标（如 "ULTRA" | "PRO" | "PLUS" | "MAX" | "FREE"），自动识别或手动覆盖
+    /// 认证形态："oauth" | "api_key" | "token" | "device_code" | "local"
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    /// 平台非敏感元数据（如 chatgpt_account_id / workspace_id / api_base_url / model_override / org_uuid）
+    #[serde(default)]
+    pub provider_meta: std::collections::BTreeMap<String, String>,
+    /// 平台特有敏感凭据 JSON（如 apiKey，持久化时整块加密，公共 DTO 严格脱敏）
+    #[serde(default)]
+    pub extra_secrets: Option<String>,
+    /// 订阅类型角标（如 "ULTRA" | "PRO" | "PLUS" | "MAX" | "TEAM" | "FREE"），自动识别或手动覆盖
     #[serde(default)]
     pub plan_tier: Option<String>,
     /// 实时分模型配额与用量快照（持久化缓存，刷新账号时自动更新）
@@ -1608,6 +1621,9 @@ impl Default for ManagedAccount {
             display_name: None,
             label: None,
             source: "rt".to_string(),
+            auth_mode: default_auth_mode(),
+            provider_meta: std::collections::BTreeMap::new(),
+            extra_secrets: None,
             plan_tier: None,
             quota: None,
             refresh_token: None,
@@ -1628,20 +1644,77 @@ impl Default for ManagedAccount {
 }
 
 impl ManagedAccount {
-    /// 导出脱敏公共 DTO（绝不包含任何 Token、密码、辅助邮箱或 2FA 密钥明文）
+    /// 读取加密扩展凭据中的 API Key 明文（仅内存使用，切勿直接下发至公共列表接口）
+    pub fn api_key_secret(&self) -> Option<String> {
+        let raw = self.extra_secrets.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        val.get("apiKey")
+            .or_else(|| val.get("api_key"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// 写入或清空加密扩展凭据中的 API Key
+    pub fn set_api_key_secret(&mut self, api_key: Option<String>) {
+        let mut obj = self
+            .extra_secrets
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok())
+            .unwrap_or_default();
+        obj.remove("api_key");
+        match api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => {
+                obj.insert("apiKey".to_string(), serde_json::Value::String(k.to_string()));
+            }
+            None => {
+                obj.remove("apiKey");
+            }
+        }
+        self.extra_secrets = if obj.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&obj).ok()
+        };
+    }
+
+    /// 导出脱敏公共 DTO（绝不包含任何 Token、API Key、密码、辅助邮箱或 2FA 密钥明文）
     pub fn to_public_dto(
         &self,
         active_email_hint: Option<&str>,
         active_rt_hint: Option<&str>,
     ) -> AccountPublicDto {
+        self.to_public_dto_ext(active_email_hint, active_rt_hint, None)
+    }
+
+    /// 支持同时按 Refresh Token / 邮箱 / API Key 比对当前本机激活状态
+    pub fn to_public_dto_ext(
+        &self,
+        active_email_hint: Option<&str>,
+        active_rt_hint: Option<&str>,
+        active_api_key_hint: Option<&str>,
+    ) -> AccountPublicDto {
         let is_active_by_rt = active_rt_hint
             .filter(|s| !s.is_empty())
             .zip(self.refresh_token.as_deref().filter(|s| !s.is_empty()))
             .is_some_and(|(a, b)| a == b);
+        let is_active_by_api_key = active_api_key_hint
+            .filter(|s| !s.trim().is_empty())
+            .zip(self.api_key_secret())
+            .is_some_and(|(a, b)| a == b);
         let is_active_by_email = active_email_hint
             .filter(|s| !s.trim().is_empty())
-            .is_some_and(|e| !self.email.trim().is_empty() && e.eq_ignore_ascii_case(&self.email));
-        let is_active = is_active_by_rt || is_active_by_email;
+            .is_some_and(|e| {
+                !self.email.trim().is_empty()
+                    && e.eq_ignore_ascii_case(&self.email)
+                    && !self.auth_mode.eq_ignore_ascii_case("api_key")
+            });
+        let is_active = is_active_by_rt || is_active_by_api_key || is_active_by_email;
+        let has_api_key = self.api_key_secret().is_some();
 
         AccountPublicDto {
             id: self.id.clone(),
@@ -1654,6 +1727,12 @@ impl ManagedAccount {
             } else {
                 self.source.clone()
             },
+            auth_mode: if self.auth_mode.trim().is_empty() {
+                default_auth_mode()
+            } else {
+                self.auth_mode.clone()
+            },
+            provider_meta: self.provider_meta.clone(),
             plan_tier: self
                 .plan_tier
                 .clone()
@@ -1668,6 +1747,7 @@ impl ManagedAccount {
                 .refresh_token
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()),
+            has_api_key,
             has_password: self
                 .account_password
                 .as_deref()
@@ -1697,6 +1777,10 @@ pub struct AccountPublicDto {
     pub display_name: Option<String>,
     pub label: Option<String>,
     pub source: String,
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    #[serde(default)]
+    pub provider_meta: std::collections::BTreeMap<String, String>,
     pub plan_tier: Option<String>,
     pub quota: Option<AccountQuotaSnapshot>,
     pub bound_node_id: Option<String>,
@@ -1705,6 +1789,8 @@ pub struct AccountPublicDto {
     pub expiry_timestamp: i64,
     pub is_active: bool,
     pub has_refresh_token: bool,
+    #[serde(default)]
+    pub has_api_key: bool,
     pub has_password: bool,
     pub has_recovery_email: bool,
     pub has_totp: bool,
@@ -1720,6 +1806,7 @@ pub struct AccountPublicDto {
 pub struct AccountSecretsDto {
     pub id: String,
     pub email: String,
+    pub api_key: Option<String>,
     pub password: Option<String>,
     pub recovery_email: Option<String>,
     pub totp_secret: Option<String>,
@@ -1735,6 +1822,21 @@ pub struct AccountPoolSummaryDto {
     pub total_count: usize,
     pub active_account_id: Option<String>,
     pub active_email: Option<String>,
+    pub accounts: Vec<AccountPublicDto>,
+}
+
+/// 供多应用账号池与右侧检查器使用的按平台分组摘要
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformPoolSummaryDto {
+    pub platform: String,
+    pub display_name: String,
+    pub seat_id: String,
+    pub total_count: usize,
+    pub active_account_id: Option<String>,
+    pub active_email: Option<String>,
+    pub active_auth_mode: Option<String>,
+    pub local_detected: bool,
     pub accounts: Vec<AccountPublicDto>,
 }
 

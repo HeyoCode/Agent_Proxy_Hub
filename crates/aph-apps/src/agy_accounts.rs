@@ -69,6 +69,9 @@ pub struct AntigravityTokenBundle {
     pub expiry: String,
     pub expiry_timestamp: i64,
     pub id_token: Option<String>,
+    /// Antigravity 2.x 凭据顶层 `id_token_email`（即使 Windows 2560B 瘦身省略 id_token 仍会保留真实邮箱）
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -600,6 +603,22 @@ pub fn build_antigravity_credential_payload(
         }),
     );
     obj.insert("auth_method".to_string(), Value::String("consumer".to_string()));
+    let email_hint = bundle
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('@') && !s.ends_with("@antigravity.local"))
+        .map(str::to_string)
+        .or_else(|| {
+            bundle
+                .id_token
+                .as_deref()
+                .and_then(decode_jwt_email_unverified)
+                .map(|(e, _)| e)
+        });
+    if let Some(em) = email_hint {
+        obj.insert("id_token_email".to_string(), Value::String(em));
+    }
     if let Some(ref idt) = bundle.id_token {
         if !idt.trim().is_empty() {
             obj.insert("id_token".to_string(), Value::String(idt.clone()));
@@ -690,6 +709,21 @@ pub fn parse_antigravity_credential_payload(raw: &[u8]) -> Result<AntigravityTok
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let email = val
+        .get("id_token_email")
+        .or_else(|| val.get("email"))
+        .or_else(|| val.get("user_email"))
+        .or_else(|| tok.get("email"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('@'))
+        .map(str::to_string)
+        .or_else(|| {
+            id_token
+                .as_deref()
+                .and_then(decode_jwt_email_unverified)
+                .map(|(e, _)| e)
+        });
 
     Ok(AntigravityTokenBundle {
         access_token,
@@ -698,6 +732,7 @@ pub fn parse_antigravity_credential_payload(raw: &[u8]) -> Result<AntigravityTok
         expiry,
         expiry_timestamp,
         id_token,
+        email,
     })
 }
 
@@ -2566,15 +2601,23 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
             expiry: "2026-12-02T03:00:00Z".to_string(),
             expiry_timestamp: 1_796_180_400,
             id_token: Some(big_id_token),
+            email: Some("native.user@gmail.com".to_string()),
         };
 
-        // 开启 2500 B 上限时自动省略超大 id_token 瘦身
+        // 开启 2500 B 上限时自动省略超大 id_token 瘦身，但必须保留 id_token_email 真实邮箱
         let compact = build_antigravity_credential_payload(&bundle, Some(WINDOWS_CRED_MAX_BYTES))
             .expect("compact payload");
         assert!(compact.len() <= WINDOWS_CRED_MAX_BYTES);
         let parsed = parse_antigravity_credential_payload(&compact).expect("parse compact");
         assert_eq!(parsed.refresh_token, bundle.refresh_token);
         assert!(parsed.id_token.is_none());
+        assert_eq!(parsed.email.as_deref(), Some("native.user@gmail.com"));
+
+        // 验证原生 Antigravity 2.x 凭据（无 id_token，仅有顶层 id_token_email）可准确识别邮箱
+        let native_win = br#"{"token":{"access_token":"ya29.old","token_type":"Bearer","refresh_token":"1//0gNativeRT1234567890","expiry":"2026-12-02T04:04:48Z"},"auth_method":"consumer","id_token_email":"kanpianshi@gmail.com","writer_id":"test"}"#;
+        let parsed_native = parse_antigravity_credential_payload(native_win).expect("parse native");
+        assert_eq!(parsed_native.email.as_deref(), Some("kanpianshi@gmail.com"));
+        assert!(parsed_native.id_token.is_none());
 
         // 原子写入至临时主目录并回读验证
         let tmp = tempfile::tempdir().expect("tempdir");

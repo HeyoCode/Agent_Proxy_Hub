@@ -3999,3 +3999,117 @@ html[data-theme="light"] .q-cell {
   padding-top: 4px;
   border-top: 1px dashed var(--insp-border);
 }
+
+/* ==================== Phase 1 多应用账号池平台切换栏 & Device Code ==================== */
+
+.platform-switcher-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 13px;
+  background: var(--bg-card);
+  border: 1px solid var(--divider);
+}
+.plat-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: rgba(128, 138, 178, 0.06);
+  border: 1px solid var(--divider);
+  cursor: pointer;
+  transition: all 0.16s ease;
+  font-family: var(--font-sans);
+}
+.plat-switch-pill:hover {
+  background: rgba(108, 120, 255, 0.12);
+  color: var(--text-primary);
+}
+.plat-switch-pill.active {
+  background: linear-gradient(135deg, rgba(108, 120, 255, 0.24), rgba(74, 86, 226, 0.16));
+  border-color: rgba(108, 120, 255, 0.5);
+  color: var(--text-primary);
+  box-shadow: 0 4px 12px rgba(74, 86, 226, 0.18);
+}
+.plat-switch-pill.is-soon {
+  opacity: 0.58;
+  border-style: dashed;
+  cursor: default;
+}
+.plat-switch-ico {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  flex-shrink: 0;
+}
+html[data-theme="light"] .plat-switch-ico {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+.plat-switch-pill.active .plat-switch-ico {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(129, 140, 248, 0.42);
+}
+html[data-theme="light"] .plat-switch-pill.active .plat-switch-ico {
+  background: rgba(255, 255, 255, 0.85);
+  border-color: rgba(99, 102, 241, 0.35);
+}
+.plat-switch-ico-stack {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  flex-shrink: 0;
+}
+.plat-switch-cnt {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(128, 138, 178, 0.16);
+  color: var(--text-secondary);
+}
+.plat-switch-pill.active .plat-switch-cnt {
+  background: rgba(108, 120, 255, 0.34);
+  color: #fff;
+}
+.plat-switch-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--divider);
+  margin: 0 2px;
+}
+.acc-quota-grid.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.ipq-bars .q-cell.span-full {
+  grid-column: 1 / -1;
+}
+.device-code-banner {
+  background: rgba(10, 14, 28, 0.78);
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  border-radius: 12px;
+  padding: 13px 14px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.device-code-digits {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  color: var(--accent-emerald-text);
+}

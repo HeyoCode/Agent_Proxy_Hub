@@ -11,7 +11,7 @@ import {
   SeatBrandIcon
 } from '../components/Icons';
 import { SegmentedTabs } from '../components/SegmentedTabs';
-import { AntigravityAccountPool } from '../components/AntigravityAccountPool';
+import { MultiPlatformAccountPool } from '../components/MultiPlatformAccountPool';
 import { maskIp } from '../privacy';
 
 interface Props {
@@ -311,7 +311,9 @@ export const AppsCliView: React.FC<Props> = ({
 
   const hiddenSeatsCount = data.seats.filter(s => s.isHidden).length;
   const visibleSeats = filteredSeats.filter(s => showHidden || !s.isHidden);
-  const agyAccountCount = data.accountPool?.totalCount ?? 0;
+  const totalManagedAccounts = (data.platformPools && data.platformPools.length > 0)
+    ? data.platformPools.reduce((sum, p) => sum + p.totalCount, 0)
+    : (data.accountPool?.totalCount ?? 0);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -321,23 +323,25 @@ export const AppsCliView: React.FC<Props> = ({
           onChange={setSubView}
           items={[
             { value: 'takeover', label: '应用接管与 CLI', count: data.seats.length },
-            { value: 'accounts', label: 'Antigravity 账号池', count: agyAccountCount }
+            { value: 'accounts', label: '多应用账号池', count: totalManagedAccounts }
           ]}
         />
-        {subView === 'takeover' && agyAccountCount > 0 && (
+        {subView === 'takeover' && totalManagedAccounts > 0 && (
           <button
             type="button"
             className="btn-pill btn-soft btn-sm"
             onClick={() => setSubView('accounts')}
           >
-            Antigravity 账号池（{agyAccountCount} 个已托管）→
+            多应用账号池（{totalManagedAccounts} 个已托管）→
           </button>
         )}
       </div>
 
       {subView === 'accounts' ? (
-        <AntigravityAccountPool
+        <MultiPlatformAccountPool
           data={data}
+          selectedSeatId={focusedSeatId}
+          onSelectSeat={focusSeat}
           privacyMode={privacyMode}
           onReload={onReload}
           onOpenSettings={onOpenSettings}

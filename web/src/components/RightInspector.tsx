@@ -13,7 +13,8 @@ import {
   formatBytes,
   formatCompactTokens,
   formatRate,
-  normalizeAgyQuotaBuckets
+  normalizeAgyQuotaBuckets,
+  seatIdToAccountPlatform
 } from '../api';
 import { maskEmail, maskEndpoint, maskIp } from '../privacy';
 import {
@@ -424,16 +425,46 @@ export const RightInspector: React.FC<Props> = ({
     }
   }
 
-  const agyAccounts = overview?.accountPool?.accounts ?? [];
-  const agyActiveAccountId = overview?.accountPool?.activeAccountId ?? agyAccounts.find(a => a.isActive)?.id ?? '';
-  const activeAgyAccount = useMemo(
-    () => agyAccounts.find(a => a.isActive) ?? agyAccounts.find(a => a.id === agyActiveAccountId) ?? null,
-    [agyAccounts, agyActiveAccountId]
+  const seatAccountPlatform = seatIdToAccountPlatform(seat?.id);
+  const activeSeatPool = useMemo(() => {
+    if (!seatAccountPlatform) return null;
+    const found = overview?.platformPools?.find(p => p.platform === seatAccountPlatform);
+    if (found) return found;
+    if (seatAccountPlatform === 'antigravity' && overview?.accountPool) {
+      return {
+        platform: 'antigravity',
+        displayName: 'Antigravity',
+        seatId: 'agy',
+        totalCount: overview.accountPool.totalCount,
+        activeAccountId: overview.accountPool.activeAccountId,
+        activeEmail: overview.accountPool.activeEmail,
+        localDetected: Boolean(overview.accountPool.activeEmail),
+        accounts: overview.accountPool.accounts
+      };
+    }
+    return null;
+  }, [seatAccountPlatform, overview?.platformPools, overview?.accountPool]);
+
+  const seatPlatformAccounts = activeSeatPool?.accounts ?? [];
+  const activePlatformAccountId =
+    activeSeatPool?.activeAccountId ?? seatPlatformAccounts.find(a => a.isActive)?.id ?? '';
+  const activePlatformAccount = useMemo(
+    () =>
+      seatPlatformAccounts.find(a => a.isActive) ??
+      seatPlatformAccounts.find(a => a.id === activePlatformAccountId) ??
+      null,
+    [seatPlatformAccounts, activePlatformAccountId]
   );
-  const agyAccountOptions: SelectOption[] = useMemo(() => {
-    return agyAccounts.map(a => {
+  const agyAccounts = overview?.accountPool?.accounts ?? [];
+  const activeAgyAccount = useMemo(
+    () => agyAccounts.find(a => a.isActive) ?? null,
+    [agyAccounts]
+  );
+
+  const platformAccountOptions: SelectOption[] = useMemo(() => {
+    return seatPlatformAccounts.map(a => {
       const n = nodes.find(x => x.id === a.boundNodeId);
-      const norm = normalizeTierBadge(a.planTier || a.quota?.planTier, a.platform);
+      const norm = normalizeTierBadge(a.planTier || a.quota?.planTier || (a.authMode === 'api_key' ? 'API KEY' : undefined), a.platform);
       const buckets = a.quota?.buckets ?? [];
       const minPct = buckets.length > 0 ? Math.min(...buckets.map(b => b.remainingPercent)) : null;
       const tierShort = norm ? norm.text.replace(/^★\s*/, '') : '';
@@ -448,16 +479,26 @@ export const RightInspector: React.FC<Props> = ({
         dotColor: a.status === 'revoked' ? '#F27973' : (a.isActive ? '#34D399' : '#6C78FF')
       };
     });
-  }, [agyAccounts, nodes, privacyMode]);
+  }, [seatPlatformAccounts, nodes, privacyMode]);
 
   async function handleQuickSwitchAccount(accountId: string) {
-    if (!accountId || switchingAccount || accountId === agyActiveAccountId) return;
+    if (!seatAccountPlatform || !accountId || switchingAccount || accountId === activePlatformAccountId) return;
     setSwitchingAccount(true);
     try {
-      onToast('正在切换 Antigravity 账号并联动专线重启...');
-      const res = await api.switchAgyAccount(accountId, { autoRestart: true, syncSeatNode: true });
-      await onReload();
-      onToast(res.message);
+      if (seatAccountPlatform === 'antigravity') {
+        onToast('正在切换 Antigravity 账号并联动专线重启...');
+        const res = await api.switchAgyAccount(accountId, { autoRestart: true, syncSeatNode: true });
+        await onReload();
+        onToast(res.message);
+      } else {
+        onToast(`正在切换 ${activeSeatPool?.displayName ?? seatAccountPlatform} 激活账号...`);
+        const res = await api.switchPlatformAccount(seatAccountPlatform, accountId, {
+          syncSeatNode: true,
+          launchTerminal: false
+        });
+        await onReload();
+        onToast(res.message);
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : '快捷切号失败');
     } finally {
@@ -739,11 +780,16 @@ export const RightInspector: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* 按软件服务商自动适配的官方 5h / 7d 实时用量同步卡（对标 cockpit-tools） */}
+            {/* 按软件服务商自动适配的官方 5h / 7d 实时用量同步卡（全平台账号池联动） */}
             {(() => {
-              const normAgy = isAgySeat ? normalizeAgyQuotaBuckets(activeAgyAccount?.quota) : { buckets: [], isLegacyCache: false };
-              const agyBuckets = normAgy.buckets;
-              const hasAgyLiveBuckets = agyBuckets.length > 0;
+              const livePlatformBuckets = (() => {
+                if (!activePlatformAccount) return [];
+                if (seatAccountPlatform === 'antigravity' || seatAccountPlatform === 'gemini-cli') {
+                  return normalizeAgyQuotaBuckets(activePlatformAccount.quota).buckets;
+                }
+                return activePlatformAccount.quota?.buckets ?? [];
+              })();
+              const hasManagedLiveBuckets = livePlatformBuckets.length > 0;
               const seatWindows = seatQuotaCard?.windows ?? [];
               const hasTelemetry = Boolean(
                 seatQuotaCard && (
@@ -753,13 +799,13 @@ export const RightInspector: React.FC<Props> = ({
                 )
               );
 
-              if (!hasAgyLiveBuckets && seatWindows.length === 0 && !hasTelemetry) {
+              if (!hasManagedLiveBuckets && seatWindows.length === 0 && !hasTelemetry) {
                 return null;
               }
 
               const seatLower = seat.id.toLowerCase();
-              const providerTitle = hasAgyLiveBuckets
-                ? `${activeAgyAccount?.quota?.planLabel || 'Antigravity'} · 官方 5h / 7d`
+              const providerTitle = hasManagedLiveBuckets
+                ? `${activePlatformAccount?.quota?.planLabel || activeSeatPool?.displayName || seat.name} · 官方 5h / 7d`
                 : seatLower === 'chatgpt' || seatLower === 'codex'
                   ? 'Codex · 官方 5h / 7d'
                   : seatLower === 'claude'
@@ -771,8 +817,8 @@ export const RightInspector: React.FC<Props> = ({
                         : `${seat.name} · 5h / 7d`;
 
               const agyRefreshMin = overview?.preferences?.accountQuotaRefreshMinutes ?? 5;
-              const agySyncHint = (() => {
-                const iso = activeAgyAccount?.quota?.fetchedAt ?? activeAgyAccount?.lastRefreshedAt;
+              const managedSyncHint = (() => {
+                const iso = activePlatformAccount?.quota?.fetchedAt ?? activePlatformAccount?.lastRefreshedAt;
                 if (!iso) return agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '手动刷';
                 const ts = Date.parse(iso);
                 if (!Number.isFinite(ts)) return agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '实时';
@@ -781,8 +827,8 @@ export const RightInspector: React.FC<Props> = ({
                 return agyRefreshMin > 0 ? `${age} · 每${agyRefreshMin}m刷` : age;
               })();
 
-              const sourceLabel = hasAgyLiveBuckets
-                ? agySyncHint
+              const sourceLabel = hasManagedLiveBuckets
+                ? managedSyncHint
                 : seatQuotaCard?.sourceKind === 'oauth_api'
                   ? (seatLower === 'chatgpt' || seatLower === 'codex' ? 'wham/usage' : '官方 OAuth')
                   : seatQuotaCard?.sourceKind === 'external_cli'
@@ -806,14 +852,15 @@ export const RightInspector: React.FC<Props> = ({
                     <span className="ipq-source mono">{sourceLabel}</span>
                   </div>
 
-                  {hasAgyLiveBuckets ? (
-                    <div className={`ipq-bars ${agyBuckets.length === 1 ? 'single' : ''}`}>
-                      {agyBuckets.slice(0, 4).map(b => {
+                  {hasManagedLiveBuckets ? (
+                    <div className={`ipq-bars ${livePlatformBuckets.length === 1 ? 'single' : ''}`}>
+                      {livePlatformBuckets.slice(0, 4).map((b, bIdx) => {
                         const isBlocked = Boolean(b.blockedByWeekly);
                         const shortLabel = CANONICAL_AGY_BUCKET_META[b.key]?.shortLabel ?? b.label.replace(/\s*·\s*/g, ' ');
                         const shortReset = (b.resetHint ?? '').replace(/\s*重置$/, '');
+                        const spanFull = livePlatformBuckets.length === 3 && bIdx === 2;
                         return (
-                          <div key={b.key} className={`q-cell ${isBlocked ? 'is-blocked' : ''}`}>
+                          <div key={b.key} className={`q-cell ${isBlocked ? 'is-blocked' : ''} ${spanFull ? 'span-full' : ''}`}>
                             <div className="q-metric-top">
                               <span className="q-name">{shortLabel}</span>
                               <span className={`q-pct ${isBlocked ? 'neutral' : b.tone}`}>
@@ -976,17 +1023,17 @@ export const RightInspector: React.FC<Props> = ({
                 </div>
               )}
 
-              {(seat.id === 'agy' || seat.id === 'antigravity') && agyAccounts.length > 0 && (
+              {seatAccountPlatform && seatPlatformAccounts.length > 0 && (
                 <div className="spec-row">
                   <span className="spec-key">当前账号</span>
                   <CustomSelect
                     variant="light"
                     size="sm"
                     minMenuWidth={240}
-                    value={agyActiveAccountId}
-                    options={agyAccountOptions}
+                    value={activePlatformAccountId}
+                    options={platformAccountOptions}
                     onChange={id => void handleQuickSwitchAccount(id)}
-                    ariaLabel="快切 Antigravity 激活账号并联动专线重启"
+                    ariaLabel={`快切 ${activeSeatPool?.displayName ?? seat.name} 激活账号`}
                   />
                 </div>
               )}

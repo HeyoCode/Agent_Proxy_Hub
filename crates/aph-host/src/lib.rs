@@ -2,6 +2,7 @@
 
 pub mod accounts_api;
 pub mod coordinator;
+pub mod multi_accounts_api;
 pub mod requests;
 pub mod server;
 

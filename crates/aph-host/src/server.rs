@@ -6,6 +6,13 @@ use crate::accounts_api::{
     api_preview_agy_import, api_query_agy_account_secrets, api_refresh_agy_account,
     api_switch_agy_account, api_update_agy_account,
 };
+use crate::multi_accounts_api::{
+    api_add_platform_api_key, api_capture_local_platform_account, api_delete_platform_account,
+    api_import_platform_accounts, api_list_platform_accounts, api_list_platforms,
+    api_platform_oauth_cancel, api_platform_oauth_manual_callback, api_platform_oauth_start,
+    api_platform_oauth_status, api_preview_platform_import, api_query_platform_account_secrets,
+    api_refresh_platform_account, api_switch_platform_account, api_update_platform_account,
+};
 use crate::coordinator::{build_effective_seats, HubCoordinator, HubHostOptions};
 use crate::requests::*;
 use aph_core::{
@@ -132,6 +139,57 @@ pub fn build_router(coord: Arc<HubCoordinator>, wwwroot: Option<PathBuf>) -> Rou
         .route(
             "/api/accounts/antigravity/{id}/switch",
             post(api_switch_agy_account),
+        )
+        // 3.4 统一多应用账号管理（Phase 1：Codex / Claude Code / Gemini CLI + Antigravity 兼容）
+        .route("/api/accounts/platforms", get(api_list_platforms))
+        .route("/api/accounts/{platform}", get(api_list_platform_accounts))
+        .route(
+            "/api/accounts/{platform}/capture-local",
+            post(api_capture_local_platform_account),
+        )
+        .route(
+            "/api/accounts/{platform}/add-api-key",
+            post(api_add_platform_api_key),
+        )
+        .route(
+            "/api/accounts/{platform}/import-preview",
+            post(api_preview_platform_import),
+        )
+        .route(
+            "/api/accounts/{platform}/import",
+            post(api_import_platform_accounts),
+        )
+        .route(
+            "/api/accounts/{platform}/oauth/start",
+            post(api_platform_oauth_start),
+        )
+        .route(
+            "/api/accounts/{platform}/oauth/status",
+            get(api_platform_oauth_status),
+        )
+        .route(
+            "/api/accounts/{platform}/oauth/callback-manual",
+            post(api_platform_oauth_manual_callback),
+        )
+        .route(
+            "/api/accounts/{platform}/oauth/cancel",
+            post(api_platform_oauth_cancel),
+        )
+        .route(
+            "/api/accounts/{platform}/{id}",
+            patch(api_update_platform_account).delete(api_delete_platform_account),
+        )
+        .route(
+            "/api/accounts/{platform}/{id}/secrets",
+            post(api_query_platform_account_secrets),
+        )
+        .route(
+            "/api/accounts/{platform}/{id}/refresh",
+            post(api_refresh_platform_account),
+        )
+        .route(
+            "/api/accounts/{platform}/{id}/switch",
+            post(api_switch_platform_account),
         )
         // 3.5 多开隔离实例
         .route("/api/instances", get(api_get_instances).post(api_create_instance))

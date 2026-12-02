@@ -409,6 +409,16 @@ pub struct AccountUpdateRequest {
     pub totp_secret: Option<String>,
     #[serde(default)]
     pub clear_totp: Option<bool>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: Option<bool>,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub clear_api_base_url: Option<bool>,
+    #[serde(default)]
+    pub model_override: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -420,6 +430,12 @@ pub struct AccountSwitchRequest {
     pub reset_usage_anchor: Option<bool>,
     #[serde(default)]
     pub sync_seat_node: Option<bool>,
+    /// CLI 类应用可选：切号同时新开专线终端
+    #[serde(default)]
+    pub launch_terminal: Option<bool>,
+    /// Gemini CLI 可选：以独立 GEMINI_CLI_HOME 启动隔离终端（不覆盖全局 ~/.gemini）
+    #[serde(default)]
+    pub isolated_home: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -431,6 +447,26 @@ pub struct AccountOAuthStartRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub open_browser: Option<bool>,
+    /// "oauth"（默认）| "device_code"（Codex 免 1455 端口冲突）
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAddApiKeyRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub bound_node_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

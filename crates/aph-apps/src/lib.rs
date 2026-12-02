@@ -3,6 +3,7 @@
 pub mod agy_accounts;
 pub mod instances;
 pub mod jsonc;
+pub mod multi_accounts;
 pub mod takeover;
 
 pub use agy_accounts::{
@@ -24,6 +25,20 @@ pub use instances::{AppInstanceManager, INSTANCE_PORT_BASE};
 pub use jsonc::{
     is_empty_json_object, parse_jsonc, strip_jsonc_to_valid_json, try_patch_object_in_place,
     try_restore_properties_in_place, BackupEntry,
+};
+pub use multi_accounts::{
+    build_claude_oauth_authorize_url, build_codex_oauth_authorize_url, decode_jwt_payload_unverified,
+    exchange_claude_auth_code, exchange_codex_auth_code, extract_codex_jwt_claims,
+    fetch_claude_plan_and_quota, fetch_codex_plan_and_quota, generate_pkce_pair,
+    list_phase1_platform_capabilities, normalize_platform_id, parse_claude_usage_quota_snapshot,
+    parse_codex_wham_quota_snapshot, parse_platform_import_batch, platform_display_name,
+    platform_primary_seat_id, poll_codex_device_auth, prepare_isolated_gemini_cli_home,
+    read_local_claude_credential, read_local_codex_credential, read_local_gemini_cli_credential,
+    refresh_claude_access_token, refresh_codex_access_token, start_codex_device_auth,
+    write_local_claude_credential, write_local_codex_credential, write_local_gemini_cli_credential,
+    CodexDeviceAuthStart, CodexDevicePollOutcome, LocalPlatformCredential, PlatformCapabilitiesDto,
+    PlatformImportItem, CODEX_DEVICE_REDIRECT_URI, CODEX_OAUTH_CALLBACK_PORT, PHASE1_PLATFORMS,
+    PLATFORM_ANTIGRAVITY, PLATFORM_CLAUDE, PLATFORM_CODEX, PLATFORM_GEMINI_CLI,
 };
 pub use takeover::{
     build_effective_no_proxy, build_windows_interactive_shell_args, is_bundled_desktop_codex_path,
