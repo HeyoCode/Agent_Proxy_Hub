@@ -52,6 +52,7 @@ struct WsOverviewCache {
 pub struct OAuthSessionRecord {
     pub session_id: String,
     pub state_token: String,
+    pub oauth_client_id: String,
     pub redirect_uri: String,
     pub auth_url: String,
     pub bound_node_id: Option<String>,

@@ -105,6 +105,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const [oauthAuthUrl, setOauthAuthUrl] = useState<string>('');
   const [oauthRedirectUri, setOauthRedirectUri] = useState<string>('');
   const [oauthStatusText, setOauthStatusText] = useState<string>('');
+  const [oauthStatusTone, setOauthStatusTone] = useState<'idle' | 'pending' | 'exchanging' | 'error'>('idle');
   const [oauthManualInput, setOauthManualInput] = useState('');
   const [oauthBusy, setOauthBusy] = useState(false);
 
@@ -224,12 +225,22 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       try {
         const st = await api.getAgyOAuthStatus(oauthSessionId);
         if (st.message) setOauthStatusText(st.message);
-        if (st.status === 'completed') {
+        if (st.status === 'exchanging') {
+          setOauthStatusTone('exchanging');
+        } else if (st.status === 'completed') {
           setOauthSessionId(null);
+          setOauthAuthUrl('');
+          setOauthRedirectUri('');
+          setOauthStatusTone('idle');
           setOauthOpen(false);
           await onReload();
           onToast(st.message ?? `Google OAuth 授权入库成功：${st.account?.email ?? ''}`);
-        } else if (st.status === 'error' || st.status === 'cancelled') {
+        } else if (st.status === 'error') {
+          setOauthStatusTone('error');
+          setOauthSessionId(null);
+          if (st.message) onToast(st.message);
+        } else if (st.status === 'cancelled') {
+          setOauthStatusTone('idle');
           setOauthSessionId(null);
         }
       } catch {
@@ -384,6 +395,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
   async function handleStartOAuth(openBrowser: boolean) {
     setOauthBusy(true);
+    setOauthStatusTone('pending');
     try {
       const res = await api.startAgyOAuth({
         boundNodeId: oauthNodeId || undefined,
@@ -393,10 +405,17 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       setOauthSessionId(res.sessionId);
       setOauthAuthUrl(res.authUrl);
       setOauthRedirectUri(res.redirectUri);
-      setOauthStatusText(openBrowser ? '已唤起默认浏览器，等待 Google 回调中...' : '本地一次性监听已就绪，请打开或复制授权链接');
+      setOauthStatusText(
+        res.message ??
+          (openBrowser
+            ? '已唤起默认浏览器，等待 Google 回调中（10 分钟内有效）...'
+            : '本地一次性环回监听已就绪，请打开或复制授权链接')
+      );
+      setOauthStatusTone('pending');
     } catch (err) {
       const msg = err instanceof Error ? err.message : '启动 OAuth 授权失败';
       setOauthStatusText(msg);
+      setOauthStatusTone('error');
       onToast(msg);
     } finally {
       setOauthBusy(false);
@@ -413,6 +432,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     setOauthAuthUrl('');
     setOauthRedirectUri('');
     setOauthStatusText('');
+    setOauthStatusTone('idle');
     setOauthManualInput('');
     setOauthOpen(false);
   }
@@ -420,15 +440,22 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   async function handleSubmitManualOAuth() {
     if (!oauthSessionId || !oauthManualInput.trim()) return;
     setOauthBusy(true);
+    setOauthStatusTone('exchanging');
     try {
       const res = await api.submitAgyOAuthManual(oauthSessionId, oauthManualInput.trim());
       setOauthSessionId(null);
+      setOauthAuthUrl('');
+      setOauthRedirectUri('');
       setOauthManualInput('');
+      setOauthStatusTone('idle');
       setOauthOpen(false);
       await onReload();
       onToast(`OAuth 授权入库成功：${maskEmail(res.account.email, privacyMode)}`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '手动提交授权回调失败');
+      const msg = err instanceof Error ? err.message : '手动提交授权回调失败';
+      setOauthStatusText(msg);
+      setOauthStatusTone('error');
+      onToast(msg);
     } finally {
       setOauthBusy(false);
     }
@@ -1135,12 +1162,25 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               </div>
 
               {oauthStatusText && (
-                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{oauthStatusText}</div>
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    lineHeight: 1.5,
+                    color:
+                      oauthStatusTone === 'error'
+                        ? 'var(--accent-coral-text)'
+                        : oauthStatusTone === 'exchanging'
+                          ? 'var(--accent-emerald-text)'
+                          : 'var(--text-secondary)'
+                  }}
+                >
+                  {oauthStatusText}
+                </div>
               )}
 
               {oauthSessionId && (
                 <div className="agy-field" style={{ marginTop: 4 }}>
-                  <label className="agy-field-label">外置 / 指纹浏览器兜底：粘贴回调 URL 或授权码</label>
+                  <label className="agy-field-label">外置 / 指纹浏览器兜底：粘贴回调 URL、查询串或授权码</label>
                   <div style={{ display: 'flex', gap: 6 }}>
                     <input
                       type="text"
@@ -1164,7 +1204,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             </div>
 
             <div className="agy-security-note">
-              🔒 已自动适配本机 Antigravity 客户端，免手动配置任何密钥；内置 32 字节 CSRF <code>state</code> 校验与 5 分钟自动超时回收，换取的 Token 立即加密写入本地保险库。
+              🔒 已自动适配本机 Antigravity 客户端（含 <code>aicode</code> 完整权限），免手动配置任何密钥；内置 32 字节 CSRF <code>state</code> 校验与 10 分钟自动超时回收，换取的 Token 立即加密写入本地保险库。
             </div>
           </div>
         </div>

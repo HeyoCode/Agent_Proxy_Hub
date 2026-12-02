@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.2.3"
+version = "2.2.4"
 edition = "2024"
 
 [workspace.dependencies]
@@ -84,6 +84,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_Storage_FileSystem",
     "Win32_System_Registry",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 libc = "0.2"

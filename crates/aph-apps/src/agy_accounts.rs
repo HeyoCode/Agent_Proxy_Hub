@@ -31,7 +31,10 @@ use url::Url;
 pub const GOOGLE_OAUTH_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_OAUTH_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
-pub const GOOGLE_OAUTH_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs openid";
+/// 对标 cockpit-tools：包含 Antigravity 2.x 所需的全部 scope（含 aicode）
+pub const GOOGLE_OAUTH_SCOPES: &str = "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode";
+/// 对标 cockpit-tools：原生 Antigravity OAuth User-Agent
+pub const NATIVE_OAUTH_USER_AGENT: &str = "vscode/1.X.X (Antigravity/4.3.0)";
 
 /// Windows Credential Manager 单条目 Blob 硬上限为 2560 字节，留 60 字节安全余量
 pub const WINDOWS_CRED_MAX_BYTES: usize = 2500;
@@ -1688,7 +1691,7 @@ pub async fn refresh_google_access_token(
         settings,
         "POST",
         endpoint,
-        &[],
+        &[("User-Agent", NATIVE_OAUTH_USER_AGENT)],
         Some(("application/x-www-form-urlencoded", &form)),
     )
     .await?;
@@ -1723,7 +1726,7 @@ pub async fn exchange_google_auth_code(
         settings,
         "POST",
         endpoint,
-        &[],
+        &[("User-Agent", NATIVE_OAUTH_USER_AGENT)],
         Some(("application/x-www-form-urlencoded", &form)),
     )
     .await?;
@@ -2417,27 +2420,58 @@ pub async fn fetch_antigravity_plan_and_quota(
 }
 
 /// 从粘贴的完整回调 URL 或裸授权码中提取 (code, state_opt)
+/// 解析手动粘贴或环回接收到的 OAuth 回调内容（对标 cockpit-tools）：
+/// 支持完整 URL（http://localhost:port/oauth-callback?state=...&code=...）、相对路径（/oauth-callback?...）、
+/// 纯查询串（state=...&code=... 或 ?code=...）以及裸授权码（4/0A...）。
 pub fn parse_manual_oauth_callback(input: &str) -> Result<(String, Option<String>), String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("请输入回调 URL 或授权码".to_string());
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let parsed = Url::parse(trimmed).map_err(|_| "无效的回调 URL 格式".to_string())?;
+
+    let url_candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else if trimmed.starts_with('/') {
+        Some(format!("http://localhost{trimmed}"))
+    } else if trimmed.starts_with('?')
+        || trimmed.contains("code=")
+        || trimmed.contains("error=")
+        || trimmed.contains("state=")
+    {
+        Some(format!(
+            "http://localhost/oauth-callback?{}",
+            trimmed.trim_start_matches('?')
+        ))
+    } else {
+        None
+    };
+
+    if let Some(raw_url) = url_candidate {
+        let parsed = Url::parse(&raw_url).map_err(|_| "无效的回调 URL 格式".to_string())?;
         let mut code = None;
         let mut state = None;
         let mut err = None;
+        let mut err_desc = None;
         for (k, v) in parsed.query_pairs() {
-            if k == "code" && !v.trim().is_empty() {
-                code = Some(v.into_owned());
-            } else if k == "state" && !v.trim().is_empty() {
-                state = Some(v.into_owned());
-            } else if k == "error" && !v.trim().is_empty() {
-                err = Some(v.into_owned());
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            if k == "code" && code.is_none() {
+                code = Some(val.to_string());
+            } else if k == "state" && state.is_none() {
+                state = Some(val.to_string());
+            } else if k == "error" && err.is_none() {
+                err = Some(val.to_string());
+            } else if k == "error_description" && err_desc.is_none() {
+                err_desc = Some(val.to_string());
             }
         }
         if let Some(e) = err {
-            return Err(format!("Google 授权被拒绝或取消: {e}"));
+            let detail = err_desc
+                .map(|d| format!("{e}: {d}"))
+                .unwrap_or(e);
+            return Err(format!("Google 授权被拒绝或取消: {detail}"));
         }
         let c = code.ok_or_else(|| "回调 URL 中未找到 code 参数".to_string())?;
         return Ok((c, state));
@@ -2707,5 +2741,50 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
         // 4. 响应头尚未收齐就断链 -> 必须继续报错
         let mut s4 = UnexpectedEofStream { data: b"HTTP/1.1 200".to_vec(), pos: 0 };
         assert!(read_http_response_bounded(&mut s4).await.is_err());
+    }
+
+    #[test]
+    fn oauth_authorize_url_includes_aicode_scope_and_manual_callback_supports_all_forms() {
+        let url = build_google_oauth_authorize_url(
+            "1071006060591-demo.apps.googleusercontent.com",
+            "http://localhost:54321/oauth-callback",
+            "state-xyz",
+        )
+        .expect("auth url");
+        assert!(url.contains("aicode"));
+        assert!(url.contains("prompt=consent"));
+        assert!(url.contains("access_type=offline"));
+        assert!(url.contains("state=state-xyz"));
+
+        // 完整回调 URL
+        let (c1, s1) = parse_manual_oauth_callback(
+            "http://localhost:54321/oauth-callback?state=st1&code=4%2F0Acode1",
+        )
+        .expect("full url");
+        assert_eq!(c1, "4/0Acode1");
+        assert_eq!(s1.as_deref(), Some("st1"));
+
+        // 相对路径
+        let (c2, s2) = parse_manual_oauth_callback("/oauth-callback?state=st2&code=code2")
+            .expect("relative path");
+        assert_eq!(c2, "code2");
+        assert_eq!(s2.as_deref(), Some("st2"));
+
+        // 纯查询串
+        let (c3, s3) = parse_manual_oauth_callback("state=st3&code=code3").expect("query");
+        assert_eq!(c3, "code3");
+        assert_eq!(s3.as_deref(), Some("st3"));
+
+        // 裸授权码
+        let (c4, s4) = parse_manual_oauth_callback("4/0Arawcode").expect("raw code");
+        assert_eq!(c4, "4/0Arawcode");
+        assert!(s4.is_none());
+
+        // Google 拒绝授权错误参数
+        let err = parse_manual_oauth_callback(
+            "http://localhost:54321/oauth-callback?error=access_denied&error_description=User%20cancelled",
+        )
+        .unwrap_err();
+        assert!(err.contains("access_denied"));
     }
 }

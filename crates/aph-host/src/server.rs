@@ -3380,13 +3380,41 @@ pub fn open_url_in_default_browser(url: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", parsed.as_str()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        // 直接调用 Win32 ShellExecuteW（对标 tauri-plugin-opener / cockpit-tools），
+        // 彻底绕开 cmd.exe /c start 对 OAuth URL 中 '&' 查询参数的截断与命令注入风险。
+        let op_wide: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let url_wide: Vec<u16> = OsStr::new(parsed.as_str())
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_wide.as_ptr(),
+                url_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            ) as isize
+        };
+        if rc <= 32 {
+            // 极端环境下回退到 rundll32（同样不经 cmd.exe，不会截断 '&'）
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", parsed.as_str()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("无法打开默认浏览器 (ShellExecuteW={rc}): {e}"))?;
+        }
     }
     #[cfg(target_os = "macos")]
     {

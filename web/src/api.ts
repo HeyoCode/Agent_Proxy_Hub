@@ -1031,7 +1031,7 @@ export const api = {
       body: JSON.stringify(body ?? { autoRestart: true, syncSeatNode: true })
     }, 30000),
   startAgyOAuth: (body: { boundNodeId?: string; label?: string; openBrowser?: boolean }) =>
-    requestJson<{ sessionId: string; authUrl: string; redirectUri: string; status: string }>(
+    requestJson<{ sessionId: string; authUrl: string; redirectUri: string; status: string; message?: string }>(
       '/api/accounts/antigravity/oauth/start',
       { method: 'POST', body: JSON.stringify(body) },
       12000

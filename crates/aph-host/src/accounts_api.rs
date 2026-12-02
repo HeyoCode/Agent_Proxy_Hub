@@ -1532,21 +1532,85 @@ pub async fn api_switch_agy_account(
     }))
 }
 
-// ==================== 10. Google OAuth 2.0 双栈环回授权流程 ====================
+// ==================== 10. Google OAuth 2.0 双栈环回授权流程（对标 cockpit-tools） ====================
 
-async fn bind_oauth_dual_stack_loopback() -> Result<(TcpListener, Option<TcpListener>, u16, String), String> {
-    let v4 = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .map_err(|e| format!("绑定本地 OAuth 环回监听失败: {e}"))?;
-    let port = v4
+const OAUTH_CALLBACK_PATH: &str = "/oauth-callback";
+const OAUTH_MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
+const OAUTH_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const OAUTH_FLOW_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+struct OAuthDualStackListeners {
+    ipv4: Option<TcpListener>,
+    ipv6: Option<TcpListener>,
+    port: u16,
+    redirect_uri: String,
+}
+
+async fn bind_oauth_dual_stack_loopback() -> Result<OAuthDualStackListeners, String> {
+    // 对标 cockpit-tools：先绑 [::1]:0 再尝试同端口 127.0.0.1（若无 IPv6 则反过来），
+    // 仅当双栈均成功绑定时才对外宣告 localhost，单栈机器明确使用 127.0.0.1 或 [::1] 防浏览器连到未监听地址族。
+    let (first, first_is_v6) = match TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::LOCALHOST,
+        0,
+        0,
+        0,
+    )))
+    .await
+    {
+        Ok(l) => (l, true),
+        Err(_) => (
+            TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .map_err(|e| format!("绑定本地 OAuth 环回监听失败: {e}"))?,
+            false,
+        ),
+    };
+    let port = first
         .local_addr()
         .map_err(|e| format!("读取本地 OAuth 端口失败: {e}"))?
         .port();
-    let v6 = TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)))
+    let other = if first_is_v6 {
+        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
+            .await
+            .ok()
+    } else {
+        TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::LOCALHOST,
+            port,
+            0,
+            0,
+        )))
         .await
-        .ok();
-    let host = if v6.is_some() { "localhost" } else { "127.0.0.1" };
-    Ok((v4, v6, port, format!("http://{host}:{port}/oauth-callback")))
+        .ok()
+    };
+    let (ipv4, ipv6) = if first_is_v6 {
+        (other, Some(first))
+    } else {
+        (Some(first), other)
+    };
+    let host = match (ipv4.is_some(), ipv6.is_some()) {
+        (true, true) => "localhost",
+        (true, false) => "127.0.0.1",
+        (false, true) => "[::1]",
+        (false, false) => return Err("无法绑定本地 OAuth 环回端口".to_string()),
+    };
+    Ok(OAuthDualStackListeners {
+        ipv4,
+        ipv6,
+        port,
+        redirect_uri: format!("http://{host}:{port}{OAUTH_CALLBACK_PATH}"),
+    })
+}
+
+fn mark_oauth_session_error(coord: &HubCoordinator, session_id: &str, err_msg: &str) {
+    let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = sessions.get_mut(session_id) {
+        if rec.status != "completed" && rec.status != "cancelled" {
+            rec.status = "error".to_string();
+            rec.message = Some(err_msg.to_string());
+            rec.cancel_token.cancel();
+        }
+    }
 }
 
 async fn complete_oauth_exchange(
@@ -1555,7 +1619,7 @@ async fn complete_oauth_exchange(
     code: String,
     provided_state: Option<String>,
 ) -> Result<aph_core::AccountPublicDto, String> {
-    let (expected_state, redirect_uri, bound_node_id, label) = {
+    let (oauth_client_id, redirect_uri, bound_node_id, label) = {
         let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = sessions.get_mut(&session_id) else {
             return Err("OAuth 授权会话不存在或已过期".to_string());
@@ -1563,25 +1627,87 @@ async fn complete_oauth_exchange(
         if rec.status == "cancelled" {
             return Err("该 OAuth 授权会话已取消".to_string());
         }
+        if rec.status == "completed" {
+            if let Some(acct) = rec.account.clone() {
+                return Ok(acct);
+            }
+        }
+        if rec.status == "exchanging" {
+            return Err("OAuth 回调正在换码处理中，请稍候勿重复提交".to_string());
+        }
         if let Some(ref st) = provided_state {
             if st != &rec.state_token {
                 rec.status = "error".to_string();
                 rec.message = Some("CSRF state 校验不匹配，已拦截异常回调".to_string());
+                rec.cancel_token.cancel();
                 return Err("CSRF state 校验失败，请重新发起授权".to_string());
             }
         }
         rec.status = "exchanging".to_string();
-        rec.message = Some("正在经由选定独立出口线路换取 Refresh Token...".to_string());
+        rec.message = Some("已收到 Google 回调，正在经选定独立出口线路换取 Refresh Token...".to_string());
         (
-            rec.state_token.clone(),
+            rec.oauth_client_id.clone(),
             rec.redirect_uri.clone(),
             rec.bound_node_id.clone(),
             rec.label.clone(),
         )
     };
-    let _ = expected_state;
 
-    let oauth_candidates = resolve_oauth_candidates(&coord).map_err(|e| e.to_string())?;
+    let res = complete_oauth_exchange_inner(
+        Arc::clone(&coord),
+        &oauth_client_id,
+        &redirect_uri,
+        bound_node_id,
+        label,
+        &code,
+    )
+    .await;
+
+    match res {
+        Ok((dto, landing_name)) => {
+            {
+                let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = sessions.get_mut(&session_id) {
+                    rec.status = "completed".to_string();
+                    rec.message = Some(format!(
+                        "授权成功：已通过「{landing_name}」加密入库 {}",
+                        dto.email
+                    ));
+                    rec.account = Some(dto.clone());
+                    rec.cancel_token.cancel();
+                }
+            }
+            coord.bump_revision();
+            HubEventLogger::default_logger().info(
+                "ACCOUNT",
+                format!("Google OAuth 授权入库成功：{}（出口={landing_name}）", dto.email),
+            );
+            Ok(dto)
+        }
+        Err(e) => {
+            mark_oauth_session_error(&coord, &session_id, &e);
+            HubEventLogger::default_logger().warn(
+                "ACCOUNT",
+                format!("Google OAuth 授权换码失败：{e}"),
+            );
+            Err(e)
+        }
+    }
+}
+
+async fn complete_oauth_exchange_inner(
+    coord: Arc<HubCoordinator>,
+    preferred_client_id: &str,
+    redirect_uri: &str,
+    bound_node_id: Option<String>,
+    label: Option<String>,
+    code: &str,
+) -> Result<(aph_core::AccountPublicDto, String), String> {
+    let mut oauth_candidates = resolve_oauth_candidates(&coord).map_err(|e| e.to_string())?;
+    if !preferred_client_id.trim().is_empty() {
+        // 确保与 auth_url 相同的 client_id 始终排在最前面
+        oauth_candidates.sort_by_key(|c| c.client_id != preferred_client_id);
+    }
     let (landing, relay, iso) = resolve_account_route(&coord, bound_node_id.as_deref())?;
 
     let (tok, oauth_cfg) = exchange_code_auto_match(
@@ -1590,8 +1716,8 @@ async fn complete_oauth_exchange(
         &landing,
         &iso,
         &oauth_candidates,
-        &code,
-        &redirect_uri,
+        code,
+        redirect_uri,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -1658,90 +1784,142 @@ async fn complete_oauth_exchange(
         let (ae, art) = coord.read_cached_local_active_hints();
         saved.to_public_dto(ae.as_deref(), art.as_deref())
     };
-
-    {
-        let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = sessions.get_mut(&session_id) {
-            rec.status = "completed".to_string();
-            rec.message = Some(format!("授权成功：已通过「{}」加密入库 {}", landing.name, dto.email));
-            rec.account = Some(dto.clone());
-            rec.cancel_token.cancel();
-        }
-    }
-    coord.bump_revision();
-    HubEventLogger::default_logger().info(
-        "ACCOUNT",
-        format!("Google OAuth 授权入库成功：{}（出口={}）", dto.email, landing.name),
-    );
-    Ok(dto)
+    Ok((dto, landing.name))
 }
 
-async fn handle_single_oauth_http_conn(
-    mut stream: tokio::net::TcpStream,
-    coord: Arc<HubCoordinator>,
-    session_id: String,
-    expected_state: String,
-) -> bool {
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf).await else {
-        return false;
+fn oauth_html_page(ok: bool, title: &str, detail: &str, auto_close: bool) -> String {
+    let icon = if ok { "✅" } else { "❌" };
+    let color = if ok { "#4ade80" } else { "#f87171" };
+    let script = if auto_close {
+        "<script>setTimeout(function(){window.close();},1800);</script>"
+    } else {
+        ""
     };
-    let req_line = String::from_utf8_lossy(&buf[..n])
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let path_q = req_line.split_whitespace().nth(1).unwrap_or("");
-    if !path_q.starts_with("/oauth-callback") {
-        let _ = stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
-            .await;
-        return false;
-    }
-
-    let full_url = format!("http://localhost{path_q}");
-    let (ok, html_body) = match parse_manual_oauth_callback(&full_url) {
-        Ok((code, state)) => {
-            if state.as_deref() != Some(expected_state.as_str()) {
-                (
-                    false,
-                    "<h2>CSRF State 校验失败</h2><p>请返回 Agent Proxy Hub 重新发起授权。</p>"
-                        .to_string(),
-                )
-            } else {
-                match complete_oauth_exchange(coord, session_id, code, state).await {
-                    Ok(acct) => (
-                        true,
-                        format!(
-                            "<h2>授权成功</h2><p>账号 <b>{}</b> 已通过独立专线安全加密入库，可关闭此标签页返回 Agent Proxy Hub。</p>",
-                            acct.email
-                        ),
-                    ),
-                    Err(e) => (
-                        false,
-                        format!("<h2>换取 Token 失败</h2><p>{e}</p>"),
-                    ),
-                }
-            }
-        }
-        Err(e) => (false, format!("<h2>授权未完成</h2><p>{e}</p>")),
-    };
-
     let html = format!(
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>Agent Proxy Hub OAuth</title>\
-         <style>body{{font-family:system-ui,sans-serif;background:#14192D;color:#F1F4FA;display:grid;place-items:center;min-height:100vh;margin:0;}}\
-         .box{{background:#1C233D;border:1px solid rgba(108,120,255,.35);border-radius:14px;padding:28px 34px;max-width:460px;text-align:center;}}</style></head>\
-         <body><div class='box'>{html_body}</div></body></html>"
+         <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0d1117;color:#f1f4fa;display:grid;place-items:center;min-height:100vh;margin:0;}}\
+         .box{{background:#161b22;border:1px solid rgba(108,120,255,.35);border-radius:14px;padding:28px 34px;max-width:460px;text-align:center;line-height:1.6;}}\
+         h2{{color:{color};margin:0 0 10px;font-size:20px;}}p{{margin:0;color:#cbd5e1;font-size:14px;}}</style></head>\
+         <body><div class='box'><h2>{icon} {title}</h2><p>{detail}</p>{script}</div></body></html>"
     );
-    let resp = format!(
-        "HTTP/1.1 {} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+    format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         if ok { 200 } else { 400 },
+        if ok { "OK" } else { "Bad Request" },
         html.len(),
         html
-    );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.flush().await;
-    true
+    )
+}
+
+async fn read_oauth_http_request(stream: &mut tokio::net::TcpStream) -> Result<Option<String>, String> {
+    let mut buffer = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    loop {
+        let n = tokio::time::timeout(OAUTH_REQUEST_READ_TIMEOUT, stream.read(&mut chunk))
+            .await
+            .map_err(|_| "读取 OAuth 回调请求超时".to_string())?
+            .map_err(|e| format!("读取 OAuth 回调请求失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..n]);
+        if buffer.windows(4).any(|w| w == b"\r\n\r\n") || buffer.len() >= OAUTH_MAX_HTTP_REQUEST_BYTES {
+            break;
+        }
+    }
+    if buffer.is_empty() {
+        // 浏览器 speculative preconnect 空连接，直接忽略继续监听
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&buffer).into_owned()))
+}
+
+/// 处理单条环回连接（对标 cockpit-tools oauth_server.rs）：
+/// - 空连接 / OPTIONS / 非回调路径（如 /favicon.ico）返回 None 继续监听
+/// - 校验通过后**立即**向浏览器返回成功页并关闭连接，避免浏览器等待换码超时挂起
+async fn handle_single_oauth_http_conn(
+    mut stream: tokio::net::TcpStream,
+    port: u16,
+    expected_state: &str,
+) -> Option<Result<(String, Option<String>), String>> {
+    let raw_req = match read_oauth_http_request(&mut stream).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return None,
+        Err(err) => {
+            let resp = oauth_html_page(false, "回调读取失败", "请返回 Agent Proxy Hub 重试。", false);
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            return Some(Err(err));
+        }
+    };
+
+    let req_line = raw_req.lines().next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        let resp = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
+        return None;
+    }
+
+    let full_url = if target.starts_with("http://") || target.starts_with("https://") {
+        target.to_string()
+    } else {
+        format!("http://localhost:{port}{target}")
+    };
+    let parsed_path = url::Url::parse(&full_url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_default();
+    if parsed_path != OAUTH_CALLBACK_PATH {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
+            .await;
+        let _ = stream.flush().await;
+        return None;
+    }
+
+    match parse_manual_oauth_callback(&full_url) {
+        Ok((code, state)) => {
+            if state.as_deref() != Some(expected_state) {
+                let resp = oauth_html_page(
+                    false,
+                    "CSRF State 校验失败",
+                    "授权状态不匹配，请返回 Agent Proxy Hub 重新发起授权。",
+                    false,
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                return Some(Err("CSRF state 校验失败，请重新发起授权".to_string()));
+            }
+            let resp = oauth_html_page(
+                true,
+                "授权回调已接收",
+                "您可以关闭此窗口返回 Agent Proxy Hub，应用正在经由专属线路完成加密入库。",
+                true,
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            Some(Ok((code, state)))
+        }
+        Err(e) => {
+            let resp = oauth_html_page(false, "授权未完成", &e, false);
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            Some(Err(e))
+        }
+    }
+}
+
+async fn accept_optional_listener(
+    listener: &Option<TcpListener>,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
 }
 
 pub async fn api_oauth_start(
@@ -1753,10 +1931,12 @@ pub async fn api_oauth_start(
         Err(e) => return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string()),
     };
 
-    let (v4_listener, v6_listener, _port, redirect_uri) = match bind_oauth_dual_stack_loopback().await {
+    let listeners = match bind_oauth_dual_stack_loopback().await {
         Ok(b) => b,
         Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let redirect_uri = listeners.redirect_uri.clone();
+    let listen_port = listeners.port;
 
     let session_id = format!("oauth_{}", new_short_hex(12));
     // 32 字节（64 位十六进制）高熵随机 CSRF state
@@ -1766,10 +1946,24 @@ pub async fn api_oauth_start(
         Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
+    let browser_err = if req.open_browser.unwrap_or(false) {
+        open_url_in_default_browser(&auth_url).err()
+    } else {
+        None
+    };
+    let initial_msg = if let Some(ref e) = browser_err {
+        format!("自动唤起浏览器失败（{e}），请点击「复制授权链接」手动在浏览器打开。")
+    } else if req.open_browser.unwrap_or(false) {
+        "已唤起默认浏览器，等待 Google 回调中（10 分钟内有效）...".to_string()
+    } else {
+        "本地一次性环回监听已就绪（10 分钟内有效），请打开或复制授权链接。".to_string()
+    };
+
     let cancel_token = CancellationToken::new();
     let rec = OAuthSessionRecord {
         session_id: session_id.clone(),
         state_token: state_token.clone(),
+        oauth_client_id: oauth_cfg.client_id.clone(),
         redirect_uri: redirect_uri.clone(),
         auth_url: auth_url.clone(),
         bound_node_id: req
@@ -1785,7 +1979,7 @@ pub async fn api_oauth_start(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         status: "pending".to_string(),
-        message: Some("等待浏览器完成 Google 授权回调（5 分钟内有效）...".to_string()),
+        message: Some(initial_msg.clone()),
         account: None,
         cancel_token: cancel_token.clone(),
         created_at: Instant::now(),
@@ -1793,65 +1987,68 @@ pub async fn api_oauth_start(
 
     {
         let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // 清理 10 分钟以上旧会话防内存累积
-        sessions.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(600));
+        // 自动取消之前的 pending 会话，释放旧监听端口并防止重复发起导致的 state 错配
+        for prev in sessions.values_mut() {
+            if prev.status == "pending" {
+                prev.status = "cancelled".to_string();
+                prev.message = Some("已被新的 OAuth 授权会话替代".to_string());
+                prev.cancel_token.cancel();
+            }
+        }
+        // 清理 15 分钟以上旧会话防内存累积
+        sessions.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(900));
         sessions.insert(session_id.clone(), rec);
     }
 
-    // 启动后台双栈监听任务（5 分钟自动超时回收）
+    // 启动后台双栈监听任务（10 分钟自动超时回收，收到回调立即响应浏览器再异步换码）
     let bg_coord = Arc::clone(&coord);
     let bg_sid = session_id.clone();
     let bg_state = state_token.clone();
     let bg_ct = cancel_token.clone();
     tokio::spawn(async move {
-        let timeout = tokio::time::sleep(Duration::from_secs(300));
+        let timeout = tokio::time::sleep(OAUTH_FLOW_WAIT_TIMEOUT);
         tokio::pin!(timeout);
         loop {
             let accepted = tokio::select! {
                 _ = bg_ct.cancelled() => break,
                 _ = bg_coord.shutdown_token.cancelled() => break,
                 _ = &mut timeout => {
-                    let mut sessions = bg_coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(s) = sessions.get_mut(&bg_sid) {
-                        if s.status == "pending" {
-                            s.status = "error".to_string();
-                            s.message = Some("OAuth 授权监听已超时（5 分钟），请重新发起".to_string());
-                        }
-                    }
+                    mark_oauth_session_error(&bg_coord, &bg_sid, "OAuth 授权监听已超时（10 分钟），请重新发起");
                     break;
                 }
-                res = v4_listener.accept() => res.ok().map(|(s, _)| s),
-                res = async {
-                    match v6_listener.as_ref() {
-                        Some(l) => l.accept().await.ok().map(|(s, _)| s),
-                        None => std::future::pending().await,
-                    }
-                } => res,
+                res = accept_optional_listener(&listeners.ipv4) => res.ok().map(|(s, _)| s),
+                res = accept_optional_listener(&listeners.ipv6) => res.ok().map(|(s, _)| s),
             };
             if let Some(stream) = accepted {
-                if handle_single_oauth_http_conn(
-                    stream,
-                    Arc::clone(&bg_coord),
-                    bg_sid.clone(),
-                    bg_state.clone(),
-                )
-                .await
+                if let Some(outcome) =
+                    handle_single_oauth_http_conn(stream, listen_port, &bg_state).await
                 {
+                    match outcome {
+                        Ok((code, state)) => {
+                            let _ = complete_oauth_exchange(
+                                Arc::clone(&bg_coord),
+                                bg_sid.clone(),
+                                code,
+                                state,
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            mark_oauth_session_error(&bg_coord, &bg_sid, &e);
+                        }
+                    }
                     break;
                 }
             }
         }
     });
 
-    if req.open_browser.unwrap_or(false) {
-        let _ = open_url_in_default_browser(&auth_url);
-    }
-
     ok_json(json!({
         "sessionId": session_id,
         "authUrl": auth_url,
         "redirectUri": redirect_uri,
         "status": "pending",
+        "message": initial_msg,
     }))
 }
 
