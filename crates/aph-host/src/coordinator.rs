@@ -95,6 +95,7 @@ pub struct HubCoordinator {
     pub manual_verify_running: AtomicI32,
     pub sub_refresh_gate: Semaphore,
     pub switch_lock: tokio::sync::Mutex<()>,
+    account_refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub oauth_sessions: Mutex<HashMap<String, OAuthSessionRecord>>,
     pub oauth_endpoint_override: Mutex<Option<(String, String)>>,
     pub shutdown_token: CancellationToken,
@@ -197,6 +198,7 @@ impl HubCoordinator {
             manual_verify_running: AtomicI32::new(0),
             sub_refresh_gate: Semaphore::new(1),
             switch_lock: tokio::sync::Mutex::new(()),
+            account_refresh_locks: Mutex::new(HashMap::new()),
             oauth_sessions: Mutex::new(HashMap::new()),
             oauth_endpoint_override: Mutex::new(None),
             shutdown_token: CancellationToken::new(),
@@ -214,6 +216,21 @@ impl HubCoordinator {
 
     pub fn current_revision(&self) -> i64 {
         self.state_revision.load(Ordering::SeqCst)
+    }
+
+    /// 获取单账号异步刷新互斥锁，防止后台定时巡检、手动检活与切号前续期并发触发 RT 轮换撞车
+    pub fn account_refresh_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .account_refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            map.entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// 启动全部后台守护循环（5s 用量同步、1s 速率采样、60s 配额刷新、15m 自动订阅刷新、自动线路巡检）
@@ -529,6 +546,41 @@ impl HubCoordinator {
                     .ok()
                     .flatten()
             }
+            aph_apps::PLATFORM_CURSOR => {
+                aph_apps::read_local_cursor_credential(self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
+            aph_apps::PLATFORM_COPILOT => {
+                aph_apps::read_local_copilot_credential(self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
+            aph_apps::PLATFORM_KIRO => {
+                aph_apps::read_local_kiro_credential(self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
+            aph_apps::PLATFORM_WINDSURF => {
+                aph_apps::read_local_windsurf_credential(self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
+            aph_apps::PLATFORM_ZED => {
+                aph_apps::read_local_zed_credential(self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
+            aph_apps::PLATFORM_TRAE => {
+                aph_apps::read_local_trae_credential(None, self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
+            aph_apps::PLATFORM_CODEBUDDY => {
+                aph_apps::read_local_codebuddy_credential(None, self.custom_user_home.as_deref())
+                    .ok()
+                    .flatten()
+            }
             _ => None,
         };
         if let Ok(mut guard) = self.multi_cred_cache.lock() {
@@ -537,13 +589,14 @@ impl HubCoordinator {
         val
     }
 
-    /// 构造指定平台的账号池摘要（同时兼容 Antigravity / Codex / Claude Code / Gemini CLI）
+    /// 构造指定平台的账号池摘要（覆盖全部 Phase 1 + Phase 2 平台）
     pub fn build_platform_pool_summary(
         &self,
         d: &HubStateDocument,
         platform: &str,
     ) -> PlatformPoolSummaryDto {
         let norm = aph_apps::normalize_platform_id(platform).unwrap_or(aph_apps::PLATFORM_ANTIGRAVITY);
+        let cooldown_remaining_secs = crate::multi_accounts_api::platform_rate_limit_cooldown_secs(norm);
         if norm == aph_apps::PLATFORM_ANTIGRAVITY {
             let agy = self.build_account_pool_summary(d);
             let active_mode = agy
@@ -560,11 +613,17 @@ impl HubCoordinator {
                 active_email: agy.active_email.clone(),
                 active_auth_mode: active_mode,
                 local_detected: agy.active_email.is_some(),
+                cooldown_remaining_secs,
                 accounts: agy.accounts,
             };
         }
 
-        let local = self.read_cached_platform_local_cred(norm);
+        let is_cli_api_pool = aph_apps::is_generic_cli_api_key_platform(norm);
+        let local = if is_cli_api_pool {
+            None
+        } else {
+            self.read_cached_platform_local_cred(norm)
+        };
         let active_email_hint = local.as_ref().map(|c| c.email.as_str());
         let active_rt_hint = local.as_ref().and_then(|c| c.refresh_token.as_deref());
         let active_api_key_hint = local.as_ref().and_then(|c| c.api_key.as_deref());
@@ -572,7 +631,16 @@ impl HubCoordinator {
             .accounts
             .iter()
             .filter(|a| aph_apps::normalize_platform_id(&a.platform) == Some(norm))
-            .map(|a| a.to_public_dto_ext(active_email_hint, active_rt_hint, active_api_key_hint))
+            .map(|a| {
+                let mut dto = a.to_public_dto_ext(active_email_hint, active_rt_hint, active_api_key_hint);
+                if is_cli_api_pool {
+                    dto.is_active = a
+                        .provider_meta
+                        .get("active_profile")
+                        .is_some_and(|v| v == "true");
+                }
+                dto
+            })
             .collect();
         let active_acct = accounts.iter().find(|a| a.is_active);
         PlatformPoolSummaryDto {
@@ -587,9 +655,38 @@ impl HubCoordinator {
             active_auth_mode: active_acct
                 .map(|a| a.auth_mode.clone())
                 .or_else(|| local.as_ref().map(|c| c.auth_mode.clone())),
-            local_detected: local.is_some(),
+            local_detected: local.is_some() || (is_cli_api_pool && active_acct.is_some()),
+            cooldown_remaining_secs,
             accounts,
         }
+    }
+
+    /// 查找指定 CLI 席位当前激活的 Phase 4 API Key 档案并构造安全终端注入环境变量 + 脱敏横幅
+    pub fn resolve_active_cli_profile_env(
+        &self,
+        seat_id: &str,
+    ) -> Option<(std::collections::BTreeMap<String, String>, String)> {
+        let base_seat = seat_id.split(":inst:").next().unwrap_or(seat_id);
+        let platform = aph_apps::normalize_platform_id(base_seat)?;
+        if !aph_apps::is_generic_cli_api_key_platform(platform) {
+            return None;
+        }
+        let d = self.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let active = d
+            .accounts
+            .iter()
+            .find(|a| {
+                aph_apps::normalize_platform_id(&a.platform) == Some(platform)
+                    && a.provider_meta
+                        .get("active_profile")
+                        .is_some_and(|v| v == "true")
+            })
+            .or_else(|| {
+                d.accounts
+                    .iter()
+                    .find(|a| aph_apps::normalize_platform_id(&a.platform) == Some(platform))
+            })?;
+        aph_apps::build_cli_profile_env_vars(platform, active)
     }
 
     pub fn build_all_platform_pools(&self, d: &HubStateDocument) -> Vec<PlatformPoolSummaryDto> {

@@ -4,6 +4,9 @@ pub mod agy_accounts;
 pub mod instances;
 pub mod jsonc;
 pub mod multi_accounts;
+pub mod phase2_accounts;
+pub mod phase3_accounts;
+pub mod phase4_accounts;
 pub mod takeover;
 
 pub use agy_accounts::{
@@ -29,7 +32,8 @@ pub use jsonc::{
 pub use multi_accounts::{
     build_claude_oauth_authorize_url, build_codex_oauth_authorize_url, decode_jwt_payload_unverified,
     exchange_claude_auth_code, exchange_codex_auth_code, extract_codex_jwt_claims,
-    fetch_claude_plan_and_quota, fetch_codex_plan_and_quota, generate_pkce_pair,
+    fetch_claude_plan_and_quota, fetch_claude_plan_and_quota_checked, fetch_codex_plan_and_quota,
+    fetch_codex_plan_and_quota_checked, generate_pkce_pair,
     list_phase1_platform_capabilities, normalize_platform_id, parse_claude_usage_quota_snapshot,
     parse_codex_wham_quota_snapshot, parse_platform_import_batch, platform_display_name,
     platform_primary_seat_id, poll_codex_device_auth, prepare_isolated_gemini_cli_home,
@@ -38,7 +42,51 @@ pub use multi_accounts::{
     write_local_claude_credential, write_local_codex_credential, write_local_gemini_cli_credential,
     CodexDeviceAuthStart, CodexDevicePollOutcome, LocalPlatformCredential, PlatformCapabilitiesDto,
     PlatformImportItem, CODEX_DEVICE_REDIRECT_URI, CODEX_OAUTH_CALLBACK_PORT, PHASE1_PLATFORMS,
-    PLATFORM_ANTIGRAVITY, PLATFORM_CLAUDE, PLATFORM_CODEX, PLATFORM_GEMINI_CLI,
+    PLATFORM_ANTIGRAVITY, PLATFORM_CLAUDE, PLATFORM_CODEBUDDY, PLATFORM_CODEX, PLATFORM_COPILOT,
+    PLATFORM_CURSOR, PLATFORM_GEMINI_CLI, PLATFORM_KIRO, PLATFORM_TRAE, PLATFORM_WINDSURF,
+    PLATFORM_ZED,
+};
+pub use phase2_accounts::{
+    fetch_copilot_user_and_quota, fetch_cursor_plan_and_quota, fetch_kiro_plan_and_quota,
+    generate_uuid_v4, is_valid_kiro_client_id_hash, normalize_kiro_region,
+    parse_copilot_internal_user_quota, parse_cursor_dashboard_quota,
+    parse_cursor_legacy_usage_quota, parse_kiro_usage_limits_json, poll_copilot_device_auth,
+    poll_cursor_deep_control_login, poll_kiro_oidc_device_token, prepare_isolated_vscode_profile,
+    read_local_copilot_credential, read_local_cursor_credential, read_local_kiro_credential,
+    refresh_kiro_access_token, register_kiro_oidc_client, resolve_cursor_vscdb_path,
+    sha1_hex_lower, start_copilot_device_auth, start_cursor_deep_control_login,
+    start_kiro_oidc_device_auth, write_local_copilot_credential, write_local_cursor_credential,
+    write_local_kiro_credential, CopilotDeviceCodeStart, CopilotDevicePollOutcome,
+    CopilotUserAndQuota, CursorDeepControlStart, CursorPollOutcome, KiroDevicePollOutcome,
+    KiroOidcClientRegistration, KiroOidcDeviceAuthStart, KiroQuotaParseResult,
+    COPILOT_DEVICE_CLIENT_ID, CURSOR_STALE_AUTH_KEYS, KIRO_BUILDER_ID_START_URL,
+    KIRO_DEFAULT_REGION,
+};
+pub use phase3_accounts::{
+    build_windsurf_oauth_authorize_url, build_zed_native_signin_url, decrypt_zed_access_token,
+    exchange_trae_oauth_code_over_node, fetch_codebuddy_user_and_quota, fetch_trae_user_and_quota,
+    fetch_windsurf_plan_and_quota, fetch_zed_user_and_quota, generate_zed_rsa_keypair,
+    is_allowed_https_host_suffix, normalize_codebuddy_region, normalize_trae_region,
+    parse_codebuddy_quota_snapshot, parse_trae_quota_snapshot, parse_windsurf_oauth_callback,
+    parse_windsurf_quota_snapshot, parse_zed_oauth_callback, parse_zed_user_and_quota,
+    poll_codebuddy_state_token, read_local_codebuddy_credential, read_local_trae_credential,
+    read_local_windsurf_credential, read_local_zed_credential, refresh_codebuddy_access_token,
+    register_windsurf_user_over_node, resolve_codebuddy_cli_auth_path, resolve_codebuddy_origin,
+    resolve_codebuddy_vscdb_path, resolve_trae_api_origin, resolve_trae_storage_path,
+    resolve_windsurf_vscdb_path, start_codebuddy_state_login, start_trae_oauth_over_node,
+    write_local_codebuddy_credential, write_local_trae_credential,
+    write_local_windsurf_credential, write_local_zed_credential, CodeBuddyPollOutcome,
+    CodeBuddyStateSession, CodeBuddyTokenBundle, TraeTokenBundle, WindsurfRegisteredUser,
+    ZedRsaKeyPair, CODEBUDDY_ALLOWED_HOSTS, CODEBUDDY_CN_ORIGIN, CODEBUDDY_INTL_ORIGIN,
+    TRAE_ALLOWED_HOSTS, TRAE_CN_API_ORIGIN, TRAE_INTL_API_ORIGIN, WINDSURF_ALLOWED_HOSTS,
+    WINDSURF_DEFAULT_API_SERVER_URL, ZED_CLOUD_BASE_URL,
+};
+pub use phase4_accounts::{
+    build_cli_profile_env_vars, capture_local_cli_env_credential, escape_pwsh_single_safe,
+    find_cli_api_key_spec, is_generic_cli_api_key_platform, is_safe_env_var_name, mask_secret_tail,
+    write_ephemeral_pwsh_env_script, CliApiKeyPlatformSpec, CLI_API_KEY_PLATFORMS,
+    PLATFORM_DEEPSEEK_HARNESS, PLATFORM_GROK_BUILD, PLATFORM_HERMES, PLATFORM_KIMI_CODE,
+    PLATFORM_MINIMAX_CODE, PLATFORM_OH_MY_PI, PLATFORM_OPENCLAW, PLATFORM_OPENCODE, PLATFORM_PI,
 };
 pub use takeover::{
     build_effective_no_proxy, build_windows_interactive_shell_args, is_bundled_desktop_codex_path,

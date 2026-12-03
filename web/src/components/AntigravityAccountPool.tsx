@@ -11,7 +11,7 @@ import {
 } from '../api';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { TierBadge } from './TierBadge';
-import { maskEmail, maskIp } from '../privacy';
+import { maskEmail, maskIp, maskSensitiveText } from '../privacy';
 
 interface Props {
   data: OverviewResponse;
@@ -201,12 +201,31 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   }, [rtOpen, rtText]);
 
   // 展开凭据抽屉时的 1s TOTP 倒计时（归零自动静默续刷验证码）
+  const vaultReqSeqRef = useRef(0);
+  const openVaultIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    openVaultIdRef.current = openVaultId;
+  }, [openVaultId]);
+
+  useEffect(() => {
+    return () => {
+      if (autoHideTimerRef.current !== null) {
+        window.clearTimeout(autoHideTimerRef.current);
+        autoHideTimerRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!openVaultId || !vaultSecrets?.totpCode) return;
+    const targetId = openVaultId;
     const timer = window.setInterval(() => {
       setTotpRemain(prev => {
         if (prev <= 1) {
-          void api.queryAgyAccountSecrets(openVaultId).then(fresh => {
+          const seq = ++vaultReqSeqRef.current;
+          void api.queryAgyAccountSecrets(targetId).then(fresh => {
+            if (vaultReqSeqRef.current !== seq || openVaultIdRef.current !== targetId) return;
             setVaultSecrets(fresh);
             setTotpRemain(fresh.totpRemainingSec ?? 30);
           }).catch(() => {});
@@ -221,42 +240,58 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   // OAuth 轮询状态
   useEffect(() => {
     if (!oauthOpen || !oauthSessionId) return;
+    let inFlight = false;
+    let settled = false;
     const timer = window.setInterval(async () => {
+      if (inFlight || settled) return;
+      inFlight = true;
       try {
         const st = await api.getAgyOAuthStatus(oauthSessionId);
-        if (st.message) setOauthStatusText(st.message);
+        if (settled) return;
+        if (st.message) setOauthStatusText(maskSensitiveText(st.message, privacyMode));
         if (st.status === 'exchanging') {
           setOauthStatusTone('exchanging');
         } else if (st.status === 'completed') {
+          settled = true;
           setOauthSessionId(null);
           setOauthAuthUrl('');
           setOauthRedirectUri('');
           setOauthStatusTone('idle');
           setOauthOpen(false);
           await onReload();
-          onToast(st.message ?? `Google OAuth 授权入库成功：${st.account?.email ?? ''}`);
+          onToast(maskSensitiveText(st.message ?? `Google OAuth 授权入库成功：${st.account?.email ?? ''}`, privacyMode));
         } else if (st.status === 'error') {
+          settled = true;
           setOauthStatusTone('error');
           setOauthSessionId(null);
-          if (st.message) onToast(st.message);
+          if (st.message) onToast(maskSensitiveText(st.message, privacyMode));
         } else if (st.status === 'cancelled') {
+          settled = true;
           setOauthStatusTone('idle');
           setOauthSessionId(null);
         }
       } catch {
         // 忽略瞬态轮询失败
+      } finally {
+        inFlight = false;
       }
     }, 1200);
-    return () => window.clearInterval(timer);
-  }, [oauthOpen, oauthSessionId, onReload, onToast]);
+    return () => {
+      settled = true;
+      window.clearInterval(timer);
+    };
+  }, [oauthOpen, oauthSessionId, onReload, onToast, privacyMode]);
 
   function closeVaultDrawer() {
+    vaultReqSeqRef.current++;
+    openVaultIdRef.current = null;
     if (autoHideTimerRef.current !== null) {
       window.clearTimeout(autoHideTimerRef.current);
       autoHideTimerRef.current = null;
     }
     setOpenVaultId(null);
     setVaultSecrets(null);
+    setLoadingVault(false);
     setRevealPassword(false);
     setRevealTotpSecret(false);
     setTotpRemain(0);
@@ -268,20 +303,26 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       return;
     }
     closeVaultDrawer();
+    const seq = ++vaultReqSeqRef.current;
+    openVaultIdRef.current = acct.id;
     setOpenVaultId(acct.id);
     setLoadingVault(true);
     try {
       const secrets = await api.queryAgyAccountSecrets(acct.id);
+      if (vaultReqSeqRef.current !== seq || openVaultIdRef.current !== acct.id) return;
       setVaultSecrets(secrets);
       setTotpRemain(secrets.totpRemainingSec ?? 0);
       autoHideTimerRef.current = window.setTimeout(() => {
         closeVaultDrawer();
       }, 30000);
     } catch (err) {
+      if (vaultReqSeqRef.current !== seq) return;
       closeVaultDrawer();
       onToast(err instanceof Error ? err.message : '读取加密凭据失败');
     } finally {
-      setLoadingVault(false);
+      if (vaultReqSeqRef.current === seq) {
+        setLoadingVault(false);
+      }
     }
   }
 
@@ -897,7 +938,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
                     {isVaultOpen && (
                       <div className="acc-vault-panel">
-                        {loadingVault || !vaultSecrets ? (
+                        {loadingVault || !vaultSecrets || vaultSecrets.id !== acct.id ? (
                           <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>正在从本地保险库按需解密...</div>
                         ) : (
                           <>

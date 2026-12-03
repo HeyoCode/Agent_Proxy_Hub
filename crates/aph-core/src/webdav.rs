@@ -150,6 +150,111 @@ impl WebDavSyncService {
             .map_err(|e| WebDavError::InvalidData(format!("序列化加密信封失败: {e}")))
     }
 
+    /// 合并远端 WebDAV 拉取的账号池与本机账号池：
+    /// 以远端列表为权威基线（支持跨设备增删同步），但对同一账号对比 Token 新鲜度
+    /// （`expiry_timestamp` / `last_refreshed_at`），若本机刚完成 RT 轮换更新则保留本机较新凭据，
+    /// 防止多设备同步时旧设备备份回滚新 Refresh Token 引发重放吊销。
+    pub fn merge_accounts_prefer_fresher_tokens(
+        local: &[crate::models::ManagedAccount],
+        remote: &[crate::models::ManagedAccount],
+    ) -> Vec<crate::models::ManagedAccount> {
+        let is_placeholder = |email: &str| {
+            let e = email.trim().to_ascii_lowercase();
+            e.is_empty() || e.ends_with(".local")
+        };
+        let freshness_tuple = |a: &crate::models::ManagedAccount| -> (i64, i64, i64) {
+            let ref_ts = a.last_refreshed_at.map(|t| t.timestamp()).unwrap_or(0);
+            let sw_ts = a.last_switched_at.map(|t| t.timestamp()).unwrap_or(0);
+            (a.expiry_timestamp, ref_ts, sw_ts)
+        };
+
+        let mut merged = Vec::with_capacity(remote.len());
+        for rem in remote {
+            let mut out = rem.clone();
+            if !rem.auth_mode.eq_ignore_ascii_case("api_key") {
+                let matched_local = local.iter().find(|loc| {
+                    if loc.id == rem.id {
+                        return true;
+                    }
+                    if !loc.platform.eq_ignore_ascii_case(&rem.platform)
+                        || loc.auth_mode.eq_ignore_ascii_case("api_key")
+                    {
+                        return false;
+                    }
+                    let same_region = loc
+                        .provider_meta
+                        .get("region_edition")
+                        .map(|s| s.to_ascii_lowercase())
+                        == rem
+                            .provider_meta
+                            .get("region_edition")
+                            .map(|s| s.to_ascii_lowercase());
+                    same_region
+                        && !is_placeholder(&loc.email)
+                        && !is_placeholder(&rem.email)
+                        && loc.email.eq_ignore_ascii_case(&rem.email)
+                });
+
+                if let Some(loc) = matched_local {
+                    let loc_has_tok = loc
+                        .refresh_token
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || loc
+                            .access_token
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                    let loc_fresher = loc_has_tok
+                        && !loc.status.eq_ignore_ascii_case("revoked")
+                        && !rem.status.eq_ignore_ascii_case("banned")
+                        && {
+                            let (l_exp, l_ref, _) = freshness_tuple(loc);
+                            let (r_exp, r_ref, _) = freshness_tuple(rem);
+                            l_exp > r_exp + 30
+                                || (l_exp >= r_exp && l_ref > r_ref + 30)
+                        };
+                    if loc_fresher {
+                        if loc.refresh_token.is_some() {
+                            out.refresh_token = loc.refresh_token.clone();
+                        }
+                        if loc.access_token.is_some() {
+                            out.access_token = loc.access_token.clone();
+                        }
+                        if loc.id_token.is_some() {
+                            out.id_token = loc.id_token.clone();
+                        }
+                        if loc.expiry_timestamp > 0 {
+                            out.expiry_timestamp = loc.expiry_timestamp;
+                        }
+                        if loc.last_refreshed_at > out.last_refreshed_at {
+                            out.last_refreshed_at = loc.last_refreshed_at;
+                        }
+                        if let Some(ref lq) = loc.quota {
+                            let lq_ts = lq.fetched_at.map(|t| t.timestamp()).unwrap_or(0);
+                            let rq_ts = out
+                                .quota
+                                .as_ref()
+                                .and_then(|q| q.fetched_at)
+                                .map(|t| t.timestamp())
+                                .unwrap_or(0);
+                            if lq_ts >= rq_ts {
+                                out.quota = Some(lq.clone());
+                            }
+                        }
+                        if out.status.eq_ignore_ascii_case("revoked")
+                            && loc.status.eq_ignore_ascii_case("valid")
+                        {
+                            out.status = "valid".to_string();
+                            out.last_error = None;
+                        }
+                    }
+                }
+            }
+            merged.push(out);
+        }
+        merged
+    }
+
     /// 解密 v2 信封 JSON
     pub fn decrypt_document(
         encrypted_payload: &str,

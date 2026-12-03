@@ -249,7 +249,7 @@ async fn multi_platform_codex_claude_gemini_accounts_end_to_end() {
     let base = srv.base_url();
     let client = reqwest::Client::builder().no_proxy().build().expect("http");
 
-    // 1. 列出 Phase 1 全部 4 个平台能力
+    // 1. 列出全部 20 个平台能力（Phase 1-3 11 平台 + Phase 4 9 款通用 CLI，覆盖全部 22 款席位）
     let plats: Value = client
         .get(format!("{base}/api/accounts/platforms"))
         .send()
@@ -258,7 +258,7 @@ async fn multi_platform_codex_claude_gemini_accounts_end_to_end() {
         .json()
         .await
         .expect("platforms json");
-    assert_eq!(plats["platforms"].as_array().map(Vec::len), Some(4));
+    assert_eq!(plats["platforms"].as_array().map(Vec::len), Some(20));
 
     // 2. 捕获本机 Codex 账号
     let cap_codex: Value = client
@@ -343,7 +343,1094 @@ async fn multi_platform_codex_claude_gemini_accounts_end_to_end() {
         .await
         .expect("overview json");
     let pools = overview["platformPools"].as_array().expect("platformPools");
-    assert_eq!(pools.len(), 4);
+    assert_eq!(pools.len(), 20);
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn phase2_cursor_copilot_kiro_and_claude_anti_overwrite_end_to_end() {
+    use aph_apps::{
+        read_local_copilot_credential, read_local_cursor_credential, read_local_kiro_credential,
+        resolve_cursor_vscdb_path, sha1_hex_lower, write_local_copilot_credential,
+        write_local_cursor_credential, write_local_kiro_credential, KIRO_BUILDER_ID_START_URL,
+    };
+    use aph_host::multi_accounts_api::{
+        clear_platform_rate_limit, platform_rate_limit_cooldown_secs,
+        record_platform_rate_limit_429,
+    };
+    use std::collections::BTreeMap;
+
+    let tmp_hub = tempfile::tempdir().expect("hub dir");
+    let tmp_home = tempfile::tempdir().expect("home dir");
+    let home = tmp_home.path();
+
+    // 1. 预置隔离临时主目录中的 Cursor state.vscdb（含旧缓存键）、Copilot hosts.json、Kiro SSO cache 与 Claude .credentials.json
+    let cursor_db = resolve_cursor_vscdb_path(Some(home)).expect("cursor db path");
+    std::fs::create_dir_all(cursor_db.parent().unwrap()).expect("cursor db dir");
+    {
+        let conn = rusqlite::Connection::open(&cursor_db).expect("create cursor db");
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+            [],
+        )
+        .expect("create ItemTable");
+        conn.execute(
+            "INSERT INTO ItemTable (key, value) VALUES ('cursorAuth/stripeSubscriptionStatus', 'trialing')",
+            [],
+        )
+        .expect("seed stale key");
+    }
+    write_local_cursor_credential(
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhdXRoMHx1c2VyXzAxIn0.sig",
+        Some("rt_cursor_local_01"),
+        "cursor.local@example.com",
+        Some("auth0|user_01"),
+        Some("pro"),
+        Some(home),
+    )
+    .expect("seed cursor vscdb");
+
+    write_local_copilot_credential("octocat-local", "gho_local_copilot_token_01", Some(home))
+        .expect("seed copilot hosts");
+
+    let mut kiro_meta = BTreeMap::new();
+    kiro_meta.insert("auth_method".to_string(), "IdC".to_string());
+    kiro_meta.insert("idc_region".to_string(), "us-east-1".to_string());
+    kiro_meta.insert("start_url".to_string(), KIRO_BUILDER_ID_START_URL.to_string());
+    kiro_meta.insert(
+        "profile_arn".to_string(),
+        "arn:aws:codewhisperer:us-east-1:123456789012:profile/demo".to_string(),
+    );
+    write_local_kiro_credential(
+        "at_kiro_local_01",
+        Some("rt_kiro_local_01"),
+        1_893_456_000,
+        &kiro_meta,
+        Some("oidc_client_id_01"),
+        Some("oidc_client_secret_super_secret"),
+        Some(home),
+    )
+    .expect("seed kiro sso cache");
+
+    // 预置一个较新的 Claude 本地凭据（expiresAt = 2035 年）与 ~/.claude.json 邮箱信息
+    std::fs::create_dir_all(home.join(".claude")).expect("claude dir");
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"claude.guard@example.com"}}"#,
+    )
+    .expect("seed claude.json");
+    std::fs::write(
+        home.join(".claude").join(".credentials.json"),
+        serde_json::to_string(&json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-FRESH_VAULT_TOKEN",
+                "refreshToken": "sk-ant-ort01-FRESH_VAULT_RT",
+                "expiresAt": 2_051_222_400_000i64,
+                "emailAddress": "claude.guard@example.com"
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("seed fresh claude cred");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(home.to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+
+    // 2. Cursor：本机 state.vscdb 捕获 + 导入第 2 个账号 + 切换（验证 state.vscdb 单事务清理旧键并原子替换）
+    let cap_cursor: Value = client
+        .post(format!("{base}/api/accounts/cursor/capture-local"))
+        .send()
+        .await
+        .expect("capture cursor")
+        .json()
+        .await
+        .expect("capture cursor json");
+    assert_eq!(cap_cursor["ok"], true);
+    assert_eq!(cap_cursor["account"]["platform"], "cursor");
+    assert_eq!(cap_cursor["account"]["email"], "cursor.local@example.com");
+
+    let imp_cursor: Value = client
+        .post(format!("{base}/api/accounts/cursor/import"))
+        .json(&json!({
+            "rawText": serde_json::to_string(&json!({
+                "email": "cursor.second@example.com",
+                "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhdXRoMHx1c2VyXzAyIn0.sig2",
+                "refresh_token": "rt_cursor_second_02",
+                "membership_type": "ultra"
+            })).unwrap()
+        }))
+        .send()
+        .await
+        .expect("import cursor")
+        .json()
+        .await
+        .expect("import cursor json");
+    assert_eq!(imp_cursor["importedCount"], 1);
+    let cursor_list: Value = client
+        .get(format!("{base}/api/accounts/cursor"))
+        .send()
+        .await
+        .expect("list cursor")
+        .json()
+        .await
+        .expect("list cursor json");
+    let cursor_second_id = cursor_list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["email"] == "cursor.second@example.com")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sw_cursor: Value = client
+        .post(format!("{base}/api/accounts/cursor/{cursor_second_id}/switch"))
+        .json(&json!({ "closeRunningApp": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .expect("switch cursor")
+        .json()
+        .await
+        .expect("switch cursor json");
+    assert_eq!(sw_cursor["ok"], true);
+    let cur_after = read_local_cursor_credential(Some(home))
+        .expect("cursor after switch")
+        .expect("cursor cred present");
+    assert_eq!(cur_after.email, "cursor.second@example.com");
+    assert_eq!(cur_after.refresh_token.as_deref(), Some("rt_cursor_second_02"));
+    {
+        let conn = rusqlite::Connection::open(&cursor_db).expect("open cursor db");
+        let stale_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ItemTable WHERE key = 'cursorAuth/stripeSubscriptionStatus'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query stale key");
+        assert_eq!(stale_cnt, 0, "切号单事务必须清除旧 stripeSubscriptionStatus 缓存键");
+    }
+
+    // 3. GitHub Copilot：本机 hosts.json 捕获 + 导入第 2 个账号 + 切换写入 hosts.json & apps.json
+    let cap_cp: Value = client
+        .post(format!("{base}/api/accounts/copilot/capture-local"))
+        .send()
+        .await
+        .expect("capture copilot")
+        .json()
+        .await
+        .expect("capture copilot json");
+    assert_eq!(cap_cp["ok"], true);
+    assert_eq!(cap_cp["account"]["platform"], "copilot");
+
+    let imp_cp: Value = client
+        .post(format!("{base}/api/accounts/copilot/import"))
+        .json(&json!({
+            "rawText": serde_json::to_string(&json!({
+                "login": "octocat-work",
+                "oauth_token": "gho_work_copilot_token_02"
+            })).unwrap()
+        }))
+        .send()
+        .await
+        .expect("import copilot")
+        .json()
+        .await
+        .expect("import copilot json");
+    assert_eq!(imp_cp["importedCount"], 1);
+    let cp_list: Value = client
+        .get(format!("{base}/api/accounts/copilot"))
+        .send()
+        .await
+        .expect("list copilot")
+        .json()
+        .await
+        .expect("list copilot json");
+    let cp_work_id = cp_list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["email"] == "octocat-work")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sw_cp: Value = client
+        .post(format!("{base}/api/accounts/copilot/{cp_work_id}/switch"))
+        .json(&json!({ "launchTerminal": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .expect("switch copilot")
+        .json()
+        .await
+        .expect("switch copilot json");
+    assert_eq!(sw_cp["ok"], true);
+    let cp_after = read_local_copilot_credential(Some(home))
+        .expect("copilot after switch")
+        .expect("copilot cred present");
+    assert_eq!(cp_after.access_token.as_deref(), Some("gho_work_copilot_token_02"));
+
+    // 4. Kiro：本机 SSO cache 捕获（严格脱敏校验 extra_secrets 不泄露）+ 成套切换 + 封禁态 HTTP 403 拒绝切换
+    let cap_kiro: Value = client
+        .post(format!("{base}/api/accounts/kiro/capture-local"))
+        .send()
+        .await
+        .expect("capture kiro")
+        .json()
+        .await
+        .expect("capture kiro json");
+    assert_eq!(cap_kiro["ok"], true);
+    assert_eq!(cap_kiro["account"]["platform"], "kiro");
+    assert!(!serde_json::to_string(&cap_kiro).unwrap().contains("oidc_client_secret_super_secret"));
+    let kiro_id = cap_kiro["account"]["id"].as_str().unwrap().to_string();
+
+    let sw_kiro: Value = client
+        .post(format!("{base}/api/accounts/kiro/{kiro_id}/switch"))
+        .json(&json!({ "syncSeatNode": true }))
+        .send()
+        .await
+        .expect("switch kiro")
+        .json()
+        .await
+        .expect("switch kiro json");
+    assert_eq!(sw_kiro["ok"], true);
+    let kiro_after = read_local_kiro_credential(Some(home))
+        .expect("kiro after switch")
+        .expect("kiro cred present");
+    assert_eq!(kiro_after.access_token.as_deref(), Some("at_kiro_local_01"));
+    assert_eq!(
+        kiro_after.extra_secrets.get("kiro_client_secret").map(String::as_str),
+        Some("oidc_client_secret_super_secret")
+    );
+    let hash_file = home
+        .join(".aws")
+        .join("sso")
+        .join("cache")
+        .join(format!("{}.json", sha1_hex_lower(KIRO_BUILDER_ID_START_URL)));
+    assert!(hash_file.is_file());
+
+    // 标记 Kiro 账号为 banned 后，切号必须返回 403 Forbidden
+    {
+        let mut doc = srv.coordinator.doc.lock().unwrap();
+        let acc = doc.accounts.iter_mut().find(|a| a.id == kiro_id).unwrap();
+        acc.status = "banned".to_string();
+    }
+    let banned_resp = client
+        .post(format!("{base}/api/accounts/kiro/{kiro_id}/switch"))
+        .json(&json!({ "syncSeatNode": true }))
+        .send()
+        .await
+        .expect("switch banned kiro");
+    assert_eq!(banned_resp.status().as_u16(), 403);
+
+    // 5. Phase 1 细化 #1：Claude Code expiresAt 防覆盖保护
+    // 先捕获较新（2035 年过期）的本地 .credentials.json 入库
+    let cap_claude_fresh: Value = client
+        .post(format!("{base}/api/accounts/claude/capture-local"))
+        .send()
+        .await
+        .expect("capture fresh claude")
+        .json()
+        .await
+        .expect("capture fresh claude json");
+    assert_eq!(cap_claude_fresh["ok"], true);
+    {
+        let doc = srv.coordinator.doc.lock().unwrap();
+        let acc = doc
+            .accounts
+            .iter()
+            .find(|a| a.platform == "claude" && a.email == "claude.guard@example.com")
+            .expect("claude guard account after fresh capture");
+        assert_eq!(acc.access_token.as_deref(), Some("sk-ant-oat01-FRESH_VAULT_TOKEN"));
+        assert!(acc.expiry_timestamp >= 2_051_222_400);
+    }
+
+    // 再把磁盘 .credentials.json 降级为旧版（2023 年过期）并再次捕获，绝不可覆盖金库里 2035 年的新 Token
+    std::fs::write(
+        home.join(".claude").join(".credentials.json"),
+        serde_json::to_string(&json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-STALE_LOCAL_TOKEN",
+                "refreshToken": "sk-ant-ort01-STALE_LOCAL_RT",
+                "expiresAt": 1_700_000_000_000i64,
+                "emailAddress": "claude.guard@example.com"
+            }
+        }))
+        .unwrap(),
+    )
+    .expect("overwrite stale claude cred");
+
+    let cap_claude_stale: Value = client
+        .post(format!("{base}/api/accounts/claude/capture-local"))
+        .send()
+        .await
+        .expect("capture stale claude")
+        .json()
+        .await
+        .expect("capture stale claude json");
+    assert_eq!(cap_claude_stale["ok"], true);
+    {
+        let doc = srv.coordinator.doc.lock().unwrap();
+        let acc = doc
+            .accounts
+            .iter()
+            .find(|a| a.platform == "claude" && a.email == "claude.guard@example.com")
+            .expect("claude guard account");
+        let fresh_at = acc.access_token.as_deref().unwrap_or_default();
+        assert_eq!(fresh_at, "sk-ant-oat01-FRESH_VAULT_TOKEN");
+    }
+
+    // 6. Phase 1 细化 #2：分平台 429 指数退避（10m -> 20m -> 40m -> 60m 且仅隔离单平台）
+    clear_platform_rate_limit("claude");
+    clear_platform_rate_limit("codex");
+    assert_eq!(platform_rate_limit_cooldown_secs("claude"), 0);
+    assert_eq!(record_platform_rate_limit_429("claude"), 10);
+    assert_eq!(record_platform_rate_limit_429("claude"), 20);
+    assert_eq!(record_platform_rate_limit_429("claude"), 40);
+    assert_eq!(record_platform_rate_limit_429("claude"), 60);
+    assert_eq!(record_platform_rate_limit_429("claude"), 60);
+    assert!(platform_rate_limit_cooldown_secs("claude") > 3500);
+    assert_eq!(platform_rate_limit_cooldown_secs("codex"), 0);
+    clear_platform_rate_limit("claude");
+    assert_eq!(platform_rate_limit_cooldown_secs("claude"), 0);
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn phase3_windsurf_zed_trae_codebuddy_end_to_end() {
+    use aph_apps::{
+        read_local_codebuddy_credential, read_local_trae_credential,
+        read_local_windsurf_credential, read_local_zed_credential, resolve_codebuddy_vscdb_path,
+        resolve_trae_storage_path, resolve_windsurf_vscdb_path, write_local_codebuddy_credential,
+        write_local_trae_credential, write_local_windsurf_credential, write_local_zed_credential,
+    };
+    use std::collections::BTreeMap;
+
+    let tmp_hub = tempfile::tempdir().expect("hub dir");
+    let tmp_home = tempfile::tempdir().expect("home dir");
+    let home = tmp_home.path();
+
+    // 1. 预置隔离临时主目录中的 Windsurf state.vscdb、Zed credentials、Trae storage.json、CodeBuddy CLI+vscdb
+    let ws_db = resolve_windsurf_vscdb_path(Some(home)).expect("ws db path");
+    std::fs::create_dir_all(ws_db.parent().unwrap()).expect("ws dir");
+    {
+        let conn = rusqlite::Connection::open(&ws_db).expect("open ws db");
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+            [],
+        )
+        .expect("create ws table");
+    }
+    write_local_windsurf_credential(
+        "sk-ws-01-LOCAL_SECRET_KEY",
+        "ws.local@example.com",
+        Some("WS Local"),
+        Some("https://server.self-serve.windsurf.com"),
+        Some(home),
+    )
+    .expect("seed windsurf");
+
+    write_local_zed_credential("88421", "zed_local_tok_01", Some(home)).expect("seed zed");
+
+    let trae_storage = resolve_trae_storage_path("intl", Some(home)).expect("trae path");
+    std::fs::create_dir_all(trae_storage.parent().unwrap()).expect("trae dir");
+    std::fs::write(&trae_storage, r#"{"telemetry.machineId":"preserve-ide-id"}"#)
+        .expect("seed trae base");
+    let mut trae_meta = BTreeMap::new();
+    trae_meta.insert("trae_user_id".to_string(), "uid_trae_local".to_string());
+    write_local_trae_credential(
+        "jwt_trae_local_01",
+        Some("rt_trae_local_01"),
+        "trae.sg@example.com",
+        "intl",
+        &trae_meta,
+        Some(home),
+    )
+    .expect("seed trae");
+
+    let cb_db = resolve_codebuddy_vscdb_path("cn", Some(home)).expect("cb db path");
+    std::fs::create_dir_all(cb_db.parent().unwrap()).expect("cb dir");
+    {
+        let conn = rusqlite::Connection::open(&cb_db).expect("open cb db");
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+            [],
+        )
+        .expect("create cb table");
+    }
+    write_local_codebuddy_credential(
+        "cb_at_local_01",
+        Some("cb_rt_local_01"),
+        "cb.cn@qq.com",
+        "cn",
+        1_893_456_000,
+        &BTreeMap::new(),
+        Some(home),
+    )
+    .expect("seed codebuddy");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(home.to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+
+    // 2. Windsurf：捕获本机 + 导入第 2 个号 + 单事务切号 + 脱敏校验
+    let cap_ws: Value = client
+        .post(format!("{base}/api/accounts/windsurf/capture-local"))
+        .send()
+        .await
+        .expect("capture ws")
+        .json()
+        .await
+        .expect("capture ws json");
+    assert_eq!(cap_ws["ok"], true);
+    assert_eq!(cap_ws["account"]["email"], "ws.local@example.com");
+    assert!(!serde_json::to_string(&cap_ws).unwrap().contains("sk-ws-01-LOCAL_SECRET_KEY"));
+
+    let imp_ws: Value = client
+        .post(format!("{base}/api/accounts/windsurf/import"))
+        .json(&json!({
+            "skipVerify": true,
+            "rawText": serde_json::to_string(&json!({
+                "email": "ws.second@example.com",
+                "apiKey": "sk-ws-01-SECOND_KEY",
+                "apiServerUrl": "https://server.self-serve.windsurf.com"
+            })).unwrap()
+        }))
+        .send()
+        .await
+        .expect("import ws")
+        .json()
+        .await
+        .expect("import ws json");
+    assert_eq!(imp_ws["importedCount"], 1);
+    let ws_list: Value = client
+        .get(format!("{base}/api/accounts/windsurf"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws2_id = ws_list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["email"] == "ws.second@example.com")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sw_ws: Value = client
+        .post(format!("{base}/api/accounts/windsurf/{ws2_id}/switch"))
+        .json(&json!({ "closeRunningApp": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sw_ws["ok"], true);
+    let ws_after = read_local_windsurf_credential(Some(home)).unwrap().unwrap();
+    assert_eq!(ws_after.email, "ws.second@example.com");
+    assert_eq!(ws_after.access_token.as_deref(), Some("sk-ws-01-SECOND_KEY"));
+
+    // 3. Zed：捕获本机 + 导入 + 原子切换 + RSA-OAEP 登录会话创建
+    let cap_zed: Value = client
+        .post(format!("{base}/api/accounts/zed/capture-local"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cap_zed["ok"], true);
+
+    let imp_zed: Value = client
+        .post(format!("{base}/api/accounts/zed/import"))
+        .json(&json!({
+            "skipVerify": true,
+            "rawText": serde_json::to_string(&json!({
+                "user_id": "99512",
+                "login": "zed-work",
+                "access_token": "zed_work_tok_02"
+            })).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imp_zed["importedCount"], 1);
+    let zed_list: Value = client
+        .get(format!("{base}/api/accounts/zed"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let zed2_id = zed_list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["email"] == "zed-work")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sw_zed: Value = client
+        .post(format!("{base}/api/accounts/zed/{zed2_id}/switch"))
+        .json(&json!({ "syncSeatNode": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sw_zed["ok"], true);
+    let zed_after = read_local_zed_credential(Some(home)).unwrap().unwrap();
+    assert_eq!(zed_after.provider_meta.get("zed_user_id").map(String::as_str), Some("99512"));
+    assert_eq!(zed_after.access_token.as_deref(), Some("zed_work_tok_02"));
+
+    let zed_oauth: Value = client
+        .post(format!("{base}/api/accounts/zed/oauth/start"))
+        .json(&json!({ "openBrowser": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(zed_oauth["authUrl"].as_str().unwrap_or("").starts_with("https://zed.dev/native_app_signin?native_app_port="));
+    assert!(zed_oauth["userCode"].as_str().unwrap_or("").starts_with("sha256:"));
+    let _ = client
+        .post(format!("{base}/api/accounts/zed/oauth/cancel"))
+        .json(&json!({ "sessionId": zed_oauth["sessionId"].as_str().unwrap() }))
+        .send()
+        .await;
+
+    // 4. Trae：捕获本机 + 导入 + 原子合并切号（严格保留无关 IDE 配置键）
+    let cap_trae: Value = client
+        .post(format!("{base}/api/accounts/trae/capture-local"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cap_trae["ok"], true);
+    assert_eq!(cap_trae["account"]["email"], "trae.sg@example.com");
+
+    let imp_trae: Value = client
+        .post(format!("{base}/api/accounts/trae/import"))
+        .json(&json!({
+            "skipVerify": true,
+            "rawText": serde_json::to_string(&json!({
+                "email": "trae.intl2@example.com",
+                "access_token": "jwt_trae_second_02",
+                "refresh_token": "rt_trae_second_02",
+                "region_edition": "intl"
+            })).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imp_trae["importedCount"], 1);
+    let trae_list: Value = client
+        .get(format!("{base}/api/accounts/trae"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trae2_id = trae_list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["email"] == "trae.intl2@example.com")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sw_trae: Value = client
+        .post(format!("{base}/api/accounts/trae/{trae2_id}/switch"))
+        .json(&json!({ "closeRunningApp": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sw_trae["ok"], true);
+    let trae_raw = std::fs::read_to_string(&trae_storage).unwrap();
+    assert!(trae_raw.contains("preserve-ide-id"));
+    let trae_after = read_local_trae_credential(Some("intl"), Some(home)).unwrap().unwrap();
+    assert_eq!(trae_after.email, "trae.intl2@example.com");
+    assert_eq!(trae_after.access_token.as_deref(), Some("jwt_trae_second_02"));
+
+    // 5. CodeBuddy：捕获本机 + 导入国内版账号 + 双端 CLI/IDE 原子切换
+    let cap_cb: Value = client
+        .post(format!("{base}/api/accounts/codebuddy/capture-local"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cap_cb["ok"], true);
+    assert_eq!(cap_cb["account"]["email"], "cb.cn@qq.com");
+
+    let imp_cb: Value = client
+        .post(format!("{base}/api/accounts/codebuddy/import"))
+        .json(&json!({
+            "skipVerify": true,
+            "rawText": serde_json::to_string(&json!({
+                "email": "cb.corp@qq.com",
+                "accessToken": "cb_at_corp_02",
+                "refreshToken": "cb_rt_corp_02",
+                "region_edition": "cn"
+            })).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imp_cb["importedCount"], 1);
+    let cb_list: Value = client
+        .get(format!("{base}/api/accounts/codebuddy"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cb2_id = cb_list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["email"] == "cb.corp@qq.com")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sw_cb: Value = client
+        .post(format!("{base}/api/accounts/codebuddy/{cb2_id}/switch"))
+        .json(&json!({ "closeRunningApp": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sw_cb["ok"], true);
+    let cb_after = read_local_codebuddy_credential(Some("cn"), Some(home)).unwrap().unwrap();
+    assert_eq!(cb_after.email, "cb.corp@qq.com");
+    assert_eq!(cb_after.access_token.as_deref(), Some("cb_at_corp_02"));
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn phase4_cli_api_key_profiles_switch_and_env_injection_end_to_end() {
+    let tmp_hub = tempfile::tempdir().expect("hub dir");
+    let tmp_home = tempfile::tempdir().expect("home dir");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+
+    // 1. 向 DeepSeek Harness 添加 2 个 API Key 档案（第 1 个自动激活，第 2 个待切，且响应严格脱敏）
+    let add1: Value = client
+        .post(format!("{base}/api/accounts/deepseek-harness/add-api-key"))
+        .json(&json!({
+            "name": "DeepSeek 官方主力",
+            "apiKey": "sk-ds-OFFICIAL_PRIMARY_1122",
+            "apiBaseUrl": "https://api.deepseek.com/v1",
+            "modelOverride": "deepseek-chat"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add1["ok"], true);
+    assert_eq!(add1["account"]["isActive"], true);
+    assert!(!serde_json::to_string(&add1).unwrap().contains("OFFICIAL_PRIMARY_1122"));
+
+    let add2: Value = client
+        .post(format!("{base}/api/accounts/deepseek-harness/add-api-key"))
+        .json(&json!({
+            "name": "DeepSeek 推理中转",
+            "apiKey": "sk-ds-RELAY_REASONER_8899",
+            "apiBaseUrl": "https://relay.ds.example/v1",
+            "modelOverride": "deepseek-reasoner"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add2["ok"], true);
+    assert_eq!(add2["account"]["isActive"], false);
+    let ds2_id = add2["account"]["id"].as_str().unwrap().to_string();
+
+    // 2. 切换至第 2 个档案，核验激活态唯一切换 + resolve_active_cli_profile_env 返回精准注参且横幅脱敏
+    let sw: Value = client
+        .post(format!("{base}/api/accounts/deepseek-harness/{ds2_id}/switch"))
+        .json(&json!({ "launchTerminal": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sw["ok"], true);
+
+    let (env_map, banner) = srv
+        .coordinator
+        .resolve_active_cli_profile_env("deepseek-harness")
+        .expect("resolved active deepseek env");
+    assert_eq!(
+        env_map.get("DEEPSEEK_API_KEY").map(String::as_str),
+        Some("sk-ds-RELAY_REASONER_8899")
+    );
+    assert_eq!(
+        env_map.get("DEEPSEEK_BASE_URL").map(String::as_str),
+        Some("https://relay.ds.example/v1")
+    );
+    assert_eq!(
+        env_map.get("DEEPSEEK_MODEL").map(String::as_str),
+        Some("deepseek-reasoner")
+    );
+    assert!(!banner.contains("RELAY_REASONER_8899"));
+    assert!(banner.contains("***8899"));
+
+    // 3. 批量分隔符导入 Grok Build & Kimi Code 档案
+    let imp_grok: Value = client
+        .post(format!("{base}/api/accounts/grok-build/import"))
+        .json(&json!({
+            "rawText": "Grok主力|https://api.x.ai/v1|xai-GROK_TEST_KEY_4455\nhttps://relay.x.ai/v1|xai-GROK_BACKUP_6677"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imp_grok["importedCount"], 2);
+    let (grok_env, _) = srv
+        .coordinator
+        .resolve_active_cli_profile_env("grok-build")
+        .expect("grok env");
+    assert_eq!(grok_env.get("XAI_API_KEY").map(String::as_str), Some("xai-GROK_TEST_KEY_4455"));
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn audit_security_and_reliability_regressions() {
+    use aph_apps::{
+        escape_pwsh_single_safe, is_allowed_https_host_suffix, is_valid_kiro_client_id_hash,
+        parse_platform_import_batch, CODEBUDDY_ALLOWED_HOSTS, TRAE_ALLOWED_HOSTS,
+        WINDSURF_ALLOWED_HOSTS,
+    };
+    use aph_core::{HubEventLogger, ProxyNode, ProxyProtocol, SubscriptionSource};
+
+    // 1. SSRF 域名白名单与 Kiro client_id_hash 路径穿越拦截
+    assert!(!is_valid_kiro_client_id_hash("../../evil"));
+    assert!(!is_valid_kiro_client_id_hash("short"));
+    assert!(is_valid_kiro_client_id_hash("0123456789abcdef0123456789abcdef01234567"));
+
+    assert!(is_allowed_https_host_suffix("https://server.codeium.com", WINDSURF_ALLOWED_HOSTS));
+    assert!(!is_allowed_https_host_suffix("http://127.0.0.1:8080", WINDSURF_ALLOWED_HOSTS));
+    assert!(!is_allowed_https_host_suffix("https://windsurf.com.evil.com", WINDSURF_ALLOWED_HOSTS));
+    assert!(is_allowed_https_host_suffix("https://api.trae.cn", TRAE_ALLOWED_HOSTS));
+    assert!(!is_allowed_https_host_suffix("https://evil.example.com", TRAE_ALLOWED_HOSTS));
+    assert!(is_allowed_https_host_suffix("https://www.codebuddy.ai/login", CODEBUDDY_ALLOWED_HOSTS));
+    assert!(!is_allowed_https_host_suffix("https://codebuddy.ai.attacker.net/login", CODEBUDDY_ALLOWED_HOSTS));
+
+    // 导入恶意 client_id_hash / api_server_url 时应被自动剥离，同时保留 Kiro clientId/clientSecret
+    let parsed_kiro = parse_platform_import_batch(
+        "kiro",
+        r#"{"accessToken":"at_k","refreshToken":"rt_k","clientIdHash":"../../etc/passwd","clientId":"cid_1","clientSecret":"csec_2"}"#,
+    );
+    assert_eq!(parsed_kiro.len(), 1);
+    assert!(!parsed_kiro[0].provider_meta.contains_key("client_id_hash"));
+    assert_eq!(parsed_kiro[0].extra_secrets.get("kiro_client_id").map(String::as_str), Some("cid_1"));
+    assert_eq!(parsed_kiro[0].extra_secrets.get("kiro_client_secret").map(String::as_str), Some("csec_2"));
+
+    // 2. PowerShell 弯单引号与换行注入转义
+    let escaped = escape_pwsh_single_safe("a'b\u{2018}c\u{2019}d\r\ne\0");
+    assert_eq!(escaped, "a''b\u{2018}\u{2018}c\u{2019}\u{2019}de");
+
+    // 3. VLESS 脱敏副本/指纹零 UUID 明文 + 订阅 proxy_url userinfo 脱敏 + 日志脱敏扩展
+    let vless = ProxyNode {
+        id: "n_vless".to_string(),
+        protocol: ProxyProtocol::VLESS,
+        host: "us.example.com".to_string(),
+        port: 443,
+        username: Some("11111111-2222-3333-4444-555555555555".to_string()),
+        ..ProxyNode::default()
+    };
+    let redacted = vless.to_redacted_copy();
+    assert!(redacted.username.is_none());
+    assert!(redacted.has_credential);
+    assert!(!vless.fingerprint().contains("11111111-2222"));
+
+    let sub = SubscriptionSource {
+        url: "https://sub.example.com/list?token=abc".to_string(),
+        proxy_url: Some("http://alice:supersecret@127.0.0.1:7890".to_string()),
+        ..SubscriptionSource::default()
+    };
+    let sub_dto = sub.to_public_dto();
+    let masked_proxy = sub_dto.proxy_url.unwrap_or_default();
+    assert!(!masked_proxy.contains("alice"));
+    assert!(!masked_proxy.contains("supersecret"));
+
+    let log_redacted = HubEventLogger::redact_secrets(
+        r#"err sk-ant-api03-ABCDEF1234567890 {"api_key":"secret_val_99"} ghu_1234567890abcdef1234"#,
+    );
+    assert!(!log_redacted.contains("ABCDEF1234567890"));
+    assert!(!log_redacted.contains("secret_val_99"));
+    assert!(!log_redacted.contains("ghu_1234567890abcdef1234"));
+
+    // 4. 启动测试 Host 验证 Sec-Fetch-Site 白名单、UTF-8 URL 防 Panic、多区服去重与 Phase 4 删号自动递补
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let home_dir = tempfile::tempdir().expect("home dir");
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(data_dir.path().to_path_buf()),
+        custom_user_home: Some(home_dir.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+
+    // 添加 2 条 DeepSeek CLI 档案
+    let add1: Value = client
+        .post(format!("{base}/api/accounts/deepseek-harness/add-api-key"))
+        .json(&json!({ "name": "DS-1", "apiKey": "sk-ds-FIRST_KEY_1111" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id1 = add1["account"]["id"].as_str().unwrap().to_string();
+
+    let add2: Value = client
+        .post(format!("{base}/api/accounts/deepseek-harness/add-api-key"))
+        .json(&json!({ "name": "DS-2", "apiKey": "sk-ds-SECOND_KEY_2222" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id2 = add2["account"]["id"].as_str().unwrap().to_string();
+    assert_ne!(id1, id2);
+
+    // Sec-Fetch-Site: same-site 与 cross-site 均应被 /secrets 拒绝 (403)，same-origin 放行 (200)
+    let resp_same_site = client
+        .post(format!("{base}/api/accounts/deepseek-harness/{id1}/secrets"))
+        .header("Sec-Fetch-Site", "same-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_same_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let resp_same_origin = client
+        .post(format!("{base}/api/accounts/deepseek-harness/{id1}/secrets"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_same_origin.status(), reqwest::StatusCode::OK);
+
+    // 删除当前激活的 DS-1 后应自动将 DS-2 递补为 active_profile
+    let del_resp = client
+        .delete(format!("{base}/api/accounts/deepseek-harness/{id1}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+    let (promoted_env, _) = srv
+        .coordinator
+        .resolve_active_cli_profile_env("deepseek-harness")
+        .expect("promoted sibling env");
+    assert_eq!(
+        promoted_env.get("DEEPSEEK_API_KEY").map(String::as_str),
+        Some("sk-ds-SECOND_KEY_2222")
+    );
+
+    // Trae 同邮箱国际版与国内版应独立共存不互相覆盖
+    let imp_trae_dual: Value = client
+        .post(format!("{base}/api/accounts/trae/import"))
+        .json(&json!({
+            "skipVerify": true,
+            "rawText": serde_json::to_string(&json!([
+                { "email": "same@example.com", "access_token": "tok_intl", "region_edition": "intl" },
+                { "email": "same@example.com", "access_token": "tok_cn", "region_edition": "cn" }
+            ])).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imp_trae_dual["importedCount"], 2);
+    assert_eq!(imp_trae_dual["accounts"].as_array().unwrap().len(), 2);
+
+    // UTF-8 多字节前缀检查不得触发字节切片 panic（与 server::api_open_repo 相同逻辑）
+    let utf8_target = "中文测试链接中文测试链接中文测试链接中文测试链接中文测试链接";
+    let prefix = "https://github.com/HeyoCode/Agent_Proxy_Hub/";
+    let is_prefix_match = utf8_target
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()));
+    assert!(!is_prefix_match);
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn rt_anti_expiry_disk_absorption_rotated_writeback_and_per_account_mutex() {
+    use aph_apps::{
+        read_local_codex_credential, write_local_codex_credential, LocalPlatformCredential,
+        PLATFORM_CODEX,
+    };
+    use aph_core::ManagedAccount;
+    use aph_host::multi_accounts_api::{
+        absorb_fresher_local_cred_for_account, sync_rotated_token_to_local_disk_if_active,
+    };
+
+    let now = chrono::Utc::now().timestamp();
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let home_dir = tempfile::tempdir().expect("home dir");
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(data_dir.path().to_path_buf()),
+        custom_user_home: Some(home_dir.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+
+    // 1. 磁盘比新吸收：本机 CLI 已轮换出更新的 RT，Hub 刷新前应吸收磁盘最新 RT，不拿旧 RT 撞车
+    let mut vault_acct = ManagedAccount {
+        id: "acct_codex_rot".to_string(),
+        platform: PLATFORM_CODEX.to_string(),
+        email: "rotate@openai.example".to_string(),
+        auth_mode: "oauth".to_string(),
+        access_token: Some("at_vault_old".to_string()),
+        refresh_token: Some("rt_vault_old".to_string()),
+        expiry_timestamp: now + 600,
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let fresher_disk = LocalPlatformCredential {
+        platform: PLATFORM_CODEX.to_string(),
+        auth_mode: "oauth".to_string(),
+        email: "rotate@openai.example".to_string(),
+        access_token: Some("at_disk_newer".to_string()),
+        refresh_token: Some("rt_disk_newer".to_string()),
+        expiry_timestamp: now + 3600,
+        ..LocalPlatformCredential::default()
+    };
+    assert!(absorb_fresher_local_cred_for_account(
+        PLATFORM_CODEX,
+        &mut vault_acct,
+        &fresher_disk
+    ));
+    assert_eq!(vault_acct.refresh_token.as_deref(), Some("rt_disk_newer"));
+    assert_eq!(vault_acct.access_token.as_deref(), Some("at_disk_newer"));
+
+    // 磁盘比保险库更旧时，拒绝回滚覆盖保险库新 RT
+    let stale_disk = LocalPlatformCredential {
+        platform: PLATFORM_CODEX.to_string(),
+        auth_mode: "oauth".to_string(),
+        email: "rotate@openai.example".to_string(),
+        access_token: Some("at_disk_stale".to_string()),
+        refresh_token: Some("rt_disk_stale".to_string()),
+        expiry_timestamp: now + 100,
+        ..LocalPlatformCredential::default()
+    };
+    assert!(!absorb_fresher_local_cred_for_account(
+        PLATFORM_CODEX,
+        &mut vault_acct,
+        &stale_disk
+    ));
+    assert_eq!(vault_acct.refresh_token.as_deref(), Some("rt_disk_newer"));
+
+    // 2. 激活号 RT 轮换后立即原子回写本机 ~/.codex/auth.json
+    write_local_codex_credential(&vault_acct, Some(home_dir.path())).expect("seed local codex");
+    let prev_rt = vault_acct.refresh_token.clone();
+    let prev_at = vault_acct.access_token.clone();
+    vault_acct.refresh_token = Some("rt_hub_rotated_v3".to_string());
+    vault_acct.access_token = Some("at_hub_rotated_v3".to_string());
+    vault_acct.expiry_timestamp = now + 7200;
+
+    let synced = sync_rotated_token_to_local_disk_if_active(
+        &srv.coordinator,
+        PLATFORM_CODEX,
+        &vault_acct,
+        prev_rt.as_deref(),
+        prev_at.as_deref(),
+    );
+    assert!(synced);
+    let disk_after = read_local_codex_credential(Some(home_dir.path()))
+        .expect("read codex")
+        .expect("codex cred");
+    assert_eq!(disk_after.refresh_token.as_deref(), Some("rt_hub_rotated_v3"));
+    assert_eq!(disk_after.access_token.as_deref(), Some("at_hub_rotated_v3"));
+
+    // 3. 单账号互斥锁验证：同一账号 ID 返回同一把异步互斥锁，不同账号不互锁
+    let l1 = srv.coordinator.account_refresh_lock("acct_a");
+    let l2 = srv.coordinator.account_refresh_lock("acct_a");
+    let l3 = srv.coordinator.account_refresh_lock("acct_b");
+    assert!(std::sync::Arc::ptr_eq(&l1, &l2));
+    assert!(!std::sync::Arc::ptr_eq(&l1, &l3));
 
     srv.shutdown();
 }

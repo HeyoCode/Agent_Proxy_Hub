@@ -520,6 +520,7 @@ fn detect_unencrypted_secrets(doc: &HubStateDocument) -> bool {
             acct.account_password.as_deref(),
             acct.recovery_email.as_deref(),
             acct.totp_secret.as_deref(),
+            acct.extra_secrets.as_deref(),
         ] {
             if field.is_some_and(|s| !s.is_empty() && !CredentialVault::is_encrypted(s)) {
                 return true;

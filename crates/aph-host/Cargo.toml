@@ -28,3 +28,4 @@ windows-sys.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true

@@ -244,7 +244,7 @@ export interface AccountPublicDto {
   planTier?: string | null;
   quota?: AccountQuotaSnapshot | null;
   boundNodeId?: string | null;
-  status: 'active' | 'valid' | 'revoked' | 'unverified' | string;
+  status: 'active' | 'valid' | 'revoked' | 'banned' | 'unverified' | string;
   lastError?: string | null;
   expiryTimestamp: number;
   isActive: boolean;
@@ -277,7 +277,27 @@ export interface AccountPoolSummaryDto {
   accounts: AccountPublicDto[];
 }
 
-export type AccountPlatformId = 'antigravity' | 'codex' | 'claude' | 'gemini-cli';
+export type AccountPlatformId =
+  | 'antigravity'
+  | 'codex'
+  | 'claude'
+  | 'gemini-cli'
+  | 'cursor'
+  | 'copilot'
+  | 'kiro'
+  | 'windsurf'
+  | 'zed'
+  | 'trae'
+  | 'codebuddy'
+  | 'grok-build'
+  | 'opencode'
+  | 'openclaw'
+  | 'hermes'
+  | 'pi'
+  | 'minimax-code'
+  | 'kimi-code'
+  | 'deepseek-harness'
+  | 'oh-my-pi';
 
 export interface PlatformPoolSummaryDto {
   platform: AccountPlatformId | string;
@@ -288,15 +308,32 @@ export interface PlatformPoolSummaryDto {
   activeEmail?: string | null;
   activeAuthMode?: string | null;
   localDetected: boolean;
+  cooldownRemainingSecs?: number;
   accounts: AccountPublicDto[];
 }
 
 export function seatIdToAccountPlatform(seatId?: string | null): AccountPlatformId | null {
-  const s = (seatId ?? '').trim().toLowerCase();
+  const s = (seatId ?? '').trim().toLowerCase().split(':inst:')[0];
   if (s === 'agy' || s === 'antigravity') return 'antigravity';
   if (s === 'chatgpt' || s === 'chatgpt-desktop' || s === 'codex') return 'codex';
   if (s === 'claude' || s === 'claude-desktop' || s === 'claude-code') return 'claude';
   if (s === 'gemini-cli' || s === 'gemini') return 'gemini-cli';
+  if (s === 'cursor') return 'cursor';
+  if (s === 'vscode-copilot' || s === 'copilot' || s === 'github-copilot') return 'copilot';
+  if (s === 'kiro') return 'kiro';
+  if (s === 'windsurf' || s === 'codeium') return 'windsurf';
+  if (s === 'zed') return 'zed';
+  if (s === 'trae' || s === 'trae-cn') return 'trae';
+  if (s === 'codebuddy' || s === 'codebuddy-cn') return 'codebuddy';
+  if (s === 'grok-build' || s === 'grok' || s === 'xai') return 'grok-build';
+  if (s === 'opencode') return 'opencode';
+  if (s === 'openclaw') return 'openclaw';
+  if (s === 'hermes') return 'hermes';
+  if (s === 'pi') return 'pi';
+  if (s === 'minimax-code' || s === 'minimax') return 'minimax-code';
+  if (s === 'kimi-code' || s === 'kimi' || s === 'moonshot') return 'kimi-code';
+  if (s === 'deepseek-harness' || s === 'deepseek') return 'deepseek-harness';
+  if (s === 'oh-my-pi' || s === 'omp') return 'oh-my-pi';
   return null;
 }
 
@@ -1128,13 +1165,20 @@ export const api = {
     }>(`/api/accounts/${encodeURIComponent(platform)}/import`, { method: 'POST', body: JSON.stringify(body) }, 180000),
   startPlatformOAuth: (
     platform: AccountPlatformId,
-    body: { boundNodeId?: string; label?: string; openBrowser?: boolean; mode?: 'oauth' | 'device_code' }
+    body: {
+      boundNodeId?: string;
+      label?: string;
+      openBrowser?: boolean;
+      mode?: 'oauth' | 'device_code';
+      region?: string;
+      startUrl?: string;
+    }
   ) =>
     requestJson<{
       sessionId: string;
-      mode?: 'oauth' | 'device_code';
+      mode?: 'oauth' | 'device_code' | 'poll';
       authUrl: string;
-      redirectUri: string;
+      redirectUri?: string;
       userCode?: string;
       verificationUrl?: string;
       intervalSeconds?: number;
@@ -1214,6 +1258,7 @@ export const api = {
       resetUsageAnchor?: boolean;
       launchTerminal?: boolean;
       isolatedHome?: boolean;
+      closeRunningApp?: boolean;
     }
   ) =>
     requestJson<{

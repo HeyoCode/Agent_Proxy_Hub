@@ -213,7 +213,7 @@ impl AppProxyTakeoverService {
 
     /// 只读检查全部席位的应用运行状态、接管状态与启动器路径（2.5s 短缓存）
     pub fn inspect_all(&self, seats: &[AppSeat]) -> Vec<SeatTakeoverStatus> {
-        let _guard = self.op_lock.lock().unwrap();
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(cache) = self.inspect_cache.lock() {
             if let Some(ref c) = *cache {
                 if Instant::now() <= c.expires_at && c.items.len() == seats.len() {
@@ -235,13 +235,13 @@ impl AppProxyTakeoverService {
     }
 
     pub fn inspect_seat(&self, seat: &AppSeat) -> SeatTakeoverStatus {
-        let _guard = self.op_lock.lock().unwrap();
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.inspect_seat_internal(seat)
     }
 
     /// 对指定席位启用或无损还原代理接管配置
     pub fn set_takeover(&self, seat: &AppSeat, enable: bool) -> (bool, String, SeatTakeoverStatus) {
-        let _guard = self.op_lock.lock().unwrap();
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let res = match seat.id.to_lowercase().as_str() {
             "claude" => {
                 if enable {
@@ -566,7 +566,32 @@ impl AppProxyTakeoverService {
         inject_webrtc_guard: bool,
         exit_timezone: Option<&str>,
     ) -> (bool, String) {
-        let _guard = self.op_lock.lock().unwrap();
+        self.launch_with_proxy_and_env(
+            seat,
+            profile_dir,
+            extra_args,
+            working_directory,
+            inject_webrtc_guard,
+            exit_timezone,
+            None,
+            None,
+        )
+    }
+
+    /// 以独立进程环境变量注入 + 可选激活档案安全环境变量（一次性自毁脚本，绝不入命令行）受控启动目标 AI 应用
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_with_proxy_and_env(
+        &self,
+        seat: &AppSeat,
+        profile_dir: Option<&str>,
+        extra_args: Option<&str>,
+        working_directory: Option<&str>,
+        inject_webrtc_guard: bool,
+        exit_timezone: Option<&str>,
+        extra_env: Option<&std::collections::BTreeMap<String, String>>,
+        profile_banner: Option<&str>,
+    ) -> (bool, String) {
+        let _guard = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let base_seat_id = seat.id.split(":inst:").next().unwrap_or(&seat.id);
         let base_lower = base_seat_id.to_lowercase();
         let proxy_http = format!("http://127.0.0.1:{}", seat.local_port);
@@ -768,16 +793,28 @@ impl AppProxyTakeoverService {
             );
         }
 
-        // 其余全部 CLI 类席位：打开注入代理环境变量的交互终端
+        // 其余全部 CLI 类席位：打开注入代理环境变量 + 可选激活档案密钥的交互终端
         let cli_hint = resolve_cli_hint(seat);
         if self.is_macos {
-            match self.write_mac_launcher_script(seat, &seat.name, &cli_hint, clean_profile) {
+            match self.write_mac_launcher_script(
+                seat,
+                &seat.name,
+                &cli_hint,
+                clean_profile,
+                extra_env,
+                profile_banner,
+            ) {
                 Ok(script_path) => match Command::new("open").arg(&script_path).spawn() {
                     Ok(_) => (
                         true,
                         format!("已打开独立代理终端窗口（{} · :{}）", seat.name, seat.local_port),
                     ),
-                    Err(e) => (false, format!("打开 macOS 终端失败: {e}")),
+                    Err(e) => {
+                        if extra_env.is_some_and(|m| !m.is_empty()) {
+                            let _ = fs::remove_file(&script_path);
+                        }
+                        (false, format!("打开 macOS 终端失败: {e}"))
+                    }
                 },
                 Err(e) => (false, format!("生成 macOS 启动脚本失败: {e}")),
             }
@@ -801,6 +838,27 @@ impl AppProxyTakeoverService {
             if let Some(wd) = working_directory.filter(|d| Path::new(d).is_dir()) {
                 init_parts.push(format!("Set-Location '{}'", escape_pwsh_single(wd)));
             }
+            // 通过一次性自毁脚本 dot-source 注入激活档案 API Key（存放在用户私有目录，绝不暴露于命令行参数）
+            let mut spawned_env_script: Option<PathBuf> = None;
+            if let Some(env_map) = extra_env.filter(|m| !m.is_empty()) {
+                let private_env_dir = self.launchers_dir.join("runtime-env");
+                match crate::phase4_accounts::write_ephemeral_pwsh_env_script(
+                    &private_env_dir,
+                    env_map,
+                    profile_banner,
+                ) {
+                    Ok(env_script) => {
+                        init_parts.push(format!(
+                            ". '{}'",
+                            escape_pwsh_single(&env_script.to_string_lossy())
+                        ));
+                        spawned_env_script = Some(env_script);
+                    }
+                    Err(e) => {
+                        return (false, format!("准备安全环境变量脚本失败: {e}"));
+                    }
+                }
+            }
             init_parts.push(format!(
                 "Write-Host '[Agent Proxy Hub] {} 独立专线已挂载 -> {}' -ForegroundColor Cyan",
                 escape_pwsh_single(&seat.name),
@@ -814,9 +872,23 @@ impl AppProxyTakeoverService {
             match start_windows_interactive_shell(&init_cmd) {
                 Ok(()) => (
                     true,
-                    format!("已拉起 {} 独立专线终端（:{}）", seat.name, seat.local_port),
+                    format!(
+                        "已拉起 {} 独立专线终端（:{}）{}",
+                        seat.name,
+                        seat.local_port,
+                        if extra_env.is_some_and(|m| !m.is_empty()) {
+                            "并安全注入激活 API Key 档案"
+                        } else {
+                            ""
+                        }
+                    ),
                 ),
-                Err(e) => (false, format!("启动独立终端失败: {e}")),
+                Err(e) => {
+                    if let Some(ref p) = spawned_env_script {
+                        let _ = fs::remove_file(p);
+                    }
+                    (false, format!("启动独立终端失败: {e}"))
+                }
             }
         }
     }
@@ -1213,8 +1285,9 @@ impl AppProxyTakeoverService {
         fs::create_dir_all(&self.launchers_dir).map_err(|e| e.to_string())?;
         let launcher_path = self.get_antigravity_proxy_launcher_path();
         if self.is_macos {
+            let esc_no_proxy = escape_bash_double(&no_proxy);
             let script = format!(
-                "#!/bin/bash\nexport HTTP_PROXY=\"{proxy}\"\nexport HTTPS_PROXY=\"{proxy}\"\nexport ALL_PROXY=\"{socks}\"\nexport NO_PROXY=\"{no_proxy}\"\nopen -a Antigravity --args --proxy-server=\"{proxy}\" --proxy-bypass-list=\"<-loopback>;localhost;127.0.0.1;[::1]\"\n"
+                "#!/bin/bash\nexport HTTP_PROXY=\"{proxy}\"\nexport HTTPS_PROXY=\"{proxy}\"\nexport ALL_PROXY=\"{socks}\"\nexport NO_PROXY=\"{esc_no_proxy}\"\nopen -a Antigravity --args --proxy-server=\"{proxy}\" --proxy-bypass-list=\"<-loopback>;localhost;127.0.0.1;[::1]\"\n"
             );
             fs::write(&launcher_path, script).map_err(|e| e.to_string())?;
             ensure_unix_executable(&launcher_path);
@@ -1223,7 +1296,7 @@ impl AppProxyTakeoverService {
                 .resolve_antigravity_exe()
                 .unwrap_or_else(|| r"%LOCALAPPDATA%\Programs\antigravity\Antigravity.exe".to_string());
             let script = format!(
-                "@echo off\r\nset HTTP_PROXY={proxy}\r\nset HTTPS_PROXY={proxy}\r\nset ALL_PROXY={socks}\r\nset NO_PROXY={no_proxy}\r\nstart \"\" \"{exe}\" --proxy-server=\"{proxy}\" --proxy-bypass-list=\"<-loopback>;localhost;127.0.0.1;[::1]\"\r\n"
+                "@echo off\r\nset \"HTTP_PROXY={proxy}\"\r\nset \"HTTPS_PROXY={proxy}\"\r\nset \"ALL_PROXY={socks}\"\r\nset \"NO_PROXY={no_proxy}\"\r\nstart \"\" \"{exe}\" --proxy-server=\"{proxy}\" --proxy-bypass-list=\"<-loopback>;localhost;127.0.0.1;[::1]\"\r\n"
             );
             fs::write(&launcher_path, script).map_err(|e| e.to_string())?;
         }
@@ -1296,8 +1369,9 @@ impl AppProxyTakeoverService {
         let path = self.get_codex_launcher_path();
 
         if self.is_macos {
+            let esc_no_proxy = escape_bash_double(&no_proxy);
             let content = format!(
-                "#!/bin/bash\nexport HTTP_PROXY=\"{proxy}\"\nexport HTTPS_PROXY=\"{proxy}\"\nexport ALL_PROXY=\"{socks}\"\nexport NO_PROXY=\"{no_proxy}\"\necho \"[Agent Proxy Hub] Codex 独立专线已挂载 -> $HTTPS_PROXY\"\nexec $SHELL -l\n"
+                "#!/bin/bash\nexport HTTP_PROXY=\"{proxy}\"\nexport HTTPS_PROXY=\"{proxy}\"\nexport ALL_PROXY=\"{socks}\"\nexport NO_PROXY=\"{esc_no_proxy}\"\necho \"[Agent Proxy Hub] Codex 独立专线已挂载 -> $HTTPS_PROXY\"\nexec $SHELL -l\n"
             );
             fs::write(&path, content).map_err(|e| e.to_string())?;
             ensure_unix_executable(&path);
@@ -1570,16 +1644,36 @@ impl AppProxyTakeoverService {
         title: &str,
         cli_hint: &str,
         profile_dir: Option<&str>,
+        extra_env: Option<&std::collections::BTreeMap<String, String>>,
+        profile_banner: Option<&str>,
     ) -> Result<PathBuf, String> {
         fs::create_dir_all(&self.launchers_dir).map_err(|e| e.to_string())?;
-        let path = self
-            .launchers_dir
-            .join(format!("open-{}.command", seat.id.replace(':', "_")));
+        let safe_id: String = seat
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let has_secrets = extra_env.is_some_and(|m| !m.is_empty());
+        let path = if has_secrets {
+            let mut rnd = [0u8; 8];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
+            let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+            self.launchers_dir
+                .join(format!("open-{safe_id}-{hex}.command"))
+        } else {
+            self.launchers_dir.join(format!("open-{safe_id}.command"))
+        };
         let proxy_http = format!("http://127.0.0.1:{}", seat.local_port);
         let proxy_socks = format!("socks5h://127.0.0.1:{}", seat.local_port);
         let no_proxy = build_effective_no_proxy(seat, true);
 
-        let profile_exports = match profile_dir {
+        let mut extra_exports = match profile_dir {
             Some(pd) => {
                 let esc = escape_bash_double(pd);
                 format!(
@@ -1588,19 +1682,58 @@ impl AppProxyTakeoverService {
             }
             None => String::new(),
         };
+        if let Some(env_map) = extra_env {
+            for (k, v) in env_map {
+                if crate::phase4_accounts::is_safe_env_var_name(k) {
+                    extra_exports.push_str(&format!("export {k}=\"{}\"\n", escape_bash_double(v)));
+                }
+            }
+        }
+        if let Some(banner) = profile_banner.filter(|s| !s.trim().is_empty()) {
+            extra_exports.push_str(&format!(
+                "echo \"[Agent Proxy Hub] {}\"\n",
+                escape_bash_double(banner)
+            ));
+        }
+        let self_cleanup = if extra_env.is_some_and(|m| !m.is_empty()) {
+            "rm -f \"$0\" 2>/dev/null || true\n"
+        } else {
+            ""
+        };
         let script = format!(
-            "#!/bin/bash\nexport HTTP_PROXY=\"{}\"\nexport HTTPS_PROXY=\"{}\"\nexport ALL_PROXY=\"{}\"\nexport NO_PROXY=\"{}\"\n{}echo \"[Agent Proxy Hub] {} 独立专线已挂载 -> {}\"\necho \"输入 {} 即可走专属出口通道。\"\nexec $SHELL -l\n",
+            "#!/bin/bash\nexport HTTP_PROXY=\"{}\"\nexport HTTPS_PROXY=\"{}\"\nexport ALL_PROXY=\"{}\"\nexport NO_PROXY=\"{}\"\n{}{}echo \"[Agent Proxy Hub] {} 独立专线已挂载 -> {}\"\necho \"输入 {} 即可走专属出口通道。\"\nexec $SHELL -l\n",
             escape_bash_double(&proxy_http),
             escape_bash_double(&proxy_http),
             escape_bash_double(&proxy_socks),
             escape_bash_double(&no_proxy),
-            profile_exports,
+            extra_exports,
+            self_cleanup,
             escape_bash_double(title),
             escape_bash_double(&proxy_http),
             escape_bash_double(cli_hint)
         );
-        fs::write(&path, script).map_err(|e| e.to_string())?;
-        ensure_unix_executable(&path);
+        if has_secrets {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o700);
+            }
+            use std::io::Write;
+            let mut f = opts.open(&path).map_err(|e| e.to_string())?;
+            f.write_all(script.as_bytes()).map_err(|e| e.to_string())?;
+            let _ = f.sync_all();
+        } else {
+            fs::write(&path, script).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(not(unix))]
+            ensure_unix_executable(&path);
+        }
         Ok(path)
     }
 
@@ -1881,9 +2014,16 @@ pub fn build_effective_no_proxy(seat: &AppSeat, is_macos: bool) -> String {
 
     if let Some(ref custom) = seat.custom_no_proxy {
         for raw in custom.split([',', ';', '\r', '\n']) {
-            let item = raw.trim();
-            if !item.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(item)) {
-                list.push(item.to_string());
+            let item: String = raw
+                .trim()
+                .chars()
+                .filter(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '.' | ':' | '_' | '/' | '*' | '[' | ']' | '-')
+                })
+                .collect();
+            if !item.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(&item)) {
+                list.push(item);
             }
         }
     }
@@ -1960,7 +2100,7 @@ fn ensure_unix_executable(path: &Path) {
 }
 
 fn escape_pwsh_single(s: &str) -> String {
-    s.replace('\'', "''")
+    crate::phase4_accounts::escape_pwsh_single_safe(s)
 }
 
 fn escape_bash_double(s: &str) -> String {

@@ -484,10 +484,10 @@ async fn execute_upgrade_pipeline(
 
     if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
         let _ = fs::remove_file(&part_path);
+        let expected_preview: String = expected_hash.chars().take(12).collect();
+        let actual_preview: String = actual_hash.chars().take(12).collect();
         return Err(format!(
-            "安装包 SHA-256 校验失败（预期 {}…，实际 {}…），已自动丢弃",
-            &expected_hash[..12.min(expected_hash.len())],
-            &actual_hash[..12.min(actual_hash.len())]
+            "安装包 SHA-256 校验失败（预期 {expected_preview}…，实际 {actual_preview}…），已自动丢弃"
         ));
     }
 
@@ -762,7 +762,10 @@ pub fn parse_expected_sha256(sums_text: &str, asset_name: &str) -> Option<String
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 2 {
             let file_part = parts[parts.len() - 1].trim_start_matches('*');
-            if file_part.eq_ignore_ascii_case(asset_name) && parts[0].len() == 64 {
+            if file_part.eq_ignore_ascii_case(asset_name)
+                && parts[0].len() == 64
+                && parts[0].bytes().all(|b| b.is_ascii_hexdigit())
+            {
                 return Some(parts[0].to_lowercase());
             }
         }

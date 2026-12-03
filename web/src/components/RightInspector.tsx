@@ -16,7 +16,7 @@ import {
   normalizeAgyQuotaBuckets,
   seatIdToAccountPlatform
 } from '../api';
-import { maskEmail, maskEndpoint, maskIp } from '../privacy';
+import { maskEmail, maskEndpoint, maskIp, maskSensitiveText } from '../privacy';
 import {
   sendWindowCommand,
   startWindowDrag,
@@ -332,7 +332,7 @@ export const RightInspector: React.FC<Props> = ({
       if (selectedSeatId === targetSeatId) {
         setLastCountryCheck(res.check);
       }
-      onToast(res.check.reason);
+      onToast(maskSensitiveText(res.check.reason, privacyMode));
     } catch (err) {
       onToast(err instanceof Error ? err.message : '出口国家检测失败');
     } finally {
@@ -464,40 +464,52 @@ export const RightInspector: React.FC<Props> = ({
   const platformAccountOptions: SelectOption[] = useMemo(() => {
     return seatPlatformAccounts.map(a => {
       const n = nodes.find(x => x.id === a.boundNodeId);
+      const isBanned = a.status === 'banned';
       const norm = normalizeTierBadge(a.planTier || a.quota?.planTier || (a.authMode === 'api_key' ? 'API KEY' : undefined), a.platform);
-      const buckets = a.quota?.buckets ?? [];
+      const buckets = (a.quota?.buckets ?? []).filter(b => b.period !== 'unlimited');
       const minPct = buckets.length > 0 ? Math.min(...buckets.map(b => b.remainingPercent)) : null;
       const tierShort = norm ? norm.text.replace(/^★\s*/, '') : '';
-      const tag = tierShort && minPct !== null
-        ? `${tierShort} · ${minPct}%`
-        : (tierShort || (minPct !== null ? `${minPct}%` : undefined));
+      const tag = isBanned
+        ? '已封禁'
+        : tierShort && minPct !== null
+          ? `${tierShort} · ${minPct}%`
+          : (tierShort || (minPct !== null ? `${minPct}%` : undefined));
       return {
         value: a.id,
         label: maskEmail(a.email, privacyMode),
-        sublabel: `${a.label ? `${a.label} · ` : ''}${n ? n.name : '跟随席位默认'}`,
+        sublabel: isBanned
+          ? '账号已封禁 / 停用 · 禁止切换'
+          : `${a.label ? `${a.label} · ` : ''}${n ? n.name : '跟随席位默认'}`,
         tag,
-        dotColor: a.status === 'revoked' ? '#F27973' : (a.isActive ? '#34D399' : '#6C78FF')
+        dotColor: (isBanned || a.status === 'revoked') ? '#F27973' : (a.isActive ? '#34D399' : '#6C78FF')
       };
     });
   }, [seatPlatformAccounts, nodes, privacyMode]);
 
   async function handleQuickSwitchAccount(accountId: string) {
     if (!seatAccountPlatform || !accountId || switchingAccount || accountId === activePlatformAccountId) return;
+    const target = seatPlatformAccounts.find(a => a.id === accountId);
+    if (target?.status === 'banned') {
+      onToast('该账号已检测到封禁/停用状态，已锁定禁止切换');
+      return;
+    }
     setSwitchingAccount(true);
     try {
       if (seatAccountPlatform === 'antigravity') {
         onToast('正在切换 Antigravity 账号并联动专线重启...');
         const res = await api.switchAgyAccount(accountId, { autoRestart: true, syncSeatNode: true });
         await onReload();
-        onToast(res.message);
+        onToast(maskSensitiveText(res.message, privacyMode));
       } else {
+        const shouldCloseIde = ['cursor', 'windsurf', 'trae', 'codebuddy'].includes(seatAccountPlatform);
         onToast(`正在切换 ${activeSeatPool?.displayName ?? seatAccountPlatform} 激活账号...`);
         const res = await api.switchPlatformAccount(seatAccountPlatform, accountId, {
           syncSeatNode: true,
-          launchTerminal: false
+          launchTerminal: false,
+          closeRunningApp: shouldCloseIde
         });
         await onReload();
-        onToast(res.message);
+        onToast(maskSensitiveText(res.message, privacyMode));
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : '快捷切号失败');
@@ -549,9 +561,13 @@ export const RightInspector: React.FC<Props> = ({
   const quotaSummary = overview?.quotaSummary ?? null;
   const seatQuotaCard = quotaSummary?.activeAgents.find(a => a.seatId === seat?.id);
   const isAgySeat = seat?.id === 'agy' || seat?.id === 'antigravity';
-  const effectivePlanTier = isAgySeat
-    ? (activeAgyAccount?.planTier || activeAgyAccount?.quota?.planTier || seatQuotaCard?.planBadge || null)
-    : (seatQuotaCard?.planBadge || null);
+  const effectivePlanTier =
+    activePlatformAccount?.planTier ||
+    activePlatformAccount?.quota?.planTier ||
+    (activePlatformAccount?.authMode === 'api_key' ? 'API KEY' : null) ||
+    (isAgySeat ? (activeAgyAccount?.planTier || activeAgyAccount?.quota?.planTier) : null) ||
+    seatQuotaCard?.planBadge ||
+    null;
   const directBindText = overview?.os === 'mac' ? 'IP_BOUND_IF' : 'IP_UNICAST_IF';
   const totalBytes = (snap?.bytesTx ?? 0) + (snap?.bytesRx ?? 0);
 
@@ -639,7 +655,8 @@ export const RightInspector: React.FC<Props> = ({
 
             {/* 全宽状态感知主操作按钮（第一视觉焦点：未运行→专线启动 / 已运行→唤起窗口+重启 / 未接管→重启切入 / CLI→新开终端） */}
             {(() => {
-              const isCli = CLI_SEAT_IDS.has(seat.id.toLowerCase());
+              const baseSeatId = seat.id.split(':inst:')[0].toLowerCase();
+              const isCli = CLI_SEAT_IDS.has(baseSeatId);
               const isRunning = Boolean(takeover?.isProcessRunning);
               const isProxied = Boolean(takeover?.isTakenOver && seat.enabled);
 
@@ -804,8 +821,21 @@ export const RightInspector: React.FC<Props> = ({
               }
 
               const seatLower = seat.id.toLowerCase();
+              const managedQuotaSuffix = seatAccountPlatform === 'cursor'
+                ? '月度配额'
+                : seatAccountPlatform === 'copilot'
+                  ? '高级请求'
+                  : seatAccountPlatform === 'kiro' || seatAccountPlatform === 'windsurf'
+                    ? 'Credits 配额'
+                    : seatAccountPlatform === 'zed'
+                      ? 'AI 用量'
+                      : seatAccountPlatform === 'trae'
+                        ? '快速请求'
+                        : seatAccountPlatform === 'codebuddy'
+                          ? '资源包额度'
+                          : '官方 5h / 7d';
               const providerTitle = hasManagedLiveBuckets
-                ? `${activePlatformAccount?.quota?.planLabel || activeSeatPool?.displayName || seat.name} · 官方 5h / 7d`
+                ? `${activePlatformAccount?.quota?.planLabel || activeSeatPool?.displayName || seat.name} · ${managedQuotaSuffix}`
                 : seatLower === 'chatgpt' || seatLower === 'codex'
                   ? 'Codex · 官方 5h / 7d'
                   : seatLower === 'claude'
@@ -814,7 +844,17 @@ export const RightInspector: React.FC<Props> = ({
                       ? 'Cursor · 月度配额'
                       : seatLower.includes('copilot') || seatLower === 'vscode'
                         ? 'Copilot · 高级请求'
-                        : `${seat.name} · 5h / 7d`;
+                        : seatLower === 'kiro'
+                          ? 'Kiro · Credits 配额'
+                          : seatLower === 'windsurf'
+                            ? 'Windsurf · Credits 配额'
+                            : seatLower === 'zed'
+                              ? 'Zed · AI 用量'
+                              : seatLower === 'trae'
+                                ? 'Trae · 快速请求'
+                                : seatLower === 'codebuddy'
+                                  ? 'CodeBuddy · 资源包额度'
+                                  : `${seat.name} · 5h / 7d`;
 
               const agyRefreshMin = overview?.preferences?.accountQuotaRefreshMinutes ?? 5;
               const managedSyncHint = (() => {
@@ -856,6 +896,7 @@ export const RightInspector: React.FC<Props> = ({
                     <div className={`ipq-bars ${livePlatformBuckets.length === 1 ? 'single' : ''}`}>
                       {livePlatformBuckets.slice(0, 4).map((b, bIdx) => {
                         const isBlocked = Boolean(b.blockedByWeekly);
+                        const isUnlimited = b.period === 'unlimited';
                         const shortLabel = CANONICAL_AGY_BUCKET_META[b.key]?.shortLabel ?? b.label.replace(/\s*·\s*/g, ' ');
                         const shortReset = (b.resetHint ?? '').replace(/\s*重置$/, '');
                         const spanFull = livePlatformBuckets.length === 3 && bIdx === 2;
@@ -864,22 +905,22 @@ export const RightInspector: React.FC<Props> = ({
                             <div className="q-metric-top">
                               <span className="q-name">{shortLabel}</span>
                               <span className={`q-pct ${isBlocked ? 'neutral' : b.tone}`}>
-                                {isBlocked ? '—' : `${b.remainingPercent}%`}
+                                {isBlocked ? '—' : isUnlimited ? '∞' : `${b.remainingPercent}%`}
                               </span>
                             </div>
                             <div className="q-track">
                               {!isBlocked && (
                                 <div
                                   className={`q-fill ${b.tone}`}
-                                  style={{ width: `${Math.max(2, Math.min(100, b.remainingPercent))}%` }}
+                                  style={{ width: `${isUnlimited ? 100 : Math.max(2, Math.min(100, b.remainingPercent))}%` }}
                                 />
                               )}
                             </div>
                             <div className="q-sub">
                               <span style={isBlocked ? { color: 'var(--accent-coral-text)' } : undefined}>
-                                {isBlocked ? '7d 耗尽' : '余'}
+                                {isBlocked ? '7d 耗尽' : isUnlimited ? '无限制' : '余'}
                               </span>
-                              {!isBlocked && <span className="mono">{shortReset || '实时'}</span>}
+                              {!isBlocked && <span className="mono">{shortReset || (isUnlimited ? '不限量' : '实时')}</span>}
                             </div>
                           </div>
                         );
@@ -1273,7 +1314,8 @@ export const RightInspector: React.FC<Props> = ({
                       style={{
                         borderRadius: 7,
                         padding: '5px 7px',
-                        background: 'rgba(10, 14, 30, 0.24)',
+                        background: 'var(--bg-surface-soft)',
+                        border: '1px solid var(--border-subtle)',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 2

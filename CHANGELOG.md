@@ -2,6 +2,24 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.6.0] - 2026-12-04
+
+### 🚀 全 22 款 AI 席位多账号池闭环、Refresh Token 防失效引擎与全项目三维度安全审计
+- **Phase 2 / Phase 3 / Phase 4 多应用账号池全面覆盖（20 平台 / 22 席位）**：
+  - **Phase 2**：接入 **Cursor**（Deep-Control 无端口轮询 + `state.vscdb` 单事务原子切号）、**GitHub Copilot**（Device Code 授权 + `hosts.json`/`apps.json` 同步）、**Kiro**（AWS OIDC Device Code + `{clientIdHash}.json` 成套写入 + 封禁 403 切号锁）及分平台 429 指数退避。
+  - **Phase 3**：接入 **Windsurf**（OAuth + `state.vscdb`）、**Zed**（RSA-OAEP 2048 本地加密握手 + Windows Credential Manager）、**Trae**（国际版 `trae.ai` / 国内版 `trae.cn` + `storage.json` 无损合并）、**CodeBuddy**（国际版/国内版零端口轮询 + CLI/IDE 同步）。
+  - **Phase 4**：接入剩余 9 款通用 CLI API-Key 席位（`Grok Build` / `OpenCode` / `OpenClaw` / `Hermes` / `Pi` / `MiniMax Code` / `Kimi Code` / `DeepSeek Harness` / `Oh-My-Pi`），推出**一次性自毁脚本安全环境变量注入**（绝不在命令行参数暴露明文 Key），前端升级 20 平台三行可折叠切换栏与编辑弹窗。
+- **Refresh Token 防失效 4 重工程加固**：
+  - **单账号刷新互斥锁**：防止后台巡检、手动检活与切号前续期并发触发 RT 轮换撞车。
+  - **按需懒刷新（Lazy Refresh）**：`access_token` 距过期仍有 >5 分钟余量时直接复用查询配额，仅临期或 401 时消耗 RT 刷新。
+  - **激活号磁盘比新吸收 + 轮换 RT 原子回写**：刷新前自动吸收本机 CLI 刚轮换的新 RT；Hub 轮换出新 RT 后立即原子回写本机活跃凭据，防旧 RT 重放吊销。
+  - **休眠号 7 天保活心跳 + WebDAV 较新 RT 合并**：闲置账号按 7 天低频经绑定出口保活；多设备 WebDAV 拉取逐号保留较新 RT，防止旧备份回滚。
+- **三维度全项目深度审计与全量加固（P0/P1/P2 清零）**：
+  - 封闭生产环境 loopback 明文直连绕过，为 Windsurf / Trae / CodeBuddy 增设 HTTPS 官方域名白名单防 SSRF；修复 PowerShell 弯单引号/换行及 macOS/CMD `NO_PROXY` 注入；封堵 Kiro `client_id_hash` 路径穿越；`/secrets` 收紧 `Sec-Fetch-Site` 为白名单；VLESS UUID 与订阅代理凭据全面脱敏。
+  - 消除 UTF-8 字节切片 panic 隐患，修复前端保险箱抽屉异步竞态、浅色主题对比度及演示隐私模式全链路脱敏；全套 **66 项 Rust 自动化测试**与前端 TypeScript 构建全部通过。
+
+---
+
 ## [v2.1.0] - 2026-12-01
 
 ### 🛡️ 防风控深度升级：席位省流智能分流、SS-2022/DoH/Multiplex 与一键 5 维防泄露体检

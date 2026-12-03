@@ -240,11 +240,50 @@ fn resolve_account_route(
     resolve_route_for_seat(coord, "agy", preferred_node_id)
 }
 
-fn is_placeholder_agy_email(email: &str) -> bool {
+fn is_placeholder_platform_email(email: &str) -> bool {
     let trimmed = email.trim().to_ascii_lowercase();
-    trimmed.is_empty()
-        || (trimmed.ends_with("@antigravity.local")
-            && (trimmed.starts_with("local-") || trimmed.starts_with("backup-")))
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.ends_with(".local") {
+        return true;
+    }
+    if let Some((local_part, _)) = trimmed.split_once('@') {
+        if local_part.ends_with("-local")
+            || local_part.starts_with("local-")
+            || local_part.starts_with("backup-")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_placeholder_agy_email(email: &str) -> bool {
+    is_placeholder_platform_email(email)
+}
+
+fn merge_extra_secrets_json(existing: Option<&str>, incoming: Option<&str>) -> Option<String> {
+    match (existing, incoming) {
+        (None, None) => None,
+        (Some(e), None) => Some(e.to_string()),
+        (None, Some(i)) => Some(i.to_string()),
+        (Some(e), Some(i)) => {
+            if let (Ok(mut e_map), Ok(i_map)) = (
+                serde_json::from_str::<serde_json::Map<String, Value>>(e),
+                serde_json::from_str::<serde_json::Map<String, Value>>(i),
+            ) {
+                for (k, v) in i_map {
+                    if !v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                        e_map.insert(k, v);
+                    }
+                }
+                serde_json::to_string(&e_map).ok().or_else(|| Some(i.to_string()))
+            } else {
+                Some(i.to_string())
+            }
+        }
+    }
 }
 
 fn userinfo_only_oauth_cfg(coord: &HubCoordinator) -> OAuthClientConfig {
@@ -268,6 +307,7 @@ pub(crate) fn upsert_account_locked(
     let incoming_plat = aph_apps::normalize_platform_id(&incoming.platform)
         .unwrap_or(incoming.platform.as_str());
     let incoming_api_key = incoming.api_key_secret();
+    let incoming_is_placeholder = is_placeholder_platform_email(&incoming.email);
     let existing_idx = accounts.iter().position(|a| {
         let a_plat = aph_apps::normalize_platform_id(&a.platform).unwrap_or(a.platform.as_str());
         if !a_plat.eq_ignore_ascii_case(incoming_plat) {
@@ -276,29 +316,110 @@ pub(crate) fn upsert_account_locked(
         if incoming.auth_mode.eq_ignore_ascii_case("api_key")
             || a.auth_mode.eq_ignore_ascii_case("api_key")
         {
+            if !(incoming.auth_mode.eq_ignore_ascii_case("api_key")
+                && a.auth_mode.eq_ignore_ascii_case("api_key"))
+            {
+                return false;
+            }
             if let (Some(k1), Some(k2)) = (&incoming_api_key, a.api_key_secret()) {
-                return k1 == &k2;
+                fn norm_opt(s: Option<&str>) -> &str {
+                    s.map(str::trim).unwrap_or("")
+                }
+                return k1 == &k2
+                    && norm_opt(incoming.provider_meta.get("api_base_url").map(String::as_str))
+                        .eq_ignore_ascii_case(norm_opt(
+                            a.provider_meta.get("api_base_url").map(String::as_str),
+                        ))
+                    && norm_opt(incoming.provider_meta.get("model_override").map(String::as_str))
+                        .eq_ignore_ascii_case(norm_opt(
+                            a.provider_meta.get("model_override").map(String::as_str),
+                        ))
+                    && norm_opt(incoming.label.as_deref())
+                        .eq_ignore_ascii_case(norm_opt(a.label.as_deref()));
             }
             return false;
         }
-        if !incoming.email.trim().is_empty()
-            && !a.email.trim().is_empty()
+        // 多区服 / 多工作区平台隔离维度校验
+        if matches!(incoming_plat, "trae" | "codebuddy") {
+            let r1 = incoming
+                .provider_meta
+                .get("region_edition")
+                .map(String::as_str)
+                .unwrap_or("intl");
+            let r2 = a
+                .provider_meta
+                .get("region_edition")
+                .map(String::as_str)
+                .unwrap_or("intl");
+            if !r1.eq_ignore_ascii_case(r2) {
+                return false;
+            }
+        }
+        if incoming_plat == "codex" {
+            if let (Some(w1), Some(w2)) = (
+                incoming
+                    .provider_meta
+                    .get("chatgpt_account_id")
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+                a.provider_meta
+                    .get("chatgpt_account_id")
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+            ) {
+                if !w1.eq_ignore_ascii_case(w2) {
+                    return false;
+                }
+            }
+        }
+        if incoming_plat == "kiro" {
+            for dim in ["start_url", "idc_region"] {
+                if let (Some(v1), Some(v2)) = (
+                    incoming
+                        .provider_meta
+                        .get(dim)
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty()),
+                    a.provider_meta
+                        .get(dim)
+                        .map(String::as_str)
+                        .filter(|s| !s.trim().is_empty()),
+                ) {
+                    if !v1.eq_ignore_ascii_case(v2) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if !incoming_is_placeholder
+            && !is_placeholder_platform_email(&a.email)
             && a.email.eq_ignore_ascii_case(&incoming.email)
         {
             return true;
         }
-        incoming
+        if incoming
             .refresh_token
             .as_deref()
             .filter(|s| !s.is_empty())
             .zip(a.refresh_token.as_deref().filter(|s| !s.is_empty()))
             .is_some_and(|(r1, r2)| r1 == r2)
+        {
+            return true;
+        }
+        incoming_is_placeholder
+            && incoming
+                .access_token
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .zip(a.access_token.as_deref().filter(|s| !s.is_empty()))
+                .is_some_and(|(t1, t2)| t1 == t2)
     });
 
     if let Some(idx) = existing_idx {
         let a = &mut accounts[idx];
         if !incoming.email.trim().is_empty()
-            && (!is_placeholder_agy_email(&incoming.email) || is_placeholder_agy_email(&a.email))
+            && (!is_placeholder_platform_email(&incoming.email)
+                || is_placeholder_platform_email(&a.email))
         {
             a.email = incoming.email;
         }
@@ -321,19 +442,35 @@ pub(crate) fn upsert_account_locked(
             }
         }
         if incoming.extra_secrets.is_some() {
-            a.extra_secrets = incoming.extra_secrets;
+            a.extra_secrets = merge_extra_secrets_json(
+                a.extra_secrets.as_deref(),
+                incoming.extra_secrets.as_deref(),
+            );
         }
-        if incoming.refresh_token.is_some() {
-            a.refresh_token = incoming.refresh_token;
-        }
-        if incoming.access_token.is_some() {
-            a.access_token = incoming.access_token;
-        }
-        if incoming.id_token.is_some() {
-            a.id_token = incoming.id_token;
-        }
-        if incoming.expiry_timestamp > 0 {
-            a.expiry_timestamp = incoming.expiry_timestamp;
+        // RT 防旧回写覆盖（按 expiresAt 对比，覆盖所有 RT 轮换型平台：Claude / Codex / Kiro / CodeBuddy）
+        // 当捕获/离线导入的 Token 比保险库里已有 Token 更旧时，保留保险库中较新的 Token 与过期时间
+        let protect_fresher_rotating_token = matches!(
+            incoming_plat,
+            "claude" | "codex" | "kiro" | "codebuddy"
+        ) && (incoming.source.eq_ignore_ascii_case("local")
+            || (incoming.source.eq_ignore_ascii_case("rt") && incoming.quota.is_none()))
+            && a.access_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && a.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && a.expiry_timestamp > incoming.expiry_timestamp + 60;
+
+        if !protect_fresher_rotating_token {
+            if incoming.refresh_token.is_some() {
+                a.refresh_token = incoming.refresh_token;
+            }
+            if incoming.access_token.is_some() {
+                a.access_token = incoming.access_token;
+            }
+            if incoming.id_token.is_some() {
+                a.id_token = incoming.id_token;
+            }
+            if incoming.expiry_timestamp > 0 {
+                a.expiry_timestamp = incoming.expiry_timestamp;
+            }
         }
         if incoming
             .plan_tier
@@ -342,6 +479,7 @@ pub(crate) fn upsert_account_locked(
         {
             a.plan_tier = incoming.plan_tier;
         }
+        let incoming_verified_quota = incoming.quota.is_some();
         if incoming.quota.is_some() {
             a.quota = incoming.quota;
         }
@@ -377,13 +515,26 @@ pub(crate) fn upsert_account_locked(
         if !incoming.source.trim().is_empty() {
             a.source = incoming.source;
         }
-        a.status = incoming.status;
-        a.last_error = incoming.last_error;
+        // 封禁保护：已被远端确认 banned 的账号，除非新入库记录附带远端配额核验成功，否则不得洗白为 valid
+        let preserve_banned = a.status.eq_ignore_ascii_case("banned")
+            && !incoming.status.eq_ignore_ascii_case("banned")
+            && !incoming.status.eq_ignore_ascii_case("revoked")
+            && !incoming_verified_quota;
+        if !preserve_banned {
+            a.status = incoming.status;
+            a.last_error = incoming
+                .last_error
+                .map(|m| HubEventLogger::redact_secrets(&m));
+        }
         a.last_refreshed_at = incoming.last_refreshed_at.or(a.last_refreshed_at);
         a.clone()
     } else {
-        accounts.push(incoming.clone());
-        incoming
+        let mut clean_incoming = incoming;
+        clean_incoming.last_error = clean_incoming
+            .last_error
+            .map(|m| HubEventLogger::redact_secrets(&m));
+        accounts.push(clean_incoming.clone());
+        clean_incoming
     }
 }
 
@@ -960,10 +1111,11 @@ pub async fn api_query_agy_account_secrets(
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
     {
-        if sfs.eq_ignore_ascii_case("cross-site") {
+        let norm = sfs.trim();
+        if !norm.eq_ignore_ascii_case("same-origin") && !norm.eq_ignore_ascii_case("none") {
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({ "message": "Forbidden: cross-site secret access denied" })),
+                Json(json!({ "message": "Forbidden: non-same-origin secret access denied" })),
             )
                 .into_response();
         }
@@ -1112,12 +1264,13 @@ pub async fn api_refresh_agy_account(
     State(coord): State<Arc<HubCoordinator>>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult {
+    let _acct_guard = coord.account_refresh_lock(&id).lock_owned().await;
     let oauth_candidates = match resolve_oauth_candidates(&coord) {
         Ok(c) => c,
         Err(e) => return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string()),
     };
 
-    let (rt, bound_node_id) = {
+    let (rt, existing_at, existing_exp, existing_email, bound_node_id) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(acct) = d.accounts.iter().find(|a| a.id == id) else {
             return err_json(StatusCode::NOT_FOUND, "未找到指定账号");
@@ -1125,13 +1278,79 @@ pub async fn api_refresh_agy_account(
         let Some(rt) = acct.refresh_token.clone().filter(|s| !s.is_empty()) else {
             return err_json(StatusCode::BAD_REQUEST, "该账号缺少 Refresh Token，无法刷新");
         };
-        (rt, acct.bound_node_id.clone())
+        (
+            rt,
+            acct.access_token.clone(),
+            acct.expiry_timestamp,
+            acct.email.clone(),
+            acct.bound_node_id.clone(),
+        )
     };
 
     let (landing, relay, iso) = match resolve_account_route(&coord, bound_node_id.as_deref()) {
         Ok(r) => r,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
     };
+
+    // 懒刷新保护：若现有 Access Token 距过期仍有 >5 分钟余量且非占位邮箱/非 Mock 测试，优先复用 AT 查配额，避免无意义消耗 RT
+    let has_oauth_override = coord
+        .oauth_endpoint_override
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some());
+    let now_ts = Utc::now().timestamp();
+    if !has_oauth_override && !is_placeholder_agy_email(&existing_email) {
+        if let Some(ref at) = existing_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && existing_exp > now_ts + 300)
+        {
+            let userinfo_cfg = userinfo_only_oauth_cfg(&coord);
+            if let Ok(u) = fetch_google_userinfo(
+                &coord.connector,
+                relay.as_ref(),
+                &landing,
+                &iso,
+                &userinfo_cfg,
+                at,
+            )
+            .await
+            {
+                let quota_snap = best_effort_fetch_agy_quota(
+                    &coord,
+                    relay.as_ref(),
+                    &landing,
+                    &iso,
+                    Some(at),
+                )
+                .await;
+                let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) else {
+                    return err_json(StatusCode::NOT_FOUND, "账号已被删除");
+                };
+                if let Some(q) = quota_snap {
+                    if q.plan_tier.is_some() {
+                        acct.plan_tier = q.plan_tier.clone();
+                    }
+                    acct.quota = Some(q);
+                }
+                if !is_placeholder_agy_email(&u.email) {
+                    acct.email = u.email;
+                }
+                if u.display_name.is_some() {
+                    acct.display_name = u.display_name;
+                }
+                acct.status = "valid".to_string();
+                acct.last_error = None;
+                acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                let (ae, art) = coord.read_cached_local_active_hints();
+                let dto = acct.to_public_dto(ae.as_deref(), art.as_deref());
+                let _ = coord.store.save(&d);
+                coord.bump_revision();
+                return ok_json(json!({ "ok": true, "nodeName": landing.name, "account": dto, "lazyReusedToken": true }));
+            }
+        }
+    }
 
     match refresh_token_auto_match(&coord, relay.as_ref(), &landing, &iso, &oauth_candidates, &rt).await {
         Ok((tok, oauth_cfg)) => {
@@ -1215,8 +1434,9 @@ fn legacy_migration_attempt_map() -> &'static std::sync::Mutex<std::collections:
 }
 
 const LEGACY_MIGRATION_COOLDOWN_SECS: i64 = 30 * 60;
+const AGY_DORMANT_KEEPALIVE_SECS: i64 = 7 * 24 * 3600;
 
-/// 后台定时静默刷新到期的 Antigravity 账号配额（尊重 60s 缓存防抖、用户设定刷新周期、单号专属出口隔离，并对旧版本非规范缓存自动执行一次性升级迁刷）
+/// 后台定时静默刷新到期的 Antigravity 账号配额（尊重 60s 缓存防抖、用户设定刷新周期、单号专属出口隔离，并对休眠超 7 天账号低频保活防闲置过期）
 pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) -> bool {
     let (interval_mins, refresh_all, candidates_snapshot) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1238,14 +1458,14 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        // (is_active, is_legacy_migration, needs_identity_heal, id, rt, existing_at, exp_ts, bound_node_id)
-        let mut due: Vec<(bool, bool, bool, String, String, Option<String>, i64, Option<String>)> =
+        // (is_active, is_legacy_migration, is_keepalive, needs_identity_heal, id, rt, existing_at, exp_ts, bound_node_id)
+        let mut due: Vec<(bool, bool, bool, bool, String, String, Option<String>, i64, Option<String>)> =
             Vec::new();
         for a in &d.accounts {
             if !a.platform.eq_ignore_ascii_case("antigravity") {
                 continue;
             }
-            if a.status.eq_ignore_ascii_case("revoked") {
+            if a.status.eq_ignore_ascii_case("revoked") || a.status.eq_ignore_ascii_case("banned") {
                 continue;
             }
             let Some(rt) = a.refresh_token.clone().filter(|s| !s.trim().is_empty()) else {
@@ -1274,6 +1494,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                     due.push((
                         is_active,
                         true,
+                        false,
                         needs_identity_heal,
                         a.id.clone(),
                         rt,
@@ -1283,6 +1504,29 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                     ));
                     continue;
                 }
+            }
+
+            // 休眠号 7 天低频保活心跳：即使未勾选刷新全部账号，也定期为闲置号轻刷一次防 RT 闲置过期
+            let last_ref_ts = a
+                .last_refreshed_at
+                .map(|dt| dt.timestamp())
+                .unwrap_or_else(|| a.created_at.timestamp());
+            let dormant_keepalive_due = !is_active
+                && now_ts - last_ref_ts >= AGY_DORMANT_KEEPALIVE_SECS
+                && now_ts - attempt_map.get(&a.id).copied().unwrap_or(0) >= LEGACY_MIGRATION_COOLDOWN_SECS;
+            if dormant_keepalive_due {
+                due.push((
+                    false,
+                    false,
+                    true,
+                    needs_identity_heal,
+                    a.id.clone(),
+                    rt,
+                    a.access_token.clone(),
+                    a.expiry_timestamp,
+                    a.bound_node_id.clone(),
+                ));
+                continue;
             }
 
             if mins <= 0 {
@@ -1303,6 +1547,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
             due.push((
                 is_active,
                 false,
+                false,
                 needs_identity_heal,
                 a.id.clone(),
                 rt,
@@ -1311,8 +1556,8 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                 a.bound_node_id.clone(),
             ));
         }
-        // 优先刷新当前激活账号，其次一次性升级迁刷/占位邮箱自愈账号
-        due.sort_by_key(|item| (!item.0, !item.1));
+        // 优先刷新当前激活账号，其次一次性升级迁刷/占位邮箱自愈账号，最后休眠保活账号
+        due.sort_by_key(|item| (!item.0, !item.1, item.2));
         (mins, all, due)
     };
 
@@ -1327,7 +1572,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
     let mut refreshed_cnt = 0usize;
     let mut migrated_cnt = 0usize;
 
-    for (idx, (is_active, is_migration, needs_identity_heal, id, rt, existing_at, exp_ts, bound_node_id)) in
+    for (idx, (is_active, is_migration, is_keepalive, needs_identity_heal, id, rt, existing_at, exp_ts, bound_node_id)) in
         candidates_snapshot.into_iter().enumerate()
     {
         if coord.shutdown_token.is_cancelled() {
@@ -1336,7 +1581,8 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
         if idx > 0 {
             tokio::time::sleep(Duration::from_millis(800)).await;
         }
-        if is_migration {
+        let _acct_guard = coord.account_refresh_lock(&id).lock_owned().await;
+        if is_migration || is_keepalive {
             if let Ok(mut map) = legacy_migration_attempt_map().lock() {
                 map.insert(id.clone(), Utc::now().timestamp());
             }
@@ -1346,7 +1592,11 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
         };
 
         let now_ts = Utc::now().timestamp();
-        let mut active_token = existing_at.filter(|s| !s.trim().is_empty() && exp_ts > now_ts + 120);
+        let mut active_token = if is_keepalive {
+            None
+        } else {
+            existing_at.filter(|s| !s.trim().is_empty() && exp_ts > now_ts + 300)
+        };
         let mut new_token_info: Option<(String, Option<String>, i64)> = None;
 
         // 优先复用未过期的 Access Token 直接拉取 Cloud Code 配额，零额外 OAuth 刷新开销
@@ -1356,8 +1606,8 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
             None
         };
 
-        // 若 Access Token 已过期或需要续期，再走专属节点刷新一次 OAuth Token
-        if quota_snap.is_none() || (needs_identity_heal && active_token.is_none()) {
+        // 若 Access Token 已过期、需休眠保活或需要续期，再走专属节点刷新一次 OAuth Token
+        if is_keepalive || quota_snap.is_none() || (needs_identity_heal && active_token.is_none()) {
             if let Some(ref cands) = oauth_candidates {
                 if let Ok((tok, _cfg)) =
                     refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, cands, &rt).await
@@ -1519,7 +1769,8 @@ pub async fn api_switch_agy_account(
         }
     }
 
-    // Step 2: 经目标专属节点刷新 Access Token（自动适配本机 Antigravity 授权组件；未发现时若已有 Token 则降级复用）
+    // Step 2: 经目标专属节点刷新 Access Token（加单账号互斥锁防止与后台巡检并发）
+    let _acct_guard = coord.account_refresh_lock(&id).lock_owned().await;
     let now_ts = Utc::now().timestamp();
     let fresh_bundle = match resolve_oauth_candidates(&coord) {
         Ok(candidates) => {
@@ -2025,9 +2276,26 @@ async fn complete_oauth_exchange_inner(
     Ok((dto, landing.name))
 }
 
+pub(crate) fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn oauth_html_page(ok: bool, title: &str, detail: &str, auto_close: bool) -> String {
     let icon = if ok { "✅" } else { "❌" };
     let color = if ok { "#4ade80" } else { "#f87171" };
+    let safe_title = html_escape(title);
+    let safe_detail = html_escape(detail);
     let script = if auto_close {
         "<script>setTimeout(function(){window.close();},1800);</script>"
     } else {
@@ -2038,7 +2306,7 @@ fn oauth_html_page(ok: bool, title: &str, detail: &str, auto_close: bool) -> Str
          <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0d1117;color:#f1f4fa;display:grid;place-items:center;min-height:100vh;margin:0;}}\
          .box{{background:#161b22;border:1px solid rgba(108,120,255,.35);border-radius:14px;padding:28px 34px;max-width:460px;text-align:center;line-height:1.6;}}\
          h2{{color:{color};margin:0 0 10px;font-size:20px;}}p{{margin:0;color:#cbd5e1;font-size:14px;}}</style></head>\
-         <body><div class='box'><h2>{icon} {title}</h2><p>{detail}</p>{script}</div></body></html>"
+         <body><div class='box'><h2>{icon} {safe_title}</h2><p>{safe_detail}</p>{script}</div></body></html>"
     );
     format!(
         "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2252,36 +2520,45 @@ pub async fn api_oauth_start(
         let timeout = tokio::time::sleep(OAUTH_FLOW_WAIT_TIMEOUT);
         tokio::pin!(timeout);
         loop {
-            let accepted = tokio::select! {
+            let accept_res = tokio::select! {
                 _ = bg_ct.cancelled() => break,
                 _ = bg_coord.shutdown_token.cancelled() => break,
                 _ = &mut timeout => {
                     mark_oauth_session_error(&bg_coord, &bg_sid, "OAuth 授权监听已超时（10 分钟），请重新发起");
                     break;
                 }
-                res = accept_optional_listener(&listeners.ipv4) => res.ok().map(|(s, _)| s),
-                res = accept_optional_listener(&listeners.ipv6) => res.ok().map(|(s, _)| s),
+                res = accept_optional_listener(&listeners.ipv4) => res,
+                res = accept_optional_listener(&listeners.ipv6) => res,
             };
-            if let Some(stream) = accepted {
-                if let Some(outcome) =
-                    handle_single_oauth_http_conn(stream, listen_port, &bg_state).await
-                {
-                    match outcome {
-                        Ok((code, state)) => {
-                            let _ = complete_oauth_exchange(
-                                Arc::clone(&bg_coord),
-                                bg_sid.clone(),
-                                code,
-                                state,
-                            )
-                            .await;
-                        }
-                        Err(e) => {
-                            mark_oauth_session_error(&bg_coord, &bg_sid, &e);
-                        }
-                    }
-                    break;
+            let stream = match accept_res {
+                Ok((s, _)) => s,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
                 }
+            };
+            let handled = tokio::select! {
+                _ = bg_ct.cancelled() => break,
+                _ = bg_coord.shutdown_token.cancelled() => break,
+                out = handle_single_oauth_http_conn(stream, listen_port, &bg_state) => out,
+            };
+            if let Some(outcome) = handled {
+                drop(listeners);
+                match outcome {
+                    Ok((code, state)) => {
+                        let _ = complete_oauth_exchange(
+                            Arc::clone(&bg_coord),
+                            bg_sid.clone(),
+                            code,
+                            state,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        mark_oauth_session_error(&bg_coord, &bg_sid, &e);
+                    }
+                }
+                break;
             }
         }
     });

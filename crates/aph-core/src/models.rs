@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.3.0";
+    pub const VERSION: &'static str = "2.6.0";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -297,16 +297,25 @@ impl ProxyNode {
             && self.username.as_deref().is_some_and(|u| !u.is_empty())
     }
 
-    /// 用于去重的唯一指纹（协议 + 主机 + 端口 + 用户名/方法）
+    /// 用于去重的唯一指纹（协议 + 主机 + 端口 + 用户名/方法；敏感 UUID 做摘要防泄露）
     pub fn fingerprint(&self) -> String {
         let host = self.host.trim().to_lowercase();
-        let user = self.username.as_deref().map(str::trim).unwrap_or("");
+        let raw_user = self.username.as_deref().map(str::trim).unwrap_or("");
+        let user_part = if self.is_sensitive_username() {
+            let digest = Sha256::digest(raw_user.as_bytes());
+            format!("sha256:{}", hex::encode(&digest[..8]))
+        } else {
+            raw_user.to_string()
+        };
         let method = self
             .method
             .as_deref()
             .map(|m| m.trim().to_lowercase())
             .unwrap_or_default();
-        format!("{}|{}|{}|{}|{}", self.protocol, host, self.port, user, method)
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.protocol, host, self.port, user_part, method
+        )
     }
 
     /// 节点核心配置不可变指纹摘要（与 C# `ProxyNode.ConfigSnapshotHash` 字节级一致）
@@ -360,6 +369,7 @@ impl ProxyNode {
         });
 
         let has_pwd = self.password.as_deref().is_some_and(|p| !p.is_empty());
+        let sensitive_user = self.is_sensitive_username();
         Self {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -367,9 +377,13 @@ impl ProxyNode {
             protocol: self.protocol,
             host: self.host.clone(),
             port: self.port,
-            username: self.username.clone(),
+            username: if sensitive_user {
+                None
+            } else {
+                self.username.clone()
+            },
             password: None,
-            has_credential: has_pwd || self.has_credential || extra_has_secret,
+            has_credential: has_pwd || sensitive_user || self.has_credential || extra_has_secret,
             method: self.method.clone(),
             sni: self.sni.clone(),
             allow_insecure: self.allow_insecure,
@@ -950,7 +964,19 @@ impl SubscriptionSource {
             group: self.group.clone(),
             host_hint,
             masked_url,
-            proxy_url: self.proxy_url.clone(),
+            proxy_url: self.proxy_url.as_deref().map(|raw| {
+                let trimmed = raw.trim();
+                if let Ok(mut parsed) = url::Url::parse(trimmed) {
+                    if !parsed.username().is_empty() || parsed.password().is_some() {
+                        let _ = parsed.set_username("***");
+                        if parsed.password().is_some() {
+                            let _ = parsed.set_password(Some("***"));
+                        }
+                        return parsed.to_string();
+                    }
+                }
+                trimmed.to_string()
+            }),
             auto_refresh_hours: self.auto_refresh_hours,
             last_synced_at: self.last_synced_at,
             node_count: self.node_count,
@@ -1644,19 +1670,46 @@ impl Default for ManagedAccount {
 }
 
 impl ManagedAccount {
-    /// 读取加密扩展凭据中的 API Key 明文（仅内存使用，切勿直接下发至公共列表接口）
-    pub fn api_key_secret(&self) -> Option<String> {
+    /// 读取加密扩展凭据 JSON 中的任意键值（如 apiKey / kiro_client_id / kiro_client_secret，仅内存使用）
+    pub fn extra_secret_field(&self, key: &str) -> Option<String> {
         let raw = self.extra_secrets.as_deref()?.trim();
         if raw.is_empty() {
             return None;
         }
         let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-        val.get("apiKey")
-            .or_else(|| val.get("api_key"))
+        val.get(key)
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
+    }
+
+    /// 写入或移除加密扩展凭据 JSON 中的指定键值
+    pub fn set_extra_secret_field(&mut self, key: &str, value: Option<String>) {
+        let mut obj = self
+            .extra_secrets
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok())
+            .unwrap_or_default();
+        match value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => {
+                obj.insert(key.to_string(), serde_json::Value::String(v.to_string()));
+            }
+            None => {
+                obj.remove(key);
+            }
+        }
+        self.extra_secrets = if obj.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&obj).ok()
+        };
+    }
+
+    /// 读取加密扩展凭据中的 API Key 明文（仅内存使用，切勿直接下发至公共列表接口）
+    pub fn api_key_secret(&self) -> Option<String> {
+        self.extra_secret_field("apiKey")
+            .or_else(|| self.extra_secret_field("api_key"))
     }
 
     /// 写入或清空加密扩展凭据中的 API Key
@@ -1837,6 +1890,9 @@ pub struct PlatformPoolSummaryDto {
     pub active_email: Option<String>,
     pub active_auth_mode: Option<String>,
     pub local_detected: bool,
+    /// 该平台因触发 429 限流而处于指数退避冷却的剩余秒数（0 表示正常无冷却）
+    #[serde(default)]
+    pub cooldown_remaining_secs: i64,
     pub accounts: Vec<AccountPublicDto>,
 }
 

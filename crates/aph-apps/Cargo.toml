@@ -18,6 +18,7 @@ tokio.workspace = true
 hmac.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+rsa.workspace = true
 url.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true

@@ -4004,21 +4004,71 @@ html[data-theme="light"] .q-cell {
 
 .platform-switcher-bar {
   display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px 10px;
   border-radius: 13px;
   background: var(--bg-card);
   border: 1px solid var(--divider);
 }
+.plat-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.plat-row-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  min-width: 52px;
+  padding-left: 2px;
+  user-select: none;
+}
+.region-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(10, 14, 28, 0.42);
+  border: 1px solid var(--divider);
+}
+html[data-theme="light"] .region-seg {
+  background: rgba(15, 23, 42, 0.05);
+}
+.region-opt {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.region-opt.active {
+  background: rgba(108, 120, 255, 0.22);
+  border-color: rgba(108, 120, 255, 0.45);
+  color: var(--text-primary);
+}
+.agy-pill.sky {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.34);
+  color: #7dd3fc;
+}
+html[data-theme="light"] .agy-pill.sky {
+  color: #0369a1;
+}
 .plat-switch-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 10px;
+  gap: 6px;
+  padding: 5px 9px;
   border-radius: 9px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-secondary);
   background: rgba(128, 138, 178, 0.06);
@@ -4026,6 +4076,7 @@ html[data-theme="light"] .q-cell {
   cursor: pointer;
   transition: all 0.16s ease;
   font-family: var(--font-sans);
+  white-space: nowrap;
 }
 .plat-switch-pill:hover {
   background: rgba(108, 120, 255, 0.12);
@@ -4085,14 +4136,15 @@ html[data-theme="light"] .plat-switch-pill.active .plat-switch-ico {
   background: rgba(108, 120, 255, 0.34);
   color: #fff;
 }
+html[data-theme="light"] .plat-switch-pill.active .plat-switch-cnt {
+  background: rgba(79, 70, 229, 0.16);
+  color: #3730a3;
+}
 .plat-switch-divider {
   width: 1px;
   height: 18px;
   background: var(--divider);
   margin: 0 2px;
-}
-.acc-quota-grid.cols-3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .ipq-bars .q-cell.span-full {
   grid-column: 1 / -1;
@@ -4107,9 +4159,70 @@ html[data-theme="light"] .plat-switch-pill.active .plat-switch-ico {
   flex-direction: column;
   gap: 5px;
 }
+html[data-theme="light"] .device-code-banner {
+  background: rgba(241, 245, 255, 0.94);
+  border-color: rgba(16, 185, 129, 0.45);
+}
 .device-code-digits {
   font-size: 26px;
   font-weight: 800;
   letter-spacing: 0.16em;
   color: var(--accent-emerald-text);
+}
+.zed-fp-code {
+  font-size: 15px;
+  font-weight: 700;
+  color: #7dd3fc;
+}
+html[data-theme="light"] .zed-fp-code {
+  color: #0369a1;
+}
+.btn-primary {
+  background: var(--accent-indigo);
+  color: #ffffff;
+  border-color: transparent;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-indigo-hover);
+}
+.nordic-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  box-shadow: var(--shadow-card);
+}
+.agy-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.agy-import-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--accent-coral-soft);
+  border: 1px solid rgba(244, 63, 94, 0.32);
+  color: var(--accent-coral-text);
+  max-height: 128px;
+  overflow-y: auto;
+}
+.agy-account-card.is-banned {
+  border-color: rgba(244, 63, 94, 0.54);
+  background: linear-gradient(180deg, rgba(244, 63, 94, 0.07), var(--bg-card) 42%);
+}
+.agy-ban-alert {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--accent-coral-text);
+  background: var(--accent-coral-soft);
+  border: 1px solid rgba(244, 63, 94, 0.38);
+  border-radius: 9px;
+  padding: 7px 10px;
 }

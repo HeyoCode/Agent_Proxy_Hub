@@ -62,3 +62,32 @@ export function maskEmail(email: string | null | undefined, privacyMode: boolean
   const domain = email.slice(at + 1);
   return `${user.slice(0, Math.min(2, user.length))}***@${domain}`;
 }
+
+export function maskUrlHost(rawUrl: string | null | undefined, privacyMode: boolean): string {
+  if (!rawUrl) return '—';
+  if (!privacyMode) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    return `${u.protocol}//${maskHost(u.hostname, true)}${u.port ? `:${u.port}` : ''}${u.pathname !== '/' ? '/•••' : ''}`;
+  } catch {
+    return maskGeneric(rawUrl, true);
+  }
+}
+
+export function maskApiKeyValue(key: string, reveal: boolean, privacyMode: boolean): string {
+  if (privacyMode || !reveal) {
+    if (key.length <= 8) return '••••••••';
+    return `${key.slice(0, 4)}••••${key.slice(-4)}`;
+  }
+  return key;
+}
+
+/** 面向 Toast、横幅与步骤详情的通用隐私脱敏（仅在开启演示/隐私模式时生效） */
+export function maskSensitiveText(text: string | null | undefined, privacyMode: boolean): string {
+  if (!text) return '';
+  if (!privacyMode) return text;
+  let out = text.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, m => maskEmail(m, true));
+  out = out.replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, m => maskIp(m, true));
+  out = out.replace(/https?:\/\/[^\s)）"']+/g, m => maskUrlHost(m, true));
+  return out;
+}

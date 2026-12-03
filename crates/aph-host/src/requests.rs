@@ -433,9 +433,12 @@ pub struct AccountSwitchRequest {
     /// CLI 类应用可选：切号同时新开专线终端
     #[serde(default)]
     pub launch_terminal: Option<bool>,
-    /// Gemini CLI 可选：以独立 GEMINI_CLI_HOME 启动隔离终端（不覆盖全局 ~/.gemini）
+    /// Gemini CLI / Copilot 可选：以独立目录（GEMINI_CLI_HOME / VS Code --user-data-dir）启动隔离会话
     #[serde(default)]
     pub isolated_home: Option<bool>,
+    /// Cursor 可选：写 state.vscdb 前安全关闭运行中的 Cursor 进程（防止 SQLite WAL 锁）
+    #[serde(default)]
+    pub close_running_app: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -447,9 +450,15 @@ pub struct AccountOAuthStartRequest {
     pub label: Option<String>,
     #[serde(default)]
     pub open_browser: Option<bool>,
-    /// "oauth"（默认）| "device_code"（Codex 免 1455 端口冲突）
+    /// "oauth"（默认）| "device_code"（Codex / Copilot / Kiro AWS OIDC）
     #[serde(default)]
     pub mode: Option<String>,
+    /// Kiro AWS OIDC 区域（默认 us-east-1）
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Kiro AWS Builder ID / 企业 IAM Identity Center Start URL
+    #[serde(default)]
+    pub start_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]

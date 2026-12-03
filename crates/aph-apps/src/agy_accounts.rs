@@ -102,6 +102,7 @@ pub enum OAuthError {
     Revoked(String),
     InvalidClient(String),
     ConfigMissing(String),
+    RateLimited(String),
     Network(String),
     Protocol(String),
 }
@@ -112,6 +113,7 @@ impl std::fmt::Display for OAuthError {
             Self::Revoked(s)
             | Self::InvalidClient(s)
             | Self::ConfigMissing(s)
+            | Self::RateLimited(s)
             | Self::Network(s)
             | Self::Protocol(s) => write!(f, "{s}"),
         }
@@ -1398,7 +1400,7 @@ pub async fn http_json_over_node(
     extra_headers: &[(&str, &str)],
     body: Option<(&str, &str)>,
 ) -> Result<(u16, String), OAuthError> {
-    http_json_over_node_with_timeout(
+    http_json_over_node_with_options(
         connector,
         relay_node,
         landing_node,
@@ -1408,6 +1410,7 @@ pub async fn http_json_over_node(
         extra_headers,
         body,
         15,
+        false,
     )
     .await
 }
@@ -1422,6 +1425,50 @@ async fn http_json_over_node_with_timeout(
     extra_headers: &[(&str, &str)],
     body: Option<(&str, &str)>,
     timeout_secs: u64,
+) -> Result<(u16, String), OAuthError> {
+    http_json_over_node_with_options(
+        connector,
+        relay_node,
+        landing_node,
+        settings,
+        method,
+        url_str,
+        extra_headers,
+        body,
+        timeout_secs,
+        false,
+    )
+    .await
+}
+
+fn contains_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                        | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn http_json_over_node_with_options(
+    connector: &UpstreamConnector,
+    relay_node: Option<&ProxyNode>,
+    landing_node: &ProxyNode,
+    settings: &IsolationSettings,
+    method: &str,
+    url_str: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<(&str, &str)>,
+    timeout_secs: u64,
+    allow_loopback_http: bool,
 ) -> Result<(u16, String), OAuthError> {
     let parsed = Url::parse(url_str).map_err(|e| OAuthError::Protocol(format!("无效 URL: {e}")))?;
     let scheme = parsed.scheme();
@@ -1438,10 +1485,23 @@ async fn http_json_over_node_with_timeout(
         path_and_query.push_str(q);
     }
 
-    let is_loopback_mock = scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1");
+    if contains_crlf_or_nul(method)
+        || method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || contains_crlf_or_nul(&path_and_query)
+        || contains_crlf_or_nul(&host)
+    {
+        return Err(OAuthError::Protocol(
+            "安全拦截：HTTP 请求行或主机名包含非法控制字符".to_string(),
+        ));
+    }
+
+    let is_loopback_mock = allow_loopback_http
+        && scheme == "http"
+        && (host == "127.0.0.1" || host == "localhost" || host == "::1");
     if scheme != "https" && !is_loopback_mock {
         return Err(OAuthError::Protocol(
-            "安全拦截：OAuth 请求仅允许 HTTPS（本地环回测试除外）".to_string(),
+            "安全拦截：上游请求仅允许 HTTPS 经代理出站".to_string(),
         ));
     }
 
@@ -1463,9 +1523,19 @@ async fn http_json_over_node_with_timeout(
     req_buf.push_str("Accept-Encoding: identity\r\n");
     req_buf.push_str("Connection: close\r\n");
     for (k, v) in extra_headers {
+        if !is_valid_http_header_name(k) || contains_crlf_or_nul(v) {
+            return Err(OAuthError::Protocol(
+                "安全拦截：HTTP 请求头包含非法名称或换行控制字符".to_string(),
+            ));
+        }
         req_buf.push_str(&format!("{k}: {v}\r\n"));
     }
     let body_bytes = if let Some((ct, payload)) = body {
+        if contains_crlf_or_nul(ct) {
+            return Err(OAuthError::Protocol(
+                "安全拦截：Content-Type 包含非法控制字符".to_string(),
+            ));
+        }
         req_buf.push_str(&format!("Content-Type: {ct}\r\n"));
         req_buf.push_str(&format!("Content-Length: {}\r\n", payload.len()));
         payload.as_bytes()
@@ -1719,7 +1789,8 @@ pub async fn refresh_google_access_token(
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
     ]);
-    let (status, body) = http_json_over_node(
+    let allow_loopback = cfg.token_endpoint_override.is_some();
+    let (status, body) = http_json_over_node_with_options(
         connector,
         relay_node,
         landing_node,
@@ -1728,6 +1799,8 @@ pub async fn refresh_google_access_token(
         endpoint,
         &[("User-Agent", NATIVE_OAUTH_USER_AGENT)],
         Some(("application/x-www-form-urlencoded", &form)),
+        15,
+        allow_loopback,
     )
     .await?;
     parse_oauth_token_response(status, &body)
@@ -1754,7 +1827,8 @@ pub async fn exchange_google_auth_code(
         ("redirect_uri", redirect_uri),
         ("grant_type", "authorization_code"),
     ]);
-    let (status, body) = http_json_over_node(
+    let allow_loopback = cfg.token_endpoint_override.is_some();
+    let (status, body) = http_json_over_node_with_options(
         connector,
         relay_node,
         landing_node,
@@ -1763,6 +1837,8 @@ pub async fn exchange_google_auth_code(
         endpoint,
         &[("User-Agent", NATIVE_OAUTH_USER_AGENT)],
         Some(("application/x-www-form-urlencoded", &form)),
+        15,
+        allow_loopback,
     )
     .await?;
     parse_oauth_token_response(status, &body)
@@ -1782,7 +1858,8 @@ pub async fn fetch_google_userinfo(
         .as_deref()
         .unwrap_or(GOOGLE_OAUTH_USERINFO_URL);
     let auth_header = format!("Bearer {access_token}");
-    let (status, body) = http_json_over_node(
+    let allow_loopback = cfg.userinfo_endpoint_override.is_some();
+    let (status, body) = http_json_over_node_with_options(
         connector,
         relay_node,
         landing_node,
@@ -1791,6 +1868,8 @@ pub async fn fetch_google_userinfo(
         endpoint,
         &[("Authorization", &auth_header)],
         None,
+        15,
+        allow_loopback,
     )
     .await?;
 

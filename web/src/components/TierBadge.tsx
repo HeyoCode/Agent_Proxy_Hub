@@ -29,7 +29,7 @@ export function normalizeTierBadge(raw?: string | null, provider?: string): Norm
   if (lower.includes('ultra')) {
     return { text: '★ ULTRA', className: 'tier-ultra' };
   }
-  if (lower.includes('max')) {
+  if (/\bmax\b/.test(lower) || lower.startsWith('max ')) {
     const label = lower.includes('20') ? 'MAX 20X' : lower.includes('5') ? 'MAX 5X' : 'MAX';
     return { text: label, className: 'tier-max' };
   }
@@ -56,8 +56,8 @@ export function normalizeTierBadge(raw?: string | null, provider?: string): Norm
       className: prov.includes('copilot') || prov.includes('vscode') ? 'tier-copilot' : 'tier-pro'
     };
   }
-  if (lower === 'api' || lower.includes('payg') || lower.includes('usage')) {
-    return { text: 'API', className: 'tier-copilot' };
+  if (lower === 'api' || lower === 'api key' || lower === 'api_key' || lower.includes('payg') || lower.includes('usage')) {
+    return { text: 'API KEY', className: 'tier-copilot' };
   }
   if (lower.includes('free') || lower.includes('standard') || lower.includes('hobby')) {
     return { text: 'FREE', className: 'tier-free' };

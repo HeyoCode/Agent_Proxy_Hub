@@ -42,6 +42,12 @@ static SINGLE_SECRET_URI_RE: Lazy<Regex> = Lazy::new(|| {
 static QUERY_SECRET_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)([?&])(token|key|password|auth|secret)=([^&\s]+)").unwrap()
 });
+static PROVIDER_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:sk-[A-Za-z0-9._-]{12,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z._-]{16,}|1//[0-9A-Za-z._-]{16,}|GOCSPX-[0-9A-Za-z_-]{16,}|gh[ousp]_[0-9A-Za-z_]{16,})").unwrap()
+});
+static JSON_SECRET_FIELD_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"(?i)("(?:access_token|refresh_token|id_token|api_key|apiKey|client_secret|clientSecret|password|totp_secret|secret)"\s*:\s*")([^"]+)(")"#).unwrap()
+});
 
 static DEFAULT_LOGGER: Lazy<HubEventLogger> = Lazy::new(|| HubEventLogger::new(None));
 
@@ -89,6 +95,8 @@ impl HubEventLogger {
         let s = URL_CREDS_RE.replace_all(&s, "://***:***@");
         let s = SINGLE_SECRET_URI_RE.replace_all(&s, "$1://[REDACTED]@");
         let s = QUERY_SECRET_RE.replace_all(&s, "$1$2=[REDACTED]");
+        let s = JSON_SECRET_FIELD_RE.replace_all(&s, "$1[REDACTED]$3");
+        let s = PROVIDER_TOKEN_RE.replace_all(&s, "[REDACTED_TOKEN]");
         s.into_owned()
     }
 

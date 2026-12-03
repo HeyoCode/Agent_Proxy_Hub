@@ -364,3 +364,159 @@ fn updater_release_parsing_and_security_allowlist() {
         Some(sha.as_str())
     );
 }
+
+#[test]
+fn webdav_multi_platform_phase1_to_phase4_roundtrip_and_zero_plaintext() {
+    let dir = TempDir::new().unwrap();
+    let store = HubStateStore::new(Some(dir.path())).unwrap();
+    let mut doc = store.load_or_create_default().unwrap();
+    doc.preferences.web_dav_sync_accounts = true;
+
+    let mut kiro_acct = ManagedAccount {
+        id: "acct_kiro_sync".to_string(),
+        platform: "kiro".to_string(),
+        email: "kiro.sync@aws.example".to_string(),
+        auth_mode: "device_code".to_string(),
+        refresh_token: Some("rt_kiro_secret_999".to_string()),
+        access_token: Some("at_kiro_secret_999".to_string()),
+        bound_node_id: Some("direct-phy".to_string()),
+        ..ManagedAccount::default()
+    };
+    kiro_acct.provider_meta.insert("idc_region".to_string(), "us-east-1".to_string());
+    kiro_acct.set_extra_secret_field("kiro_client_id", Some("cid_kiro_sync".to_string()));
+    kiro_acct.set_extra_secret_field("kiro_client_secret", Some("csec_kiro_ULTRA_SECRET".to_string()));
+
+    let mut ws_acct = ManagedAccount {
+        id: "acct_ws_sync".to_string(),
+        platform: "windsurf".to_string(),
+        email: "ws.sync@example.com".to_string(),
+        auth_mode: "oauth".to_string(),
+        access_token: Some("sk-ws-01-SYNC_SECRET".to_string()),
+        ..ManagedAccount::default()
+    };
+    ws_acct.provider_meta.insert("api_server_url".to_string(), "https://server.self-serve.windsurf.com".to_string());
+    ws_acct.set_extra_secret_field("windsurf_api_key", Some("sk-ws-01-SYNC_SECRET".to_string()));
+
+    let mut ds_acct = ManagedAccount {
+        id: "acct_ds_sync".to_string(),
+        platform: "deepseek-harness".to_string(),
+        email: "公司 DeepSeek 结算 Key".to_string(),
+        auth_mode: "api_key".to_string(),
+        plan_tier: Some("API KEY".to_string()),
+        ..ManagedAccount::default()
+    };
+    ds_acct.provider_meta.insert("api_base_url".to_string(), "https://api.deepseek.com/v1".to_string());
+    ds_acct.provider_meta.insert("model_override".to_string(), "deepseek-reasoner".to_string());
+    ds_acct.provider_meta.insert("active_profile".to_string(), "true".to_string());
+    ds_acct.set_api_key_secret(Some("sk-ds-WEBDAV_KEY_7788".to_string()));
+
+    let mut trae_acct = ManagedAccount {
+        id: "acct_trae_sync".to_string(),
+        platform: "trae".to_string(),
+        email: "trae.cn@163.com".to_string(),
+        auth_mode: "oauth".to_string(),
+        access_token: Some("jwt_trae_WEBDAV_SECRET".to_string()),
+        ..ManagedAccount::default()
+    };
+    trae_acct.provider_meta.insert("region_edition".to_string(), "cn".to_string());
+
+    doc.accounts = vec![kiro_acct, ws_acct, ds_acct, trae_acct];
+
+    // 1. 加密打包：密文中绝不可出现任何平台的明文 Token / API Key / Client Secret
+    let enc = WebDavSyncService::encrypt_document(&doc, "multi-plat-pass-2026").unwrap();
+    for leak in [
+        "csec_kiro_ULTRA_SECRET",
+        "rt_kiro_secret_999",
+        "sk-ws-01-SYNC_SECRET",
+        "sk-ds-WEBDAV_KEY_7788",
+        "jwt_trae_WEBDAV_SECRET",
+    ] {
+        assert!(!enc.contains(leak), "WebDAV 加密信封不得泄露明文 {leak}");
+    }
+
+    // 2. 解密还原 + 经 HubStateStore 加密落盘后再重新加载，全部扩展字段 100% 无损
+    let restored = WebDavSyncService::decrypt_document(&enc, "multi-plat-pass-2026").unwrap();
+    assert_eq!(restored.accounts.len(), 4);
+    store.save(&restored).unwrap();
+    let disk_raw = fs::read_to_string(store.state_path()).unwrap();
+    assert!(!disk_raw.contains("csec_kiro_ULTRA_SECRET"));
+    assert!(!disk_raw.contains("sk-ds-WEBDAV_KEY_7788"));
+
+    let reloaded = store.load_or_create_default().unwrap();
+    let k = reloaded.accounts.iter().find(|a| a.id == "acct_kiro_sync").unwrap();
+    assert_eq!(k.extra_secret_field("kiro_client_secret").as_deref(), Some("csec_kiro_ULTRA_SECRET"));
+    let ds = reloaded.accounts.iter().find(|a| a.id == "acct_ds_sync").unwrap();
+    assert_eq!(ds.api_key_secret().as_deref(), Some("sk-ds-WEBDAV_KEY_7788"));
+    assert_eq!(ds.provider_meta.get("active_profile").map(String::as_str), Some("true"));
+    assert_eq!(ds.provider_meta.get("model_override").map(String::as_str), Some("deepseek-reasoner"));
+    let tr = reloaded.accounts.iter().find(|a| a.id == "acct_trae_sync").unwrap();
+    assert_eq!(tr.provider_meta.get("region_edition").map(String::as_str), Some("cn"));
+
+    // 3. 关闭 web_dav_sync_accounts 时，加密包必须完整剥离全部账号
+    doc.preferences.web_dav_sync_accounts = false;
+    let enc_no_acct = WebDavSyncService::encrypt_document(&doc, "multi-plat-pass-2026").unwrap();
+    let restored_no_acct = WebDavSyncService::decrypt_document(&enc_no_acct, "multi-plat-pass-2026").unwrap();
+    assert!(restored_no_acct.accounts.is_empty());
+}
+
+#[test]
+fn webdav_merge_preserves_fresher_local_refresh_token_and_adopts_fresher_remote() {
+    let now = chrono::Utc::now().timestamp();
+    let local_claude = ManagedAccount {
+        id: "acct_claude_1".to_string(),
+        platform: "claude".to_string(),
+        email: "dev@anthropic.example".to_string(),
+        auth_mode: "oauth".to_string(),
+        refresh_token: Some("rt_NEW_ROTATED_LOCAL".to_string()),
+        access_token: Some("at_NEW_LOCAL".to_string()),
+        expiry_timestamp: now + 7200,
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let remote_stale_claude = ManagedAccount {
+        id: "acct_claude_1".to_string(),
+        platform: "claude".to_string(),
+        email: "dev@anthropic.example".to_string(),
+        auth_mode: "oauth".to_string(),
+        refresh_token: Some("rt_OLD_STALE_REMOTE".to_string()),
+        access_token: Some("at_OLD_REMOTE".to_string()),
+        expiry_timestamp: now + 600,
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let local_old_codex = ManagedAccount {
+        id: "acct_codex_1".to_string(),
+        platform: "codex".to_string(),
+        email: "coder@openai.example".to_string(),
+        auth_mode: "oauth".to_string(),
+        refresh_token: Some("rt_OLD_LOCAL_CODEX".to_string()),
+        access_token: Some("at_OLD_LOCAL_CODEX".to_string()),
+        expiry_timestamp: now + 100,
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let remote_fresher_codex = ManagedAccount {
+        id: "acct_codex_1".to_string(),
+        platform: "codex".to_string(),
+        email: "coder@openai.example".to_string(),
+        auth_mode: "oauth".to_string(),
+        refresh_token: Some("rt_NEWER_REMOTE_CODEX".to_string()),
+        access_token: Some("at_NEWER_REMOTE_CODEX".to_string()),
+        expiry_timestamp: now + 3600,
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+
+    let merged = WebDavSyncService::merge_accounts_prefer_fresher_tokens(
+        &[local_claude, local_old_codex],
+        &[remote_stale_claude, remote_fresher_codex],
+    );
+    assert_eq!(merged.len(), 2);
+    let claude = merged.iter().find(|a| a.id == "acct_claude_1").unwrap();
+    assert_eq!(claude.refresh_token.as_deref(), Some("rt_NEW_ROTATED_LOCAL"));
+    assert_eq!(claude.access_token.as_deref(), Some("at_NEW_LOCAL"));
+
+    let codex = merged.iter().find(|a| a.id == "acct_codex_1").unwrap();
+    assert_eq!(codex.refresh_token.as_deref(), Some("rt_NEWER_REMOTE_CODEX"));
+    assert_eq!(codex.access_token.as_deref(), Some("at_NEWER_REMOTE_CODEX"));
+}

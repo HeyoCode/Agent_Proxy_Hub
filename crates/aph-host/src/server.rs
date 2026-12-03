@@ -433,7 +433,15 @@ async fn handle_ws_connection(socket: WebSocket, coord: Arc<HubCoordinator>) {
             break;
         }
         let cur_rev = coord.current_revision();
-        let frame = coord.get_or_build_ws_overview_frame(cur_rev);
+        let coord_clone = Arc::clone(&coord);
+        let frame = match tokio::task::spawn_blocking(move || {
+            coord_clone.get_or_build_ws_overview_frame(cur_rev)
+        })
+        .await
+        {
+            Ok(f) => f,
+            Err(_) => break,
+        };
         if sender.send(Message::Text(frame.into())).await.is_err() {
             break;
         }
@@ -1073,14 +1081,14 @@ async fn api_purity_all(
     let gate = Arc::new(Semaphore::new(4));
 
     let batch_fut = async {
-        let mut handles = Vec::with_capacity(targets.len());
+        let mut set = tokio::task::JoinSet::new();
         for mut n in targets {
             let c = Arc::clone(&coord);
             let sem = Arc::clone(&gate);
             let iso_c = iso.clone();
             let an = Arc::clone(&analyzed);
             let sk = Arc::clone(&skipped_no_exit_ip);
-            handles.push(tokio::spawn(async move {
+            set.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
@@ -1116,11 +1124,9 @@ async fn api_purity_all(
                     }
                     an.fetch_add(1, Ordering::SeqCst);
                 }
-            }));
+            });
         }
-        for h in handles {
-            let _ = h.await;
-        }
+        while set.join_next().await.is_some() {}
     };
     let _ = tokio::time::timeout(Duration::from_secs(65), batch_fut).await;
 
@@ -1186,13 +1192,13 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
     let gate = Arc::new(Semaphore::new(8));
 
     let batch_fut = async {
-        let mut handles = Vec::with_capacity(targets.len());
+        let mut set = tokio::task::JoinSet::new();
         for mut n in targets.clone() {
             let checker = Arc::clone(&coord.health_checker);
             let sem = Arc::clone(&gate);
             let iso_c = iso.clone();
             let map = Arc::clone(&verified_map);
-            handles.push(tokio::spawn(async move {
+            set.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
@@ -1200,11 +1206,9 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
                 if let Ok(mut g) = map.lock() {
                     g.insert(res.id.clone(), res);
                 }
-            }));
+            });
         }
-        for h in handles {
-            let _ = h.await;
-        }
+        while set.join_next().await.is_some() {}
     };
     let timed_out = tokio::time::timeout(Duration::from_secs(22), batch_fut)
         .await
@@ -1568,13 +1572,16 @@ async fn api_seat_launch(
     } else {
         None
     };
-    let (ok, message) = coord.takeover_service.launch_with_proxy(
+    let cli_env = coord.resolve_active_cli_profile_env(&seat.id);
+    let (ok, message) = coord.takeover_service.launch_with_proxy_and_env(
         &seat,
         None,
         None,
         None,
         iso.inject_web_rtc_guard,
         exit_tz,
+        cli_env.as_ref().map(|(m, _)| m),
+        cli_env.as_ref().map(|(_, b)| b.as_str()),
     );
     HubEventLogger::default_logger()
         .info("PROXY", format!("受控启动 {} (:{}) -> {message}", seat.name, seat.local_port));
@@ -2864,9 +2871,14 @@ async fn api_webdav_pull(
         d.seats = restored.seats;
         d.instances = restored.instances;
         d.subscriptions = restored.subscriptions;
-        // 终审保护：若远端备份未启用账号同步（accounts 为空），保留本机现有账号与密码/2FA 档案
+        // 终审保护 + RT 防回滚合并：
+        // 1) 若远端备份未启用账号同步（accounts 为空），保留本机现有账号与密码/2FA 档案；
+        // 2) 若远端含账号池，逐账号保留较新的 RT/AT，避免旧备份覆盖本机刚轮换的新 Refresh Token
         if !restored.accounts.is_empty() {
-            d.accounts = restored.accounts;
+            d.accounts = aph_core::WebDavSyncService::merge_accounts_prefer_fresher_tokens(
+                &d.accounts,
+                &restored.accounts,
+            );
         }
         d.custom_pricings = restored.custom_pricings;
         d.quota_settings = restored.quota_settings;
@@ -3393,7 +3405,9 @@ async fn api_open_repo(Query(q): Query<TargetUrlQuery>) -> ApiResult {
     if let Some(t) = q.target_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let prefix = format!("{}/", ProjectMetadata::REPO_URL);
         if t.eq_ignore_ascii_case(ProjectMetadata::REPO_URL)
-            || (t.len() >= prefix.len() && t[..prefix.len()].eq_ignore_ascii_case(&prefix))
+            || t.as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
         {
             url_to_open = t.to_string();
         }

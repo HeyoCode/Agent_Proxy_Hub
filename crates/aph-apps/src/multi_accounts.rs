@@ -29,12 +29,37 @@ pub const PLATFORM_ANTIGRAVITY: &str = "antigravity";
 pub const PLATFORM_CODEX: &str = "codex";
 pub const PLATFORM_CLAUDE: &str = "claude";
 pub const PLATFORM_GEMINI_CLI: &str = "gemini-cli";
+pub use crate::phase2_accounts::{PLATFORM_COPILOT, PLATFORM_CURSOR, PLATFORM_KIRO};
+pub use crate::phase3_accounts::{
+    PLATFORM_CODEBUDDY, PLATFORM_TRAE, PLATFORM_WINDSURF, PLATFORM_ZED,
+};
+pub use crate::phase4_accounts::{
+    CLI_API_KEY_PLATFORMS, PLATFORM_DEEPSEEK_HARNESS, PLATFORM_GROK_BUILD, PLATFORM_HERMES,
+    PLATFORM_KIMI_CODE, PLATFORM_MINIMAX_CODE, PLATFORM_OH_MY_PI, PLATFORM_OPENCLAW,
+    PLATFORM_OPENCODE, PLATFORM_PI,
+};
 
 pub const PHASE1_PLATFORMS: &[&str] = &[
     PLATFORM_ANTIGRAVITY,
     PLATFORM_CODEX,
     PLATFORM_CLAUDE,
     PLATFORM_GEMINI_CLI,
+    PLATFORM_CURSOR,
+    PLATFORM_COPILOT,
+    PLATFORM_KIRO,
+    PLATFORM_WINDSURF,
+    PLATFORM_ZED,
+    PLATFORM_TRAE,
+    PLATFORM_CODEBUDDY,
+    PLATFORM_GROK_BUILD,
+    PLATFORM_OPENCODE,
+    PLATFORM_OPENCLAW,
+    PLATFORM_HERMES,
+    PLATFORM_PI,
+    PLATFORM_MINIMAX_CODE,
+    PLATFORM_KIMI_CODE,
+    PLATFORM_DEEPSEEK_HARNESS,
+    PLATFORM_OH_MY_PI,
 ];
 
 /// 将前端/路由/席位别名规范化为统一平台 ID
@@ -44,25 +69,65 @@ pub fn normalize_platform_id(raw: &str) -> Option<&'static str> {
         "codex" | "chatgpt" | "chatgpt-desktop" | "openai" => Some(PLATFORM_CODEX),
         "claude" | "claude-code" | "claude-desktop" | "anthropic" => Some(PLATFORM_CLAUDE),
         "gemini-cli" | "gemini" => Some(PLATFORM_GEMINI_CLI),
+        "cursor" => Some(PLATFORM_CURSOR),
+        "copilot" | "github-copilot" | "github_copilot" | "vscode-copilot" => {
+            Some(PLATFORM_COPILOT)
+        }
+        "kiro" => Some(PLATFORM_KIRO),
+        "windsurf" | "codeium" => Some(PLATFORM_WINDSURF),
+        "zed" => Some(PLATFORM_ZED),
+        "trae" | "trae-cn" | "trae_cn" => Some(PLATFORM_TRAE),
+        "codebuddy" | "codebuddy-cn" | "codebuddy_cn" => Some(PLATFORM_CODEBUDDY),
+        "grok-build" | "grok" | "xai" => Some(PLATFORM_GROK_BUILD),
+        "opencode" => Some(PLATFORM_OPENCODE),
+        "openclaw" => Some(PLATFORM_OPENCLAW),
+        "hermes" => Some(PLATFORM_HERMES),
+        "pi" => Some(PLATFORM_PI),
+        "minimax-code" | "minimax" => Some(PLATFORM_MINIMAX_CODE),
+        "kimi-code" | "kimi" | "moonshot" => Some(PLATFORM_KIMI_CODE),
+        "deepseek-harness" | "deepseek" => Some(PLATFORM_DEEPSEEK_HARNESS),
+        "oh-my-pi" | "omp" => Some(PLATFORM_OH_MY_PI),
         _ => None,
     }
 }
 
 /// 由平台 ID 映射到主代理席位 ID
 pub fn platform_primary_seat_id(platform: &str) -> &'static str {
-    match normalize_platform_id(platform).unwrap_or(PLATFORM_ANTIGRAVITY) {
+    let norm = normalize_platform_id(platform).unwrap_or(PLATFORM_ANTIGRAVITY);
+    if let Some(spec) = crate::phase4_accounts::find_cli_api_key_spec(norm) {
+        return spec.seat_id;
+    }
+    match norm {
         PLATFORM_CODEX => "chatgpt",
         PLATFORM_CLAUDE => "claude",
         PLATFORM_GEMINI_CLI => "gemini-cli",
+        PLATFORM_CURSOR => "cursor",
+        PLATFORM_COPILOT => "vscode-copilot",
+        PLATFORM_KIRO => "kiro",
+        PLATFORM_WINDSURF => "windsurf",
+        PLATFORM_ZED => "zed",
+        PLATFORM_TRAE => "trae",
+        PLATFORM_CODEBUDDY => "codebuddy",
         _ => "agy",
     }
 }
 
 pub fn platform_display_name(platform: &str) -> &'static str {
-    match normalize_platform_id(platform).unwrap_or(PLATFORM_ANTIGRAVITY) {
+    let norm = normalize_platform_id(platform).unwrap_or(PLATFORM_ANTIGRAVITY);
+    if let Some(spec) = crate::phase4_accounts::find_cli_api_key_spec(norm) {
+        return spec.display_name;
+    }
+    match norm {
         PLATFORM_CODEX => "Codex / ChatGPT",
         PLATFORM_CLAUDE => "Claude Code",
         PLATFORM_GEMINI_CLI => "Gemini CLI",
+        PLATFORM_CURSOR => "Cursor",
+        PLATFORM_COPILOT => "GitHub Copilot",
+        PLATFORM_KIRO => "Kiro",
+        PLATFORM_WINDSURF => "Windsurf",
+        PLATFORM_ZED => "Zed",
+        PLATFORM_TRAE => "Trae",
+        PLATFORM_CODEBUDDY => "CodeBuddy",
         _ => "Antigravity",
     }
 }
@@ -84,7 +149,7 @@ pub struct PlatformCapabilitiesDto {
 }
 
 pub fn list_phase1_platform_capabilities() -> Vec<PlatformCapabilitiesDto> {
-    vec![
+    let mut list = vec![
         PlatformCapabilitiesDto {
             platform: PLATFORM_ANTIGRAVITY.to_string(),
             display_name: "Antigravity".to_string(),
@@ -137,7 +202,114 @@ pub fn list_phase1_platform_capabilities() -> Vec<PlatformCapabilitiesDto> {
             supports_isolated_launch: true,
             credential_path_hint: "~/.gemini/oauth_creds.json".to_string(),
         },
-    ]
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_CURSOR.to_string(),
+            display_name: "Cursor".to_string(),
+            seat_id: "cursor".to_string(),
+            is_cli: false,
+            supports_oauth: true,
+            supports_device_code: false,
+            supports_api_key: false,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "Cursor/User/globalStorage/state.vscdb".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_COPILOT.to_string(),
+            display_name: "GitHub Copilot".to_string(),
+            seat_id: "vscode-copilot".to_string(),
+            is_cli: false,
+            supports_oauth: false,
+            supports_device_code: true,
+            supports_api_key: false,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: true,
+            credential_path_hint: "github-copilot/hosts.json".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_KIRO.to_string(),
+            display_name: "Kiro".to_string(),
+            seat_id: "kiro".to_string(),
+            is_cli: false,
+            supports_oauth: false,
+            supports_device_code: true,
+            supports_api_key: false,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "~/.aws/sso/cache/kiro-auth-token.json".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_WINDSURF.to_string(),
+            display_name: "Windsurf".to_string(),
+            seat_id: "windsurf".to_string(),
+            is_cli: false,
+            supports_oauth: true,
+            supports_device_code: false,
+            supports_api_key: true,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "Windsurf/User/globalStorage/state.vscdb".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_ZED.to_string(),
+            display_name: "Zed".to_string(),
+            seat_id: "zed".to_string(),
+            is_cli: false,
+            supports_oauth: true,
+            supports_device_code: false,
+            supports_api_key: false,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "Windows Credential Manager (zed:url=https://zed.dev)".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_TRAE.to_string(),
+            display_name: "Trae".to_string(),
+            seat_id: "trae".to_string(),
+            is_cli: false,
+            supports_oauth: true,
+            supports_device_code: false,
+            supports_api_key: false,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "Trae/User/globalStorage/storage.json".to_string(),
+        },
+        PlatformCapabilitiesDto {
+            platform: PLATFORM_CODEBUDDY.to_string(),
+            display_name: "CodeBuddy".to_string(),
+            seat_id: "codebuddy".to_string(),
+            is_cli: false,
+            supports_oauth: true,
+            supports_device_code: false,
+            supports_api_key: false,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: "CodeBuddy/.../state.vscdb & ~/.codebuddy/auth.json".to_string(),
+        },
+    ];
+    for spec in CLI_API_KEY_PLATFORMS {
+        list.push(PlatformCapabilitiesDto {
+            platform: spec.platform.to_string(),
+            display_name: spec.display_name.to_string(),
+            seat_id: spec.seat_id.to_string(),
+            is_cli: true,
+            supports_oauth: false,
+            supports_device_code: false,
+            supports_api_key: true,
+            supports_local_capture: true,
+            supports_import: true,
+            supports_isolated_launch: false,
+            credential_path_hint: spec.credential_path_hint.to_string(),
+        });
+    }
+    list
 }
 
 // ==================== 2. 通用 PKCE / JWT / 原子文件工具 ====================
@@ -160,7 +332,7 @@ pub fn decode_jwt_payload_unverified(jwt: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn format_reset_countdown_from_ts(reset_ts: i64, now_ts: i64) -> String {
+pub(crate) fn format_reset_countdown_from_ts(reset_ts: i64, now_ts: i64) -> String {
     let diff = reset_ts - now_ts;
     if diff <= 60 {
         return "即将重置".to_string();
@@ -177,7 +349,7 @@ fn format_reset_countdown_from_ts(reset_ts: i64, now_ts: i64) -> String {
     }
 }
 
-fn tone_for_remaining(pct: i32) -> String {
+pub(crate) fn tone_for_remaining(pct: i32) -> String {
     if pct <= 15 {
         "critical".to_string()
     } else if pct <= 35 {
@@ -189,7 +361,7 @@ fn tone_for_remaining(pct: i32) -> String {
     }
 }
 
-fn form_urlencode(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn form_urlencode(pairs: &[(&str, &str)]) -> String {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
         ser.append_pair(k, v);
@@ -197,14 +369,14 @@ fn form_urlencode(pairs: &[(&str, &str)]) -> String {
     ser.finish()
 }
 
-fn resolve_home_dir(custom_home: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_home_dir(custom_home: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(h) = custom_home {
         return Ok(h.to_path_buf());
     }
     dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())
 }
 
-fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败 ({}): {e}", parent.display()))?;
     }
@@ -212,7 +384,13 @@ fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
         "aph_tmp_{}",
         Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
-    fs::write(&tmp, content).map_err(|e| format!("写入临时凭据文件失败: {e}"))?;
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("创建临时凭据文件失败: {e}"))?;
+        f.write_all(content)
+            .map_err(|e| format!("写入临时凭据文件失败: {e}"))?;
+        let _ = f.sync_all();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -252,6 +430,7 @@ pub struct LocalPlatformCredential {
     pub api_key: Option<String>,
     pub expiry_timestamp: i64,
     pub provider_meta: BTreeMap<String, String>,
+    pub extra_secrets: BTreeMap<String, String>,
     pub note: Option<String>,
 }
 
@@ -272,6 +451,8 @@ pub struct PlatformImportItem {
     pub totp_secret: Option<String>,
     pub label: Option<String>,
     pub provider_meta: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extra_secrets: BTreeMap<String, String>,
     pub valid: bool,
     pub error: Option<String>,
 }
@@ -730,16 +911,16 @@ pub fn parse_codex_wham_quota_snapshot(body: &str, now_ts: i64) -> Option<Accoun
     })
 }
 
-pub async fn fetch_codex_plan_and_quota(
+pub async fn fetch_codex_plan_and_quota_checked(
     connector: &UpstreamConnector,
     relay: Option<&ProxyNode>,
     landing: &ProxyNode,
     iso: &IsolationSettings,
     access_token: &str,
     chatgpt_account_id: Option<&str>,
-) -> Option<AccountQuotaSnapshot> {
+) -> Result<Option<AccountQuotaSnapshot>, OAuthError> {
     if access_token.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let auth = format!("Bearer {}", access_token.trim());
     let ua = codex_identity_ua();
@@ -761,12 +942,30 @@ pub async fn fetch_codex_plan_and_quota(
         &headers,
         None,
     )
-    .await
-    .ok()?;
-    if !(200..300).contains(&status) {
-        return None;
+    .await?;
+    if status == 429 {
+        return Err(OAuthError::RateLimited(
+            "Codex wham/usage 接口限流 (HTTP 429)".to_string(),
+        ));
     }
-    parse_codex_wham_quota_snapshot(&body, Utc::now().timestamp())
+    if !(200..300).contains(&status) {
+        return Ok(None);
+    }
+    Ok(parse_codex_wham_quota_snapshot(&body, Utc::now().timestamp()))
+}
+
+pub async fn fetch_codex_plan_and_quota(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    access_token: &str,
+    chatgpt_account_id: Option<&str>,
+) -> Option<AccountQuotaSnapshot> {
+    fetch_codex_plan_and_quota_checked(connector, relay, landing, iso, access_token, chatgpt_account_id)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub fn codex_home_dir(custom_home: Option<&Path>) -> Result<PathBuf, String> {
@@ -878,6 +1077,7 @@ pub fn read_local_codex_credential(
         api_key,
         expiry_timestamp: claims.exp,
         provider_meta: meta,
+        extra_secrets: BTreeMap::new(),
         note: None,
     }))
 }
@@ -1162,15 +1362,15 @@ pub fn parse_claude_usage_quota_snapshot(body: &str, now_ts: i64) -> Option<Acco
     })
 }
 
-pub async fn fetch_claude_plan_and_quota(
+pub async fn fetch_claude_plan_and_quota_checked(
     connector: &UpstreamConnector,
     relay: Option<&ProxyNode>,
     landing: &ProxyNode,
     iso: &IsolationSettings,
     access_token: &str,
-) -> Option<AccountQuotaSnapshot> {
+) -> Result<Option<AccountQuotaSnapshot>, OAuthError> {
     if access_token.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let auth = format!("Bearer {}", access_token.trim());
     let (status, body) = http_json_over_node(
@@ -1187,12 +1387,29 @@ pub async fn fetch_claude_plan_and_quota(
         ],
         None,
     )
-    .await
-    .ok()?;
-    if !(200..300).contains(&status) {
-        return None;
+    .await?;
+    if status == 429 {
+        return Err(OAuthError::RateLimited(
+            "Claude /api/oauth/usage 限流 (HTTP 429)".to_string(),
+        ));
     }
-    parse_claude_usage_quota_snapshot(&body, Utc::now().timestamp())
+    if !(200..300).contains(&status) {
+        return Ok(None);
+    }
+    Ok(parse_claude_usage_quota_snapshot(&body, Utc::now().timestamp()))
+}
+
+pub async fn fetch_claude_plan_and_quota(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    access_token: &str,
+) -> Option<AccountQuotaSnapshot> {
+    fetch_claude_plan_and_quota_checked(connector, relay, landing, iso, access_token)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub fn claude_config_dir(custom_home: Option<&Path>) -> Result<PathBuf, String> {
@@ -1486,7 +1703,8 @@ pub fn write_local_claude_credential(
     {
         let removed_any = env_map.remove("ANTHROPIC_API_KEY").is_some()
             | env_map.remove("ANTHROPIC_AUTH_TOKEN").is_some()
-            | env_map.remove("ANTHROPIC_BASE_URL").is_some();
+            | env_map.remove("ANTHROPIC_BASE_URL").is_some()
+            | env_map.remove("ANTHROPIC_MODEL").is_some();
         if removed_any {
             let bytes = serde_json::to_vec_pretty(&settings_root).map_err(|e| e.to_string())?;
             atomic_write_bytes(&settings_path, &bytes)?;
@@ -1728,6 +1946,68 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
             continue;
         }
         let line_no = idx + 1;
+        // Windsurf `sk-ws-...` 单行凭据（OAuth/官方 API Key 模式）
+        if norm_p == PLATFORM_WINDSURF && line.starts_with("sk-ws-") {
+            let tail = crate::phase4_accounts::mask_secret_tail(line);
+            let mut extra_secrets = BTreeMap::new();
+            extra_secrets.insert("windsurf_api_key".to_string(), line.to_string());
+            out.push(PlatformImportItem {
+                line_number: line_no,
+                email: Some(format!("windsurf-{tail}@windsurf.local")),
+                auth_mode: "oauth".to_string(),
+                refresh_token: Some(line.to_string()),
+                access_token: Some(line.to_string()),
+                id_token: None,
+                api_key: None,
+                api_base_url: None,
+                account_password: None,
+                recovery_email: None,
+                totp_secret: None,
+                label: None,
+                provider_meta: BTreeMap::new(),
+                extra_secrets,
+                valid: true,
+                error: None,
+            });
+            continue;
+        }
+
+        // Zed `user_id|access_token` 或 `user_id----access_token` 单行凭据
+        if norm_p == PLATFORM_ZED && (line.contains('|') || line.contains("----")) {
+            let parts: Vec<&str> = if line.contains("----") {
+                line.split("----").map(str::trim).filter(|s| !s.is_empty()).collect()
+            } else {
+                line.split('|').map(str::trim).filter(|s| !s.is_empty()).collect()
+            };
+            if parts.len() >= 2
+                && !parts[0].contains('@')
+                && parts[0].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && parts[1].len() >= 12
+            {
+                let mut meta = BTreeMap::new();
+                meta.insert("zed_user_id".to_string(), parts[0].to_string());
+                out.push(PlatformImportItem {
+                    line_number: line_no,
+                    email: Some(format!("zed-{}", parts[0])),
+                    auth_mode: "oauth".to_string(),
+                    refresh_token: None,
+                    access_token: Some(parts[1].to_string()),
+                    id_token: None,
+                    api_key: None,
+                    api_base_url: None,
+                    account_password: None,
+                    recovery_email: None,
+                    totp_secret: None,
+                    label: parts.get(2).map(|s| (*s).to_string()),
+                    provider_meta: meta,
+                    extra_secrets: BTreeMap::new(),
+                    valid: true,
+                    error: None,
+                });
+                continue;
+            }
+        }
+
         // 检测 API Key（sk-ant-... / sk-... / AIza...）或 base_url|key
         if line.starts_with("sk-") || line.starts_with("AIza") {
             let suffix: String = line
@@ -1752,10 +2032,118 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 totp_secret: None,
                 label: None,
                 provider_meta: BTreeMap::new(),
+                extra_secrets: BTreeMap::new(),
                 valid: true,
                 error: None,
             });
             continue;
+        }
+
+        // 支持 GitHub Copilot gho_ / ghu_ / github_pat_ 或 Cursor eyJ JWT 单行导入
+        if norm_p == PLATFORM_COPILOT
+            && (line.starts_with("gho_") || line.starts_with("ghu_") || line.starts_with("github_pat_"))
+        {
+            out.push(PlatformImportItem {
+                line_number: line_no,
+                email: None,
+                auth_mode: "device_code".to_string(),
+                refresh_token: Some(line.to_string()),
+                access_token: Some(line.to_string()),
+                id_token: None,
+                api_key: None,
+                api_base_url: None,
+                account_password: None,
+                recovery_email: None,
+                totp_secret: None,
+                label: None,
+                provider_meta: BTreeMap::new(),
+                extra_secrets: BTreeMap::new(),
+                valid: true,
+                error: None,
+            });
+            continue;
+        }
+        if norm_p == PLATFORM_CURSOR && line.starts_with("eyJ") && line.matches('.').count() == 2 {
+            let claims = decode_jwt_payload_unverified(line);
+            let email = claims
+                .as_ref()
+                .and_then(|c| c.get("email").and_then(Value::as_str))
+                .map(str::to_string);
+            let mut meta = BTreeMap::new();
+            if let Some(sub) = claims
+                .as_ref()
+                .and_then(|c| c.get("sub").and_then(Value::as_str))
+            {
+                meta.insert("auth_id".to_string(), sub.to_string());
+            }
+            out.push(PlatformImportItem {
+                line_number: line_no,
+                email,
+                auth_mode: "oauth".to_string(),
+                refresh_token: None,
+                access_token: Some(line.to_string()),
+                id_token: None,
+                api_key: None,
+                api_base_url: None,
+                account_password: None,
+                recovery_email: None,
+                totp_secret: None,
+                label: None,
+                provider_meta: meta,
+                extra_secrets: BTreeMap::new(),
+                valid: true,
+                error: None,
+            });
+            continue;
+        }
+
+        // 支持 Phase 4 通用 CLI API Key 平台单行 / 分隔符导入：名称|BaseURL|API_KEY 或 BaseURL|API_KEY 或纯 Key
+        if crate::phase4_accounts::is_generic_cli_api_key_platform(norm_p) {
+            let parts: Vec<&str> = if line.contains('|') {
+                line.split('|').map(str::trim).filter(|s| !s.is_empty()).collect()
+            } else if line.contains("----") {
+                line.split("----").map(str::trim).filter(|s| !s.is_empty()).collect()
+            } else {
+                vec![line]
+            };
+            let mut name_opt: Option<String> = None;
+            let mut base_opt: Option<String> = None;
+            let mut key_opt: Option<String> = None;
+            for p in &parts {
+                if p.starts_with("http://") || p.starts_with("https://") {
+                    base_opt = Some((*p).to_string());
+                } else if parts.len() == 1 || p.starts_with("sk-") || p.starts_with("xai-") || p.starts_with("ms-") || p.starts_with("AIza") || (p.len() >= 16 && !p.contains(' ')) {
+                    if key_opt.is_none() {
+                        key_opt = Some((*p).to_string());
+                    } else if name_opt.is_none() {
+                        name_opt = Some((*p).to_string());
+                    }
+                } else if name_opt.is_none() {
+                    name_opt = Some((*p).to_string());
+                }
+            }
+            if let Some(k) = key_opt.filter(|s| s.len() >= 8) {
+                let tail = crate::phase4_accounts::mask_secret_tail(&k);
+                out.push(PlatformImportItem {
+                    line_number: line_no,
+                    email: Some(name_opt.clone().unwrap_or_else(|| format!("{} API Key ({tail})", platform_display_name(norm_p)))),
+                    auth_mode: "api_key".to_string(),
+                    refresh_token: None,
+                    access_token: None,
+                    id_token: None,
+                    api_key: Some(k),
+                    api_base_url: base_opt,
+                    account_password: None,
+                    recovery_email: None,
+                    totp_secret: None,
+                    label: name_opt,
+                    provider_meta: BTreeMap::new(),
+                    extra_secrets: BTreeMap::new(),
+                    valid: true,
+                    error: None,
+                });
+                continue;
+            }
         }
 
         // 支持分隔符行：email----password----2fa----rt 或 rt_...
@@ -1820,6 +2208,7 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 totp_secret: totp,
                 label: None,
                 provider_meta: BTreeMap::new(),
+                extra_secrets: BTreeMap::new(),
                 valid: true,
                 error: None,
             });
@@ -1838,6 +2227,7 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 totp_secret: totp,
                 label: None,
                 provider_meta: BTreeMap::new(),
+                extra_secrets: BTreeMap::new(),
                 valid: true,
                 error: None,
             });
@@ -1856,6 +2246,7 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 totp_secret: None,
                 label: None,
                 provider_meta: BTreeMap::new(),
+                extra_secrets: BTreeMap::new(),
                 valid: false,
                 error: Some("未识别到有效的 Refresh Token 或 API Key".to_string()),
             });
@@ -1865,6 +2256,50 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
 }
 
 fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) -> PlatformImportItem {
+    // 兼容 GitHub Copilot hosts.json / apps.json 结构：{ "github.com": { "user": "...", "oauth_token": "ghu_..." } }
+    if platform == PLATFORM_COPILOT {
+        if let Some(obj) = item.as_object() {
+            for (k, v) in obj {
+                if let Some(tok) = v
+                    .get("oauth_token")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let user = v
+                        .get("user")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let mut m = BTreeMap::new();
+                    if let Some(ref u) = user {
+                        m.insert("github_login".to_string(), u.clone());
+                    }
+                    m.insert("github_host".to_string(), k.clone());
+                    return PlatformImportItem {
+                        line_number,
+                        email: user.map(|u| if u.contains('@') { u } else { format!("{u}@github.com") }),
+                        auth_mode: "device_code".to_string(),
+                        refresh_token: Some(tok.to_string()),
+                        access_token: Some(tok.to_string()),
+                        id_token: None,
+                        api_key: None,
+                        api_base_url: None,
+                        account_password: None,
+                        recovery_email: None,
+                        totp_secret: None,
+                        label: None,
+                        provider_meta: m,
+                        extra_secrets: BTreeMap::new(),
+                        valid: true,
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+
     let nested = item
         .get("tokens")
         .or_else(|| item.get("claudeAiOauth"))
@@ -1887,12 +2322,28 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
         None
     };
 
-    let rt = get_field(&["refresh_token", "refreshToken"]);
-    let at = get_field(&["access_token", "accessToken"]);
+    let rt = get_field(&["refresh_token", "refreshToken", "oauth_token", "github_token"]);
+    let mut at = get_field(&[
+        "access_token",
+        "accessToken",
+        "oauth_token",
+        "github_token",
+        "cursorAuth/accessToken",
+        "token",
+    ]);
     let idt = get_field(&["id_token", "idToken"]);
     let api_key = get_field(&["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "api_key", "apiKey"]);
     let api_base_url = get_field(&["api_base_url", "apiBaseUrl", "ANTHROPIC_BASE_URL", "baseUrl"]);
-    let mut email = get_field(&["email", "emailAddress"]);
+    let mut email = get_field(&[
+        "email",
+        "emailAddress",
+        "cursorAuth/cachedEmail",
+        "user",
+        "github_login",
+        "login",
+        "username",
+        "nickname",
+    ]);
     let label = get_field(&["label", "name", "note"]);
     let password = get_field(&["password", "account_password"]);
     let recovery = get_field(&["recovery_email", "recoveryEmail"]);
@@ -1901,6 +2352,72 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
     let mut meta = BTreeMap::new();
     if let Some(aid) = get_field(&["account_id", "chatgpt_account_id", "chatgptAccountId"]) {
         meta.insert("chatgpt_account_id".to_string(), aid);
+    }
+    if let Some(aid) = get_field(&["auth_id", "authId", "cursorAuth/authId"]) {
+        meta.insert("auth_id".to_string(), aid);
+    }
+    if let Some(reg) = get_field(&["region", "idc_region", "idcRegion"]) {
+        meta.insert("idc_region".to_string(), reg.clone());
+        if matches!(platform, PLATFORM_TRAE | PLATFORM_CODEBUDDY) {
+            meta.insert("region_edition".to_string(), reg);
+        }
+    }
+    if let Some(re) = get_field(&["region_edition", "regionEdition", "storeRegion", "loginRegion"]) {
+        meta.insert("region_edition".to_string(), re);
+    }
+    if let Some(su) = get_field(&["startUrl", "start_url"]) {
+        meta.insert("start_url".to_string(), su);
+    }
+    let mut extra_secrets = BTreeMap::new();
+    if let Some(ch) = get_field(&["clientIdHash", "client_id_hash"]) {
+        if crate::phase2_accounts::is_valid_kiro_client_id_hash(&ch) {
+            meta.insert("client_id_hash".to_string(), ch);
+        }
+    }
+    if let Some(kcid) = get_field(&["kiro_client_id", "clientId", "client_id"]) {
+        if platform == PLATFORM_KIRO {
+            extra_secrets.insert("kiro_client_id".to_string(), kcid);
+        }
+    }
+    if let Some(kcsec) = get_field(&["kiro_client_secret", "clientSecret", "client_secret"]) {
+        if platform == PLATFORM_KIRO {
+            extra_secrets.insert("kiro_client_secret".to_string(), kcsec);
+        }
+    }
+    if let Some(am) = get_field(&["authMethod", "auth_method"]) {
+        meta.insert("auth_method".to_string(), am);
+    }
+    if let Some(pa) = get_field(&["profileArn", "profile_arn"]) {
+        meta.insert("profile_arn".to_string(), pa);
+    }
+    if let Some(ws_url) = get_field(&["apiServerUrl", "api_server_url"]) {
+        if crate::phase3_accounts::is_allowed_https_host_suffix(
+            &ws_url,
+            crate::phase3_accounts::WINDSURF_ALLOWED_HOSTS,
+        ) {
+            meta.insert("api_server_url".to_string(), ws_url);
+        }
+    }
+    if let Some(uid) = get_field(&["user_id", "userId", "zed_user_id", "uid"]) {
+        if platform == PLATFORM_ZED {
+            meta.insert("zed_user_id".to_string(), uid.clone());
+            if email.is_none() {
+                email = Some(format!("zed-{uid}"));
+            }
+        } else if platform == PLATFORM_TRAE {
+            meta.insert("trae_user_id".to_string(), uid);
+        }
+    }
+    if let Some(dom) = get_field(&["domain"]) {
+        meta.insert("domain".to_string(), dom);
+    }
+    if platform == PLATFORM_WINDSURF {
+        if let Some(ws_key) = get_field(&["windsurf_api_key"]).or_else(|| api_key.clone()) {
+            extra_secrets.insert("windsurf_api_key".to_string(), ws_key.clone());
+            if at.is_none() {
+                at = Some(ws_key);
+            }
+        }
     }
 
     if platform == PLATFORM_CODEX {
@@ -1918,6 +2435,11 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
             .as_deref()
             .and_then(decode_jwt_email_unverified)
             .map(|(e, _)| e);
+    } else if platform == PLATFORM_COPILOT {
+        if let Some(ref u) = email {
+            let login_only = u.trim_end_matches("@github.com").to_string();
+            meta.entry("github_login".to_string()).or_insert(login_only);
+        }
     }
 
     let is_api_key = rt.is_none() && at.is_none() && api_key.is_some();
@@ -1936,6 +2458,7 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
         totp_secret: totp,
         label,
         provider_meta: meta,
+        extra_secrets,
         valid,
         error: if valid {
             None
