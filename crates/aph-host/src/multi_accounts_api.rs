@@ -4292,29 +4292,39 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
                 Err(_) => false,
             };
 
+        let mut bg_refresh_err: Option<OAuthError> = None;
         if needs_token_retry {
             if let Some(ref rt) = acct.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) {
                 match platform.as_str() {
                     PLATFORM_CODEX => {
-                        if let Ok(tok) = refresh_codex_access_token(&coord.connector, relay.as_ref(), &landing, &iso, rt, None).await {
-                            let new_exp = Utc::now().timestamp() + tok.expires_in;
-                            active_tok = Some(tok.access_token.clone());
-                            refreshed_bundle = Some((tok.access_token, tok.refresh_token, tok.id_token, new_exp));
+                        match refresh_codex_access_token(&coord.connector, relay.as_ref(), &landing, &iso, rt, None).await {
+                            Ok(tok) => {
+                                let new_exp = Utc::now().timestamp() + tok.expires_in;
+                                active_tok = Some(tok.access_token.clone());
+                                refreshed_bundle = Some((tok.access_token, tok.refresh_token, tok.id_token, new_exp));
+                            }
+                            Err(e) => bg_refresh_err = Some(e),
                         }
                     }
                     PLATFORM_CLAUDE => {
-                        if let Ok((tok, _, _)) = refresh_claude_access_token(&coord.connector, relay.as_ref(), &landing, &iso, rt, None).await {
-                            let new_exp = Utc::now().timestamp() + tok.expires_in;
-                            active_tok = Some(tok.access_token.clone());
-                            refreshed_bundle = Some((tok.access_token, tok.refresh_token, None, new_exp));
+                        match refresh_claude_access_token(&coord.connector, relay.as_ref(), &landing, &iso, rt, None).await {
+                            Ok((tok, _, _)) => {
+                                let new_exp = Utc::now().timestamp() + tok.expires_in;
+                                active_tok = Some(tok.access_token.clone());
+                                refreshed_bundle = Some((tok.access_token, tok.refresh_token, None, new_exp));
+                            }
+                            Err(e) => bg_refresh_err = Some(e),
                         }
                     }
                     PLATFORM_GEMINI_CLI => {
                         if let Ok(cands) = resolve_oauth_candidates(coord) {
-                            if let Ok((tok, _)) = refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, &cands, rt).await {
-                                let new_exp = Utc::now().timestamp() + tok.expires_in;
-                                active_tok = Some(tok.access_token.clone());
-                                refreshed_bundle = Some((tok.access_token, tok.refresh_token, tok.id_token, new_exp));
+                            match refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, &cands, rt).await {
+                                Ok((tok, _)) => {
+                                    let new_exp = Utc::now().timestamp() + tok.expires_in;
+                                    active_tok = Some(tok.access_token.clone());
+                                    refreshed_bundle = Some((tok.access_token, tok.refresh_token, tok.id_token, new_exp));
+                                }
+                                Err(e) => bg_refresh_err = Some(e),
                             }
                         }
                     }
@@ -4322,7 +4332,7 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
                         let reg = acct.provider_meta.get("idc_region").map(String::as_str);
                         let cid = acct.extra_secret_field("kiro_client_id");
                         let csec = acct.extra_secret_field("kiro_client_secret");
-                        if let Ok((at, rt_new, exp_in)) = refresh_kiro_access_token(
+                        match refresh_kiro_access_token(
                             &coord.connector,
                             relay.as_ref(),
                             &landing,
@@ -4335,16 +4345,19 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
                         )
                         .await
                         {
-                            let new_exp = Utc::now().timestamp() + exp_in;
-                            active_tok = Some(at.clone());
-                            refreshed_bundle = Some((at, rt_new, None, new_exp));
+                            Ok((at, rt_new, exp_in)) => {
+                                let new_exp = Utc::now().timestamp() + exp_in;
+                                active_tok = Some(at.clone());
+                                refreshed_bundle = Some((at, rt_new, None, new_exp));
+                            }
+                            Err(e) => bg_refresh_err = Some(e),
                         }
                     }
                     PLATFORM_CODEBUDDY => {
                         let reg = normalize_codebuddy_region(
                             acct.provider_meta.get("region_edition").map(String::as_str),
                         );
-                        if let Ok(tok) = refresh_codebuddy_access_token(
+                        match refresh_codebuddy_access_token(
                             &coord.connector,
                             relay.as_ref(),
                             &landing,
@@ -4354,12 +4367,64 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
                         )
                         .await
                         {
-                            active_tok = Some(tok.access_token.clone());
-                            refreshed_bundle =
-                                Some((tok.access_token, tok.refresh_token, None, tok.expiry_timestamp));
+                            Ok(tok) => {
+                                active_tok = Some(tok.access_token.clone());
+                                refreshed_bundle =
+                                    Some((tok.access_token, tok.refresh_token, None, tok.expiry_timestamp));
+                            }
+                            Err(e) => bg_refresh_err = Some(e),
                         }
                     }
                     _ => {}
+                }
+                if let Some(err) = bg_refresh_err {
+                    let direct_hint = if landing.protocol == aph_core::ProxyProtocol::DIRECT_PHYSICAL {
+                        "（当前绑定物理直连通道，若无法直连官方接口请改绑代理节点）"
+                    } else {
+                        ""
+                    };
+                    match err {
+                        OAuthError::Revoked(msg) => {
+                            let safe_msg = HubEventLogger::redact_secrets(&msg);
+                            mark_account_status_err(coord, &acct.id, "revoked", &safe_msg);
+                            HubEventLogger::default_logger().warn(
+                                "ACCOUNT",
+                                format!(
+                                    "后台刷新检测到 {} 账号 ({}) Refresh Token 已吊销：{safe_msg}",
+                                    platform_display_name(&platform),
+                                    acct.email
+                                ),
+                            );
+                            changed = true;
+                        }
+                        OAuthError::RateLimited(msg) => {
+                            let _ = record_platform_rate_limit_429(&platform);
+                            let safe_msg = HubEventLogger::redact_secrets(&msg);
+                            HubEventLogger::default_logger().warn(
+                                "ACCOUNT",
+                                format!(
+                                    "后台刷新 {} 触发限流 429，已进入指数退避冷却：{safe_msg}",
+                                    platform_display_name(&platform)
+                                ),
+                            );
+                        }
+                        other => {
+                            let safe_msg = HubEventLogger::redact_secrets(&format!("{other}{direct_hint}"));
+                            mark_account_status_err(coord, &acct.id, "valid", &safe_msg);
+                            HubEventLogger::default_logger().warn(
+                                "ACCOUNT",
+                                format!(
+                                    "后台{}{} 账号 ({}) 失败（出口={}）：{safe_msg}",
+                                    if is_keepalive { "休眠保活 " } else { "刷新 " },
+                                    platform_display_name(&platform),
+                                    acct.email,
+                                    landing.name
+                                ),
+                            );
+                            changed = true;
+                        }
+                    }
+                    continue;
                 }
                 if active_tok.is_some() {
                     detail_res = fetch_platform_quota_detailed(
@@ -4393,6 +4458,10 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
                             }
                             target.expiry_timestamp = exp;
                             target.last_refreshed_at = Some(Local::now().fixed_offset());
+                            if !target.status.eq_ignore_ascii_case("banned") {
+                                target.status = "valid".to_string();
+                                target.last_error = None;
+                            }
                         }
                         if let Some(q) = detail.quota {
                             if q.plan_tier.is_some() {
@@ -4412,6 +4481,17 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
                     }
                 }
                 if had_refresh {
+                    if is_keepalive {
+                        HubEventLogger::default_logger().info(
+                            "ACCOUNT",
+                            format!(
+                                "{} 休眠号 7 天保活刷新成功：{}（出口={}）",
+                                platform_display_name(&platform),
+                                acct.email,
+                                landing.name
+                            ),
+                        );
+                    }
                     if let Some(ref updated) = updated_clone {
                         let _ = sync_rotated_token_to_local_disk_if_active(
                             coord,

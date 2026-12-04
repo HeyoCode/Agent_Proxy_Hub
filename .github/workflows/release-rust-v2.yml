@@ -7,9 +7,32 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (without v prefix)'
+        description: 'Release version (without v prefix, e.g. 2.6.0)'
         required: true
-        default: '2.2.0'
+        default: '2.6.0'
+      platform:
+        description: 'Build platform scope'
+        required: true
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - macos
+          - windows
+      macos_runner:
+        description: 'macOS runner pool (macos-15-intel avoids arm64 queue congestion while cross-compiling arm64 DMG)'
+        required: true
+        type: choice
+        default: 'macos-15-intel'
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
+      attach_release:
+        description: 'Upload built assets & merge SHA256SUMS.txt into GitHub Release v<version>'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -22,6 +45,7 @@ env:
 
 jobs:
   build-windows-rust:
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +86,10 @@ jobs:
             dist/SHA256SUMS.rust.txt
 
   build-macos-rust:
-    runs-on: macos-latest
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    # 默认使用独立 Intel 池 (macos-15-intel) 交叉编译原生 Apple Silicon (aarch64-apple-darwin) DMG，
+    # 彻底避开 GitHub 托管 arm64 runner 容量拥堵导致的排队取消问题
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -78,7 +105,7 @@ jobs:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: 'aph-rust-v2-mac'
+          shared-key: 'aph-rust-v2-mac-${{ runner.arch }}'
           cache-on-failure: true
       - name: Install & Build Frontend
         run: |
@@ -86,7 +113,7 @@ jobs:
           pnpm --dir web build
       - name: Run Rust Workspace Tests
         run: cargo test --workspace
-      - name: Build macOS DMG
+      - name: Build macOS Apple Silicon DMG (aarch64-apple-darwin)
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
           SKIP_WEB_BUILD: '1'
@@ -105,20 +132,42 @@ jobs:
 
   publish-release:
     needs: [build-windows-rust, build-macos-rust]
-    if: startsWith(github.ref, 'refs/tags/v2.')
+    # 关键解耦：只要 Windows 或 macOS 任意一端成功，即自动发布/增量补传 Release，
+    # 杜绝单端托管 runner 容量拥堵连坐导致整个 Release 被跳过
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v2.') || inputs.attach_release == true) &&
+      (needs.build-windows-rust.result == 'success' || needs.build-macos-rust.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - name: Download Windows Artifact (if succeeded)
+        if: needs.build-windows-rust.result == 'success'
+        uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          name: windows-rust-v2
+          path: artifacts/windows-rust-v2
+      - name: Download macOS Artifact (if succeeded)
+        if: needs.build-macos-rust.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-rust-v2
+          path: artifacts/macos-rust-v2
       - name: Prepare Release Notes & Metadata
         id: meta
         shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${INPUT_VERSION}" ]; then
+            TAG="v${INPUT_VERSION#v}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
           IS_PRE="false"
           if [[ "${TAG}" == *-* ]]; then
             IS_PRE="true"
@@ -151,26 +200,41 @@ jobs:
             fi
           } > release_notes.md
           cat release_notes.md
-      - name: Merge Unified SHA256SUMS.txt
+      - name: Merge Unified SHA256SUMS.txt (preserving existing release entries on backfill)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          rm -f artifacts/SHA256SUMS.txt
+          mkdir -p artifacts/upload
+          TMP_SUMS="artifacts/sums.raw"
+          rm -f "$TMP_SUMS" artifacts/upload/SHA256SUMS.txt
+
+          # 若目标 Release 已存在 SHA256SUMS.txt（单平台增量补传场景），先下载保留既有平台校验值
+          if gh release download "${TAG}" -p "SHA256SUMS.txt" -D artifacts/existing 2>/dev/null; then
+            sed 's/^\xEF\xBB\xBF//' artifacts/existing/SHA256SUMS.txt | tr -d '\r' >> "$TMP_SUMS"
+          fi
+
           if [ -f artifacts/windows-rust-v2/SHA256SUMS.rust.txt ]; then
-            sed 's/^\xEF\xBB\xBF//' artifacts/windows-rust-v2/SHA256SUMS.rust.txt | tr -d '\r' >> artifacts/SHA256SUMS.txt
+            sed 's/^\xEF\xBB\xBF//' artifacts/windows-rust-v2/SHA256SUMS.rust.txt | tr -d '\r' >> "$TMP_SUMS"
+            cp artifacts/windows-rust-v2/*.exe artifacts/upload/ 2>/dev/null || true
           fi
           for f in artifacts/macos-rust-v2/*.sha256; do
             if [ -f "$f" ]; then
-              awk '{ hash=$1; sub(/^.*\//, "", $2); print hash "  " $2 }' "$f" >> artifacts/SHA256SUMS.txt
+              awk '{ hash=$1; sub(/^.*\//, "", $2); print hash "  " $2 }' "$f" >> "$TMP_SUMS"
             fi
           done
-          cat artifacts/SHA256SUMS.txt
-      - name: Publish GitHub Release Assets
+          cp artifacts/macos-rust-v2/*.dmg artifacts/upload/ 2>/dev/null || true
+          cp artifacts/macos-rust-v2/*.sha256 artifacts/upload/ 2>/dev/null || true
+
+          # 按文件名去重并保留最新写入的校验行
+          awk 'NF >= 2 { hash=$1; file=$2; if (!(file in seen)) order[++n]=file; seen[file]=hash } END { for (i=1; i<=n; i++) printf "%s  %s\n", seen[order[i]], order[i] }' "$TMP_SUMS" > artifacts/upload/SHA256SUMS.txt
+          cat artifacts/upload/SHA256SUMS.txt
+      - name: Publish or Update GitHub Release Assets
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           body_path: release_notes.md
           files: |
-            artifacts/windows-rust-v2/*.exe
-            artifacts/macos-rust-v2/*.dmg
-            artifacts/macos-rust-v2/*.sha256
-            artifacts/SHA256SUMS.txt
+            artifacts/upload/*

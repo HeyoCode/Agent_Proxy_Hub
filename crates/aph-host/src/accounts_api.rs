@@ -1607,24 +1607,84 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
         };
 
         // 若 Access Token 已过期、需休眠保活或需要续期，再走专属节点刷新一次 OAuth Token
+        let mut refresh_err: Option<OAuthError> = None;
         if is_keepalive || quota_snap.is_none() || (needs_identity_heal && active_token.is_none()) {
             if let Some(ref cands) = oauth_candidates {
-                if let Ok((tok, _cfg)) =
-                    refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, cands, &rt).await
-                {
-                    let new_exp = Utc::now().timestamp() + tok.expires_in;
-                    active_token = Some(tok.access_token.clone());
-                    new_token_info = Some((tok.access_token.clone(), tok.id_token, new_exp));
-                    quota_snap = best_effort_fetch_agy_quota(
-                        coord,
-                        relay.as_ref(),
-                        &landing,
-                        &iso,
-                        active_token.as_deref(),
-                    )
-                    .await;
+                match refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, cands, &rt).await {
+                    Ok((tok, _cfg)) => {
+                        let new_exp = Utc::now().timestamp() + tok.expires_in;
+                        active_token = Some(tok.access_token.clone());
+                        new_token_info = Some((tok.access_token.clone(), tok.id_token, new_exp));
+                        quota_snap = best_effort_fetch_agy_quota(
+                            coord,
+                            relay.as_ref(),
+                            &landing,
+                            &iso,
+                            active_token.as_deref(),
+                        )
+                        .await;
+                        if is_keepalive {
+                            HubEventLogger::default_logger().info(
+                                "ACCOUNT",
+                                format!("Antigravity 休眠号 7 天保活刷新成功（出口={}）", landing.name),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        refresh_err = Some(e);
+                    }
                 }
             }
+        }
+
+        if let Some(err) = refresh_err {
+            let direct_hint = if landing.protocol == aph_core::ProxyProtocol::DIRECT_PHYSICAL {
+                "（当前绑定物理直连通道，若无法直连 Google 请改绑代理节点）"
+            } else {
+                ""
+            };
+            match err {
+                OAuthError::Revoked(msg) => {
+                    let safe_msg = HubEventLogger::redact_secrets(&msg);
+                    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(acct_email) = d.accounts.iter_mut().find(|a| a.id == id).map(|acct| {
+                        acct.status = "revoked".to_string();
+                        acct.last_error = Some(safe_msg.clone());
+                        acct.email.clone()
+                    }) {
+                        let _ = coord.store.save(&d);
+                        changed = true;
+                        HubEventLogger::default_logger().warn(
+                            "ACCOUNT",
+                            format!("后台刷新检测到 Antigravity 账号 ({acct_email}) Refresh Token 已吊销：{safe_msg}"),
+                        );
+                    }
+                    drop(d);
+                    coord.bump_revision();
+                }
+                other => {
+                    let safe_msg = HubEventLogger::redact_secrets(&format!("{other}{direct_hint}"));
+                    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(acct_email) = d.accounts.iter_mut().find(|a| a.id == id).map(|acct| {
+                        acct.last_error = Some(safe_msg.clone());
+                        acct.email.clone()
+                    }) {
+                        let _ = coord.store.save(&d);
+                        changed = true;
+                        HubEventLogger::default_logger().warn(
+                            "ACCOUNT",
+                            format!(
+                                "后台{}Antigravity 账号 ({acct_email}) 失败（出口={}）：{safe_msg}",
+                                if is_keepalive { "休眠保活 " } else { "刷新 " },
+                                landing.name
+                            ),
+                        );
+                    }
+                    drop(d);
+                    coord.bump_revision();
+                }
+            }
+            continue;
         }
 
         // 若该账号曾因历史版本被记为 local-xxxx@antigravity.local 占位邮箱，后台自动自愈真实邮箱与昵称
