@@ -2,6 +2,18 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.6.1] - 2026-12-05
+
+### 🛡️ 后台 Refresh Token 刷新可观测性增强与双端 CI 发布防拥堵解耦
+- **消除后台 RT 刷新与休眠保活静默吞错**：
+  - 修复 Antigravity 与多平台后台定时刷新在 `refresh_*` 失败时静默丢弃错误的缺口：上游确认 `Revoked` 立即标记账号为 `revoked` 并写入脱敏 `lastError` 与告警日志；429 限流触发分平台指数退避冷却；网络失败且当前绑定「物理网卡直连通道」时自动附带改绑代理节点提示。
+  - 为 7 天休眠保活成功补齐 `INFO [ACCOUNT]` 审计日志，便于核对长期休眠账号保活健康度。
+- **双端发布流水线防拥堵与解耦加固**：
+  - `build-macos-rust` 默认切换至独立 `macos-15-intel` 池交叉编译原生 `aarch64-apple-darwin` Apple Silicon DMG，避开 GitHub 托管 arm64 runner 排队拥堵超时。
+  - `publish-release` 升级为任一端成功即发布，并支持 `workflow_dispatch` 按平台增量补传及自动合并既有 `SHA256SUMS.txt`。
+
+---
+
 ## [v2.6.0] - 2026-12-04
 
 ### 🚀 全 22 款 AI 席位多账号池闭环、Refresh Token 防失效引擎与全项目三维度安全审计
