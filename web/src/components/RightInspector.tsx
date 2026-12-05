@@ -79,15 +79,6 @@ const CLI_SEAT_IDS = new Set([
   'oh-my-pi'
 ]);
 
-const RADAR_SLOTS: { x: number; y: number }[] = [
-  { x: 26, y: 24 },
-  { x: 70, y: 22 },
-  { x: 46, y: 40 },
-  { x: 80, y: 44 },
-  { x: 22, y: 54 },
-  { x: 63, y: 56 }
-];
-
 export const RightInspector: React.FC<Props> = ({
   project,
   overview,
@@ -557,7 +548,6 @@ export const RightInspector: React.FC<Props> = ({
     }
   }
 
-  const visibleRadarNodes = selectableNodes.slice(0, RADAR_SLOTS.length);
   const quotaSummary = overview?.quotaSummary ?? null;
   const seatQuotaCard = quotaSummary?.activeAgents.find(a => a.seatId === seat?.id);
   const isAgySeat = seat?.id === 'agy' || seat?.id === 'antigravity';
@@ -1391,84 +1381,45 @@ export const RightInspector: React.FC<Props> = ({
         )}
       </div>
 
-      {/* 下半部：出口线路池坐标雷达 */}
-      <div className="inspector-radar-section">
-        <div style={{ padding: '0 22px', display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-          <div>
-            <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--insp-title)' }}>独立出口线路池</div>
-            <div style={{ fontSize: 11, color: 'var(--insp-sub)', marginTop: 2 }}>
-              点击坐标直接绑定至 {seat?.name ?? '当前席位'}
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenBatch}
-            style={{
-              border: 'none',
-              background: 'transparent',
-              color: 'var(--accent-coral-text)',
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: 'pointer',
-              padding: '2px 4px',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 3
-            }}
-          >
-            <PlusIcon size={12} />
-            <span>导入线路</span>
-          </button>
-        </div>
-
-        <div className="radar-map-canvas">
-          <svg
-            viewBox="0 0 308 240"
-            preserveAspectRatio="none"
-            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', opacity: 0.6 }}
-            aria-hidden="true"
-          >
-            <path d="M-10 42 L118 76 L210 34 L320 68" stroke="var(--insp-radar-stroke)" strokeWidth="1.2" fill="none" />
-            <path d="M-10 112 L94 96 L186 138 L320 105" stroke="var(--insp-radar-stroke)" strokeWidth="1.2" fill="none" />
-            <path d="M38 -10 L76 92 L58 210" stroke="var(--insp-radar-stroke)" strokeWidth="1.2" fill="none" />
-            <path d="M162 -10 L144 82 L206 168 L192 245" stroke="var(--insp-radar-stroke)" strokeWidth="1.4" fill="none" />
-            <path d="M245 -10 L218 118 L278 210" stroke="var(--insp-radar-stroke)" strokeWidth="1.1" fill="none" />
-            <circle cx="154" cy="96" r="56" stroke="var(--insp-radar-stroke)" strokeDasharray="3 5" strokeWidth="1" fill="none" />
-          </svg>
-
-          {visibleRadarNodes.map((n, idx) => {
-            const slot = RADAR_SLOTS[idx];
-            const isActive = n.id === bound?.id;
-            return (
-              <button
-                key={n.id}
-                type="button"
-                className={`radar-node-dot ${isActive ? 'active' : ''}`}
-                style={{ left: `${slot.x}%`, top: `${slot.y}%` }}
-                title={`${n.name} (${n.protocol}) · 点击绑定`}
-                onClick={() => handleBindNode(n.id)}
-              />
-            );
-          })}
-
+      {/* 底部极简出口状态栏（释放原 260px 装饰雷达占用的垂直空间） */}
+      <div className="inspector-footer-dock">
+        <div
+          className="inspector-footer-node"
+          title={
+            bound
+              ? `${bound.name}${bound.exitIp && bound.exitIp !== '—' ? ` · ${maskIp(bound.exitIp, privacyMode)}` : ''}${bound.ispSummary ? ` · ${bound.ispSummary}` : ''}`
+              : '未绑定独立出口线路'
+          }
+        >
+          <span
+            className={`inspector-footer-dot ${
+              !bound
+                ? 'idle'
+                : bound.status === 'offline'
+                  ? 'err'
+                  : 'ok'
+            }`}
+          />
+          <span className="inspector-footer-name">
+            {bound?.name ?? '未绑定线路'}
+          </span>
           {bound && (
-            <div className="radar-floating-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                <strong style={{ fontSize: 12, fontWeight: 600, color: 'var(--insp-title)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {bound.name}
-                </strong>
-                <span className="num" style={{ fontSize: 10.5, fontWeight: 600, color: bound.status === 'offline' ? 'var(--insp-latency-err)' : 'var(--insp-latency-ok)', flexShrink: 0 }}>
-                  {bound.latencyMs ? `${bound.latencyMs} ms` : bound.protocol}
-                </span>
-              </div>
-              <div className="num" style={{ fontSize: 11, color: 'var(--insp-sub)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {bound.exitIp !== '—'
-                  ? `${maskIp(bound.exitIp, privacyMode)} · ${bound.ispSummary}`
-                  : `${maskEndpoint(bound.host, bound.port, privacyMode)} · ${bound.ispSummary}`}
-              </div>
-            </div>
+            <span
+              className={`inspector-footer-latency num ${bound.status === 'offline' ? 'is-err' : 'is-ok'}`}
+            >
+              {bound.latencyMs ? `${bound.latencyMs} ms` : bound.protocol}
+            </span>
           )}
         </div>
+        <button
+          type="button"
+          className="inspector-footer-import"
+          onClick={onOpenBatch}
+          title="快速导入静态代理线路或机场订阅"
+        >
+          <PlusIcon size={12} />
+          <span>导入线路</span>
+        </button>
       </div>
     </aside>
   );
