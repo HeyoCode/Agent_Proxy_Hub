@@ -1137,15 +1137,20 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
           <div key={grp} className="plat-switch-row">
             <span className="plat-row-label">{grp === 'core' ? '核心平台' : '扩展 IDE'}</span>
             {PLATFORM_SPECS.filter(p => p.group === grp).map(p => {
-              const cnt = poolMap.get(p.id)?.totalCount ?? 0;
+              const pPool = poolMap.get(p.id);
+              const cnt = pPool?.totalCount ?? 0;
               const isSel = activePlatform === p.id;
+              const hasAlert = Boolean(
+                (pPool?.cooldownRemainingSecs ?? 0) > 0 ||
+                (pPool?.accounts ?? []).some(a => a.status === 'revoked' || a.status === 'banned' || Boolean(a.lastError))
+              );
               return (
                 <button
                   key={p.id}
                   type="button"
                   role="tab"
                   aria-selected={isSel}
-                  className={`plat-switch-pill ${isSel ? 'active' : ''}`}
+                  className={`plat-switch-pill ${isSel ? 'active' : ''} ${hasAlert ? 'has-alert' : ''}`}
                   onClick={() => handleSelectPlatform(p.id)}
                 >
                   <span className="plat-switch-ico">
@@ -1153,6 +1158,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                   </span>
                   <span>{p.pillLabel}</span>
                   <span className="plat-switch-cnt mono">{cnt}</span>
+                  {hasAlert && <span className="plat-alert-dot" title="该平台存在刷新异常、冷却或失效账号" />}
                 </button>
               );
             })}
@@ -1675,6 +1681,13 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                     {sharedIpCount >= 2 && boundNode?.exitIp && (
                       <div className="agy-ip-warn">
                         ⚠ 当前有 {sharedIpCount} 个 {spec.name} 账号共用出口 IP {maskIp(boundNode.exitIp, privacyMode)}，建议分配独立住宅节点防关联
+                      </div>
+                    )}
+
+                    {!isBanned && acct.lastError && (
+                      <div className={`agy-err-banner ${acct.status === 'revoked' ? 'is-crit' : ''}`} title={maskSensitiveText(acct.lastError, privacyMode)}>
+                        <span className="agy-err-badge">{acct.status === 'revoked' ? 'RT 失效' : '刷新提示'}</span>
+                        <span>{maskSensitiveText(acct.lastError, privacyMode)}</span>
                       </div>
                     )}
 

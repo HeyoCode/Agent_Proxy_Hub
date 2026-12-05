@@ -62,7 +62,7 @@ const TAB_TITLES: Record<TabKey, string> = {
   overview: '控制台',
   usage: '用量统计',
   nodes: '独立线路池',
-  apps: '应用接管与多账号',
+  apps: '多账号与应用接管',
   isolation: '网卡隔离与熔断',
   settings: '系统设置'
 };
@@ -427,7 +427,7 @@ export const App: React.FC = () => {
     { key: 'overview', label: '控制台', icon: <OverviewNavIcon /> },
     { key: 'usage', label: '用量统计', icon: <UsageNavIcon /> },
     { key: 'nodes', label: `独立线路 (${overview?.nodes.length ?? 0})`, icon: <NodesNavIcon /> },
-    { key: 'apps', label: '应用接管与多账号', icon: <AppsNavIcon /> },
+    { key: 'apps', label: '多账号与应用接管', icon: <AppsNavIcon /> },
     { key: 'isolation', label: '网卡隔离与熔断', icon: <IsolationNavIcon /> },
     { key: 'settings', label: '系统设置 (WebDAV / 偏好)', icon: <SettingsNavIcon /> }
   ];

@@ -912,8 +912,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 )}
 
                 {acct.lastError && (
-                  <div className="agy-err-line" title={acct.lastError}>
-                    {acct.lastError}
+                  <div className={`agy-err-banner ${acct.status === 'revoked' ? 'is-crit' : ''}`} title={maskSensitiveText(acct.lastError, privacyMode)}>
+                    <span className="agy-err-badge">{acct.status === 'revoked' ? 'RT 失效' : '刷新提示'}</span>
+                    <span>{maskSensitiveText(acct.lastError, privacyMode)}</span>
                   </div>
                 )}
 
