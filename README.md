@@ -4,13 +4,19 @@
 
 # Agent Proxy Hub
 
-**专为 Claude / ChatGPT / Antigravity / Cursor 打造的跨平台独立出口代理网关、防封号风控护盾与免解密用量统计中心**
+<p>
+  <strong>简体中文</strong> •
+  <a href="README.en.md">English</a> •
+  <a href="README.ru.md">Русский</a>
+</p>
 
-*让 Claude (Code / Desktop)、ChatGPT / Codex、Antigravity、Cursor、Windsurf、Kiro、VS Code Copilot、Zed、Trae、CodeBuddy、OpenClaw 等 **21 款 AI 应用**各自独占纯净静态住宅出口 IP（支持账号多开隔离），结合 **「出口国家硬门禁 × 五维线路纯净度评分」** 与底层物理网卡直绑技术，彻底告别账号封禁、降智、Cloudflare 1020 与 Clash / Mihomo 串线*
+**免 TUN 跨平台 AI 独立代理网关 · 一键 5 维线路风控护盾 · 全 22 款 AI 应用多号一键切换中心**
+
+*基于 **Rust + Tauri v2** 原生重构（零 .NET 依赖，安装包仅 ~5.6–7 MB）。让 Claude、ChatGPT / Codex、Antigravity、Cursor、Windsurf、Kiro、VS Code Copilot、Zed、Trae、CodeBuddy 等 **22 款 AI 应用** 各自独占纯净静态住宅出口 IP，集 **免 TUN 独立代理、一键 5 维线路纯净度评分与防泄露体检、全平台多号一键切换、双跳线路中转、席位省流智能分流** 于一体，彻底告别账号封禁、降智、Cloudflare 1020 与 Clash 串线。*
 
 <p>
-  <a href="https://github.com/HeyoCode/Agent_Proxy_Hub/releases">
-    <img src="https://img.shields.io/github/v/release/HeyoCode/Agent_Proxy_Hub?include_prereleases&style=for-the-badge&color=4A56E2&label=Release" alt="Latest Release" />
+  <a href="https://github.com/HeyoCode/Agent_Proxy_Hub/releases/latest">
+    <img src="https://img.shields.io/github/v/release/HeyoCode/Agent_Proxy_Hub?include_prereleases&style=for-the-badge&color=4A56E2&label=Latest%20Release" alt="Latest Release" />
   </a>
   <a href="https://github.com/HeyoCode/Agent_Proxy_Hub/stargazers">
     <img src="https://img.shields.io/github/stars/HeyoCode/Agent_Proxy_Hub?style=for-the-badge&color=F59E0B&label=Stars" alt="GitHub Stars" />
@@ -21,11 +27,12 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/.NET-10.0-512BD4?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 10" />
+  <img src="https://img.shields.io/badge/Rust-Edition%202024-EA580C?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" />
   <img src="https://img.shields.io/badge/React-19-149ECA?style=flat-square&logo=react&logoColor=white" alt="React 19" />
   <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows" />
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%2F%20Intel-18181B?style=flat-square&logo=apple&logoColor=white" alt="macOS" />
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-18181B?style=flat-square&logo=apple&logoColor=white" alt="macOS" />
   <img src="https://img.shields.io/badge/Zero_MITM-TLS%201.3%20端到端加密-059669?style=flat-square" alt="Zero MITM" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-E11D48?style=flat-square" alt="PolyForm Noncommercial 1.0.0" />
@@ -33,13 +40,15 @@
 </p>
 
 <p>
-  <a href="#-核心特性">核心特性</a> •
-  <a href="#-国家门禁--线路评分双保险防封号组合">国家门禁 × 线路评分</a> •
+  <a href="#-官方下载地址">下载地址</a> •
+  <a href="#-使用前必读必须经由本软件启动应用">必读启动须知</a> •
+  <a href="#-核心优势为什么选择-agent-proxy-hub">核心优势</a> •
+  <a href="#-国家门禁--五维线路评分防风控组合">5 维防风控</a> •
+  <a href="#-免-tun-硬件直出与省流分流架构">架构原理</a> •
+  <a href="#-支持应用与独立端口矩阵22-款">22 款应用</a> •
   <a href="#-界面预览">界面预览</a> •
-  <a href="#-物理硬件直出架构">架构原理</a> •
-  <a href="#-支持应用与无损接管矩阵">21 款支持应用</a> •
-  <a href="#-快速安装与使用">快速上手</a> •
-  <a href="#-本地-rest-api-与开发构建">API 与开发</a> •
+  <a href="#-快速上手-3-步曲">快速上手</a> •
+  <a href="#-源码构建与本地-api">源码与 API</a> •
   <a href="#-常见问题-faq">FAQ</a> •
   <a href="CHANGELOG.md">更新日志</a>
 </p>
@@ -48,167 +57,176 @@
 
 ---
 
-> [!IMPORTANT]
-> **零改动系统全局代理 · 绝不与 Clash / Mihomo / Surge 冲突**
-> Agent Proxy Hub 通过操作系统底层 Socket 接口直绑物理硬件网卡（Windows `IP_UNICAST_IF` / `IPV6_UNICAST_IF`，macOS `IP_BOUND_IF` / `IPV6_BOUND_IF`），自动绕过 `Wintun / Mihomo / Clash / utun / Tailscale / VMware` 虚拟隧道网卡。你的浏览器与日常软件继续走原有代理，AI 工具则拥有彼此隔离的独立静态住宅/专线出口。
+## 📥 官方下载地址
+
+请始终从 **GitHub 官方 Releases** 下载安装包，切勿使用第三方不明搬运包：
+
+- **最新版直达**：👉 [**GitHub Releases Latest**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases/latest)
+- **历史版本归档**：👉 [**All Releases**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases)
+
+| 平台 | 官方安装包文件 | 体积 / 运行要求 | 特性说明 |
+| :--- | :--- | :--- | :--- |
+| **Windows 10 / 11 (x64)** | `AgentProxyHub-Setup-v2.6.3-win-x64.exe` | 约 **5.6 MB** · 零 .NET 依赖 | 免管理员用户级安装，内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式、开机静默最小化托盘与应用内 **SHA-256 校验一键自动覆盖升级** |
+| **macOS (Apple Silicon)** | `AgentProxyHub-v2.6.3-macos-arm64.dmg` | 约 **7.0 MB** · 原生 arm64 | 原生菜单栏托盘与窗口宿主，内置 `aph` CLI，拖拽至 `Applications` 即可使用 |
+| **完整性校验** | `SHA256SUMS.txt` | 随每次 Release 同步发布 | 可核对安装包哈希确保零篡改 |
+
+> [!TIP]
+> 已安装旧版本（含 `v0.8.x` 及 `v2.x`）的用户，软件内自带 **「自动检测更新 + 一键覆盖升级」**，完整保留原有节点、账号池、密钥库与配置，无需卸载重装。
 
 ---
 
-## ✨ 核心特性
+## 🚨 使用前必读：必须经由本软件启动应用
+
+> [!CAUTION]
+> **重要提醒：请务必经由 Agent Proxy Hub 启动相关 AI 应用，才能正常使用独立代理与防风控保护！**
+>
+> 由于本软件坚持 **免 TUN 虚拟网卡、零修改系统全局代理、绝不劫持日常网络** 的设计原则：
+> - ❌ **直接从桌面快捷方式 / 开始菜单 / 普通终端打开应用**：应用不会自动接入本软件的独立代理端口，流量仍会走系统默认网络或 Clash / Mihomo 公共节点，**独立代理将无法生效，且容易触发串 IP 封号风控**。
+> - ✅ **正确用法（任选其一）**：
+>   1. **在主控制台或托盘面板点击对应应用的「专线启动」（推荐）**，或使用内置命令 `aph launch <seatId>`；
+>   2. **对于桌面 IDE / 客户端**：点击 **「一键接管」** 后，若该应用已在运行，**必须先彻底退出原进程（包括系统托盘常驻图标）**，再从本软件点击 **「专线启动 / 重启重连」**，确保所有主进程、子进程与 `language_server` 100% 切入独立出口；
+>   3. **对于 CLI 终端工具（Claude Code / Codex / Gemini CLI 等）与多开隔离实例**：请务必通过本软件的 **「专线启动」** 或生成的 **专属隔离启动脚本** 打开受控终端，不要在普通未注入环境的命令行窗口中直接运行。
+
+为什么一定要经由本软件启动？因为每次经由本软件拉起应用时，网关会自动串联完成 4 项关键动作：
+
+| 启动步骤 | 直接桌面打开 | 经由 Agent Proxy Hub 启动 |
+| :--- | :---: | :---: |
+| **1. 启动前出口国家硬门禁核验** | ❌ 无检查，开软件瞬间即可能暴露异常地区 | ✅ 先实流校验真实出口国家，漂移或离线直接硬拦截 |
+| **2. 独立混合代理端口精准注入** | ❌ 走系统代理 / Clash 全局，多应用混用同 IP | ✅ 精准绑定 `:17891~17912`（多开 `:17920+`）独占出口 |
+| **3. WebRTC 防泄露与时区对齐** | ❌ 易泄露本机真实 IP / 时区与出口国家矛盾 | ✅ 自动注入 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与出口 `TZ` |
+| **4. 物理网卡直出 + Fail-Close 熔断** | ❌ 断线可能静默回落本机直连 | ✅ 彻底绕过 Clash TUN，线路异常立即熔断绝不回落本机 IP |
+
+---
+
+## ✨ 核心优势：为什么选择 Agent Proxy Hub
+
+### 与传统代理方案一眼对比
+
+| 痛点场景 | 传统 Clash / Mihomo / 全局 TUN | Agent Proxy Hub |
+| :--- | :--- | :--- |
+| **日常上网与 AI 互不干扰** | 改全局或开 TUN，网页、游戏、办公软件全被牵连 | **免 TUN 独立代理**：Socket 直绑物理网卡，与 Clash / Surge 零冲突共存 |
+| **多款 AI 与多号防关联** | 全部 AI 挤在同一个出口 IP，一号出事连坐封禁 | **22 席位独立端口 + 多开 `:17920+` 隔离 + 全平台多号一键切换** |
+| **代理 IP 质量与防封风控** | 凭感觉盲选节点，踩中机房/黑名单 IP 直接封号或 1020 | **一键 5 维纯净度评分 + 一键 5 维防泄露体检 + 国家硬门禁** |
+| **家宽太慢 / 节点不稳定** | 家宽直连丢包卡顿，掉线需手动换线 | **前置高速中转（双跳链式）+ 显式备用容灾 + 5 分钟静默巡检** |
+| **住宅代理流量贵、拉包慢** | `npm / pip / git / docker` 全走昂贵家宽，流量瞬间见底 | **席位省流智能分流**：AI 核心死锁家宽，开发依赖自动分流至机房线 |
+| **内存占用与配置复杂度** | 规则集难维护，或重型客户端常驻高占用 | **Rust + Tauri v2 原生内核**，约 5.6–7 MB 安装包，秒开低耗 |
+
+---
+
+### 六大核心亮点详解
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🛡️ 物理硬件网卡直绑 · 彻底绕过 Clash</h3>
-      <p>自动扫描并排除所有虚拟/隧道网卡，代理上游连接直绑物理以太网/Wi-Fi 出口；内置 <strong>TLS ClientHello SNI 域名还原</strong> 与<strong>物理网卡 UDP 53 + RFC 8484 HTTPS DoH 双层干净解析</strong>，全程过滤并剥离 Clash Fake-IP (<code>198.18.0.0/15</code>)。</p>
+      <h3>🛡️ 1. 免 TUN 独立代理 · 物理网卡直绑零冲突</h3>
+      <p><strong>不装虚拟网卡、不改系统全局代理、不需管理员权限。</strong>通过底层 Socket 直绑物理以太网/Wi-Fi（Windows <code>IP_UNICAST_IF</code>，macOS <code>IP_BOUND_IF</code>），自动识别并绕过 <code>Wintun / Mihomo / Clash / utun / Tailscale / VMware</code>。内置 <strong>TLS SNI 域名还原</strong>、<strong>物理网卡直连加密 DoH</strong> 与 <strong>Fake-IP (<code>198.18.0.0/15</code>) 剥离</strong>，线路中断触发 <strong>Fail-Close 熔断</strong>，绝不漏本机真实 IP。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🔌 21 款 AI 应用无损接管 &amp; 多开账号隔离</h3>
-      <p>内置支持 <strong>21 款主流 AI 桌面与 CLI 工具</strong>（含 Cursor / Windsurf / Kiro / VS Code Copilot / Zed / Trae / CodeBuddy），支持置顶排序隐藏、<strong>多开独立 User-Data 配置实例</strong>（<code>:17920+</code> 分端口隔离）；Antigravity 启动器内置 <strong>150ms 端口探活守卫</strong>并严禁误杀运行中会话。</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🔀 显式备用容灾 · 双跳链式加速与 5m 无感巡检</h3>
-      <p>支持为每个席位独立配置<strong>「前置中转」</strong>与<strong>「备用容灾 (<code>FallbackNodeId</code>)」</strong>（主节点 → 显式备用 → 同组前 3 节点 6s 快速切换）；单节点/全链路/全量验真均具硬超时保护（<code>6s / 7.5s / 22s</code>）并支持<strong>每 5 分钟后台低并发无感巡检</strong>。</p>
-    </td>
-    <td width="50%" valign="top">
-      <h3>⚡ 桌面秒开零黑屏 · WebSocket 实时推送</h3>
-      <p>Windows 桌面采用主题同步原生遮罩与增量缓存印记实现<strong>启动零黑屏秒开</strong>，主控台与悬浮监控卡通过受守卫保护的 <strong><code>/ws/events</code></strong> 实时推送状态，副窗口隐藏态零后台轮询，吞吐转发基于 <code>ArrayPool</code> 零 GC 缓冲池。</p>
+      <h3>🎯 2. 一键 5 维线路评分 &amp; 5 维防泄露体检</h3>
+      <p><strong>零 API Key 开箱即用。</strong>线路池聚合 <code>proxycheck.io</code> + <strong>Spamhaus ZEN DNSBL</strong> + 阿里 DoH PTR + <code>PeeringDB</code> + <code>RIPEstat</code>（可选接 <code>IPQS</code> / <code>ipapi.is</code>）给出 <strong>0–100 / S·A·B·C 五维纯净度评分</strong>，精准识别原生住宅 ISP、反造假、查跨国广播 IP 与同 IP 撞车，支持高危<strong>一键「换纯净线」</strong>；席位侧更支持<strong>一键 5 维防泄露风控体检</strong>。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>📊 免解密双源统计 · 订阅纯用量与三层实时配额</h3>
-      <p>零 MITM 拆包，后台每 <strong>5 秒</strong>增量巡检 <code>.claude / .codex / .gemini</code> 日志，提供<strong>订阅优先纯用量舱 &amp; 512K 上下文微瓶</strong>、Codex 原生限额、可选 <strong>外部 JSON CLI 适配器</strong>（如 <code>agusage --json</code>）与 <strong>Claude Code OAuth 独立出口配额查询</strong>、工作区排行及 365 天热力图。</p>
+      <h3>🔄 3. 全平台多号一键切换 &amp; 独立多开隔离</h3>
+      <p>内置覆盖 <strong>20 平台 / 22 款 AI 席位</strong> 的统一多应用账号池（Antigravity、Claude Code、Codex、Gemini CLI、Cursor、Copilot、Kiro、Windsurf、Zed、Trae、CodeBuddy 及 9 款 CLI），支持 OAuth 授权 / 本机捕获 / 批量导入与<strong>一键原子切号</strong>。内置 <strong>Refresh Token 防失效 4 重加固</strong>（互斥锁、懒刷新、轮换回写、7 天休眠保活 + 可调待命号低频配额刷新），并支持 <code>:17920+</code> 多开完全隔离。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🌐 L1/L2 全协议 · 订阅流量进度卡与快照防漂移</h3>
-      <p><strong>L1 原生层</strong>支持 <code>SOCKS5 / SOCKS4 / HTTP(S) / Trojan / Shadowsocks AEAD</code>；<strong>L2 扩展层</strong>按需懒加载 <code>sing-box</code>（<code>VLESS / Hysteria2 / TUIC / WireGuard</code>），支持订阅 <strong><code>Subscription-Userinfo</code> 流量卡提取 &amp; 提示伪节点收纳</strong>与<strong>快照防漂移锁定</strong>。</p>
+      <h3>🔀 4. 双跳线路中转 &amp; 显式备用容灾</h3>
+      <p>为每个 AI 席位独立编排 <strong>「前置高速中转」→「海外纯净静态住宅落地」</strong>（支持 CN2 / Trojan / VLESS Reality / Hysteria2 / TUIC / SS-2022 / WireGuard / SOCKS5 / HTTP），兼顾极速低延迟与住宅纯净度。支持配置<strong>显式备用容灾 (<code>FallbackNodeId</code>)</strong>，故障自动按「主线 → 显式备用 → 同组前 3 节点」切换，配合 10 次滑窗 <strong>P95 抖动/丢包监测</strong>、<strong>5 分钟静默巡检</strong>与<strong>订阅快照防漂移锁定</strong>。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🛠️ 独立 <code>aph</code> CLI · Remote-SSH 与存储维护</h3>
-      <p>内置独立命令行工具 <strong><code>aph</code></strong>（<code>UseProxy=false</code> 直连本机网关），支持脚本查询、切换线路、接管与维护；内置 <strong>Remote-SSH 反向代理隧道生成器</strong>及配置目录失效备份一键清理。</p>
+      <h3>💸 5. 席位级省流智能分流 · 省家宽又提速</h3>
+      <p>每个席位可单独指定 <strong>「省流分流节点」</strong>：硬编码将 OpenAI、ChatGPT、Anthropic、Claude、Google、Cursor、Windsurf、Grok、Auth0、Stripe、Cloudflare 挑战等 <strong>AI 核心与认证域名死锁在主纯净住宅线</strong>；同时自动将 <code>GitHub / npm / PyPI / crates.io / VS Code 插件市场 / Docker / HuggingFace / Homebrew</code> 等大流量开发下载分流至廉价高速机房线，<strong>大幅节省住宅代理流量且不降风控等级</strong>。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🔒 国家门禁 × 五维纯净度评分 · 主动避险护盾</h3>
-      <p>零 Key 聚合 <code>proxycheck.io</code> + 阿里 DoH PTR + <code>PeeringDB</code> + <code>RIPEstat</code> 实现 <strong>S/A/B/C 五维线路纯净度交叉评分</strong>（反 PeeringDB 自申报造假、识别跨国广播 IP 与同 IP 多席位冲突），配合 <strong>出口国家硬门禁</strong>、<strong>防 WebRTC 泄露参数注入</strong>与 <strong>TZ 时区对齐</strong>，一键换纯净线。</p>
+      <h3>⚡ 6. Rust 原生轻快 &amp; 免解密用量配额中心</h3>
+      <p>全线迁移至 <strong>Rust + Tauri v2</strong>，安装包仅 5.6–7 MB，低内存低 CPU；支持无边框主窗、系统托盘快捷面板、置顶悬浮监控卡、一键隐私护盾打码、<code>aph</code> CLI、Remote-SSH 反向隧道与 <strong>WebDAV AES-256-GCM 跨机加密同步</strong>。零 MITM 拆包增量统计本地日志，呈现订阅纯用量舱、512K/1M 上下文微瓶、官方 5h/7d 配额与 365 天活跃热力图。</p>
     </td>
   </tr>
 </table>
 
 ---
 
-## 🛡️ 国家门禁 × 线路评分：双保险防封号组合
+## 🛡️ 国家门禁 × 五维线路评分：防风控组合
 
 <p align="center">
-  <img src="docs/screenshots/purity-country-guard-promo.png" alt="Agent Proxy Hub 出口国家硬门禁与五维线路纯净度评分组合防护架构图 — Claude ChatGPT Antigravity 防封号与 FraudScore 避险" width="100%" />
+  <img src="docs/screenshots/purity-country-guard-promo.png" alt="Agent Proxy Hub 出口国家硬门禁与五维线路纯净度评分组合防护架构图" width="100%" />
 </p>
-<p align="center"><sub><strong>选线先体检 → 启动硬拦截 → 运行防泄露</strong> · 将静态 IP 纯净度评估与启动前国家门禁合二为一，彻底堵死 AI 账号风控与 1020 拦截盲区</sub></p>
+<p align="center"><sub><strong>选线先体检 → 启动硬拦截 → 运行防泄露</strong> · 将五维线路纯净度评分、一键 5 维席位风控体检与启动前国家硬门禁合为一体</sub></p>
 
-单一防护往往存在致命盲区：**只看国家**容易踩进「美国机房/共享 VPN 黑名单 IP」（高 FraudScore 直接触发 Claude 封号或 ChatGPT 降智）；**只看纯净度**则挡不住机场订阅刷新后出口悄然漂移到香港/不支持地区。将 **「五维线路纯净度评分」** 与 **「出口国家硬门禁」** 组合使用，可构建三道无死角防线：
+单一防护总有盲区：**只看出口国家**容易踩进高危机房或黑名单 IP；**只看静态评分**又挡不住订阅更新后的出口漂移或运行时 DNS / WebRTC 泄露。Agent Proxy Hub 构建三道完整防线：
 
-| 防护阶段 | 核心机制 | 解决的真实风控痛点 |
+| 防护阶段 | 核心能力 | 解决的真实风控痛点 |
 | :--- | :--- | :--- |
-| **1. 选线防雷（事前）** | **五维纯净度多源交叉评分（0–100 / S·A·B·C）**<br/>零 Key 整合 `proxycheck.io` + 阿里 DoH PTR + `PeeringDB` + `RIPEstat`（支持可选 `IPQS` / `ipapi.is` Key） | 一票否决机房/VPN 落地与 PeeringDB 自申报造假，精准区分**原生住宅 ISP**、**Tier-1 商宽/骨干网**与**高危污染 IP**，并识别跨国广播 IP；高危或同 IP 多开冲突时支持右侧栏**一键「换纯净线」**。 |
-| **2. 启动硬拦（事中）** | **出口国家硬门禁 (`ExpectedCountryCode`)**<br/>受控启动前实时实流核验真实出口国家（如锁定 `US / JP / SG`） | 哪怕订阅更新、节点故障切换导致出口漂移至 `HK / CN` 或未授权地区，**在软件发出第一个 API 请求前直接阻断启动**，杜绝「开软件瞬间被风控标记」。 |
-| **3. 运行隔离（事后）** | **物理网卡直绑 + WebRTC 防泄露 + TZ 时区对齐 + Fail-Close 熔断** | Chromium/Electron 系 AI 应用自动注入 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`，按需对齐出口地理时区 `TZ`，线路断开即原地熔断绝不回落本机真实 IP。 |
+| **1. 选线防雷（事前）** | **一键五维线路纯净度评分（0–100 / S·A·B·C）**<br/>零 Key 聚合 `proxycheck.io` + `Spamhaus ZEN DNSBL` + 阿里 DoH PTR + `PeeringDB` + `RIPEstat`（可选 `IPQS` / `ipapi.is`） | 一票否决机房/VPN 与 PeeringDB 自申报造假，精准区分**原生住宅 ISP**、**Tier-1 商宽**与**高危污染 IP**，识别跨国广播 IP 与同 IP 多席位撞车；高危或冲突时支持右侧栏**一键「换纯净线」**。 |
+| **2. 启动硬拦（事中）** | **出口国家硬门禁 (`ExpectedCountryCode`)** + **经由本软件受控启动** | 即使订阅刷新或节点故障导致出口漂移至香港或不支持地区，**在 AI 应用发出首个请求前直接硬阻断启动**，彻底避免「打开即风控」。 |
+| **3. 运行审计（事后）** | **席位一键 5 维防泄露体检** + **防 WebRTC / 时区对齐 / STUN 审计 / Fail-Close 熔断** | 一次实测全面核验：① IP 资产与 Spamhaus/FraudScore；② AI 端点与 CF 盾；③ 代理递归 DNS 出口防泄露；④ 时区 / WebRTC / `TZ` 一致性；⑤ 并发流、WebRTC STUN 探测（`3478` / `19302`）与同 IP 撞车审计。 |
 
 ---
 
-## 🖼️ 界面预览
-
-### 1. 主控制台 · 硬件直绑隔离、六角分流总控与 21 款应用席位
-
-<p align="center">
-  <img src="docs/screenshots/dashboard-dark.png" alt="Agent Proxy Hub 深色主题主控制台" width="100%" />
-</p>
-<p align="center"><sub><strong>深色主控制台（v0.8.2）</strong> · 物理网卡硬件直绑、自动绕过虚拟隧道、21 款 AI 应用独立出口席位、右侧实时吞吐检视栏与出口坐标雷达</sub></p>
-
-### 2. 用量统计 · 订阅优先纯用量、512K 上下文微瓶与三层实时配额
-
-<p align="center">
-  <img src="docs/screenshots/usage-stats.png" alt="Agent Proxy Hub 订阅纯用量与三层实时配额大盘" width="100%" />
-</p>
-<p align="center"><sub><strong>订阅纯用量与实时配额舱</strong> · 订阅模式零美元噪音、512K 上下文发光微瓶、Codex 原生限额 / Claude OAuth 独立出口实时配额 / 外部 JSON CLI 适配器无缝融合</sub></p>
-
-### 3. 独立线路池 · 五维纯净度体检、风险提示条与订阅流量进度卡
-
-<p align="center">
-  <img src="docs/screenshots/nodes-pool.png" alt="Agent Proxy Hub 独立线路池 — 五维纯净度评分 S/A/B/C 胶囊与右侧风险提示换纯净线" width="100%" />
-</p>
-<p align="center"><sub><strong>独立线路池（v0.8.2）</strong> · 工具栏一键「纯净度体检」、表格内嵌 S/A/B/C 评分胶囊（点击展开五维诊断与情报源置信度），右侧检视栏联动「出口国家门禁」与高危/同 IP 冲突一键「换纯净线」</sub></p>
-
-<details>
-<summary>☀️ <strong>点击展开：浅色主题（Light Mode）主控制台预览</strong></summary>
-<br />
-<p align="center">
-  <img src="docs/screenshots/dashboard-light.png" alt="浅色主题主控制台" width="100%" />
-</p>
-</details>
-
----
-
-## 🧭 物理硬件直出架构
+## 🧭 免 TUN 硬件直出与省流分流架构
 
 ```mermaid
 flowchart LR
-    subgraph APPS["21 款独立 AI 应用层 + 多开实例 (:17920+)"]
+    subgraph LAUNCH["第一步：经由 Agent Proxy Hub 受控启动（含国家硬门禁 + WebRTC/TZ 防泄露）"]
         A1["Claude Code (:17891)<br/>Claude Desktop (:17895)"]
-        A2["ChatGPT / Codex<br/>:17892"]
-        A3["Antigravity IDE<br/>:17893"]
-        A4["Cursor / Windsurf / Kiro / VS Code /<br/>Zed / Trae / CodeBuddy / CLI (:17894~17911)"]
+        A2["Codex CLI (:17892)<br/>ChatGPT Desktop (:17912)"]
+        A3["Antigravity (:17893)<br/>Cursor / Windsurf / Kiro (:17894~17911)"]
+        A4["多账号一键切换池<br/>+ 隔离多开实例 (:17920+)"]
     end
 
-    subgraph CORE["Agent Proxy Hub Core (.NET 10) · REST + /ws/events + aph CLI"]
-        IN["多端口混合入站引擎<br/>SOCKS5 / SOCKS4 / HTTP(S)"]
-        SNI["TLS SNI 还原 + 物理直连 DoH<br/>剥离并过滤 198.18.x.x Fake-IP"]
-        KS["主备容灾 + Fail-Close 熔断 + 5m 静默巡检<br/>L1 原生 (Trojan/SS/SOCKS/HTTP) · L2 按需 sing-box"]
-        NIC["物理网卡 Socket 直绑<br/>IP_UNICAST_IF / IP_BOUND_IF / bind_interface"]
+    subgraph CORE["Agent Proxy Hub Core (Rust + Tauri v2 · 127.0.0.1:17880)"]
+        IN["多端口混合入站引擎<br/>单端口兼容 HTTP / SOCKS5 / SOCKS4"]
+        SNI["TLS SNI 还原 + 加密 DoH<br/>剥离 198.18.x.x Fake-IP + STUN 审计"]
+        SPLIT["席位省流智能分流 + 容灾引擎<br/>AI 核心死锁家宽 · 开发下载分流机房<br/>主线 → 显式备用 → 同组容灾 · Fail-Close 熔断"]
+        NIC["物理网卡 Socket 直绑<br/>Windows IP_UNICAST_IF / macOS IP_BOUND_IF"]
     end
 
-    subgraph NET["物理硬件出口（自动绕过虚拟隧道）"]
-        R1["⚡ 可选前置高速中转<br/>港 / 日 CN2 / Trojan / Reality / Hy2"]
-        N1["🇺🇸 US 静态住宅落地"]
-        N2["🇯🇵 JP 独立原生落地"]
-        N3["🇸🇬 SG 独立代理落地"]
+    subgraph NET["物理硬件独立出口（自动绕过所有虚拟隧道）"]
+        R1["⚡ 可选前置高速中转<br/>港 / 日 CN2 · Trojan / Reality / Hy2 / SS-2022"]
+        N1["🏠 纯净静态住宅落地<br/>AI 核心 & 认证域名死锁此通道"]
+        N2["🚀 高速廉价机房节点<br/>GitHub / npm / PyPI / Docker / 插件下载"]
     end
 
-    TUN["🚫 Clash / Mihomo / Wintun / utun<br/>已自动识别并彻底绕过"] -. 零字节经过 .-x NIC
+    TUN["🚫 Clash / Mihomo / Wintun / utun<br/>自动识别并彻底绕过 · 零冲突共存"] -. 零字节经过 .-x NIC
 
-    A1 & A2 & A3 & A4 --> IN --> SNI --> KS --> NIC
-    NIC --> R1 --> N1
-    NIC --> N2 & N3
+    A1 & A2 & A3 & A4 --> IN --> SNI --> SPLIT --> NIC
+    NIC -->|AI 核心流量| R1 --> N1
+    NIC -->|省流开发下载| N2
 
     style TUN fill:#fff1f0,stroke:#f27973,stroke-dasharray: 5 5,color:#b42318
     style NIC fill:#eef2ff,stroke:#4a56e2,color:#1e293b
+    style N1 fill:#ecfdf5,stroke:#10b981,color:#065f46
+    style N2 fill:#eff6ff,stroke:#3b82f6,color:#1e40af
 ```
 
 ---
 
-## 🎯 支持应用与无损接管矩阵
+## 🎯 支持应用与独立端口矩阵（22 款）
 
-> 所有席位均原生监听**单端口多协议混合入站**（同时兼容 `HTTP / SOCKS5 / SOCKS4`），写入配置前自动备份原文件，随时一键无损还原。
+> 所有席位原生监听 **单端口多协议混合入站**（同时兼容 `HTTP / SOCKS5 / SOCKS4`），接管写入配置前自动备份原文件并完整保留 JSONC 注释，随时可一键无损还原。支持按使用频率自动排序与原生拖拽手动排序。
 
-### 核心桌面与深度配置接管（11 款）
+### 核心桌面与 IDE 应用（12 款）
 
-| 应用 | 席位 ID (`seatId`) | 默认端口 | 无损接管与还原方式 |
+| 应用 | `seatId` | 默认端口 | 独立代理接管与启动说明 |
 | :--- | :--- | :---: | :--- |
-| **Claude** (Code + Desktop) | `claude` | `:17891` | 原地合并 `~/.claude/settings.json` 中的代理环境变量，保留全部 Token 与模型配置，一键精准还原 |
-| **ChatGPT** (Desktop + Codex) | `chatgpt` | `:17892` | 生成专属隔离启动脚本，一键拉起已注入独立出口的受控终端，零改动系统环境变量 |
-| **Antigravity** | `agy` | `:17893` | 兼容自愈启动器并内置 **150ms 端口探活守卫**（网关关闭时自动直连不断网），一键剥离还原 |
-| **Cursor** | `cursor` | `:17894` | 安全解析带注释的 `User/settings.json` 热写入 `http.proxy`，保留全部字体与插件配置 |
-| **Claude Desktop** | `claude-desktop` | `:17895` | 自动探测本机 `Claude.exe` / `Claude.app` 注入 `--proxy-server` 桌面路由参数，支持一键清理 |
-| **Windsurf** | `windsurf` | `:17906` | 无损备份并写入 `Windsurf/User/settings.json` (`http.proxy`)，支持 `--user-data-dir` 账号多开 |
-| **Kiro** | `kiro` | `:17907` | 无损备份并写入 `Kiro/User/settings.json` (`http.proxy`)，支持重启重连与独立配置多开 |
-| **VS Code Copilot** | `vscode-copilot` | `:17908` | 无损备份并写入 VS Code `Code/User/settings.json` (`http.proxy`)，不干扰系统代理 |
-| **Zed** | `zed` | `:17909` | 无损读写 `zed/settings.json` 原生 `"proxy"` 字段与进程环境变量注入 |
-| **Trae** | `trae` | `:17910` | 无损备份并写入 `Trae/User/settings.json` (`http.proxy`)，支持多开目录隔离 |
-| **CodeBuddy** | `codebuddy` | `:17911` | 无损读写 `CodeBuddy/User/settings.json` 与 CLI 隔离启动脚本双适配 |
+| **Claude (Code CLI)** | `claude` | `:17891` | 无损合并 `~/.claude/settings.json` 代理变量 + 受控终端专线启动 + 多账号一键切换 |
+| **ChatGPT (Codex CLI)** | `chatgpt` | `:17892` | 生成专属隔离启动脚本一键拉起受控终端 + 多账号一键切换 + 官方 5h/7d 配额 |
+| **Antigravity** | `agy` | `:17893` | 自愈启动器内置 **150ms 端口探活守卫**（严禁误杀会话）+ 多账号池一键切号 |
+| **Cursor** | `cursor` | `:17894` | 保注释热写入 `User/settings.json` + 专线启动 + `state.vscdb` 原子多号切换 |
+| **Claude Desktop** | `claude-desktop` | `:17895` | 注入 `--proxy-server` 与 WebRTC 防泄露参数受控启动桌面客户端 |
+| **ChatGPT Desktop** | `chatgpt-desktop` | `:17912` | 与 Codex CLI 解耦，支持 MSIX 商店版与常规安装版桌面路由注入与多开 |
+| **Windsurf** | `windsurf` | `:17906` | 保注释写入 `settings.json` + 专线启动 + OAuth 多账号一键切换 |
+| **Kiro** | `kiro` | `:17907` | 保注释写入 `settings.json` + AWS OIDC 多号切换与防封锁保护 |
+| **VS Code Copilot** | `vscode-copilot` | `:17908` | 保注释写入 `Code/User/settings.json` + GitHub Device Code 多账号切换 |
+| **Zed** | `zed` | `:17909` | 无损读写 `zed/settings.json` 与进程环境变量注入 + RSA-OAEP 加密多号切换 |
+| **Trae** | `trae` | `:17910` | 保注释写入 `settings.json` + 国际版/国内版多账号一键切换 |
+| **CodeBuddy** | `codebuddy` | `:17911` | IDE `settings.json` 与 CLI 受控终端双适配 + 国际版/国内版多号切换 |
 
-### 扩展 CLI / Agent 支持矩阵（10 款，一键隔离启动器）
+### 扩展 CLI / Agent 支持矩阵（10 款，一键隔离启动 + API-Key 多号池）
 
 | 应用 | `seatId` | 默认端口 | 启动命令 | 应用 | `seatId` | 默认端口 | 启动命令 |
 | :--- | :--- | :---: | :---: | :--- | :--- | :---: | :---: |
@@ -218,45 +236,95 @@ flowchart LR
 | **OpenClaw** | `openclaw` | `:17899` | `openclaw` | **DeepSeek Harness** | `deepseek-harness` | `:17904` | `deepseek` |
 | **Hermes** | `hermes` | `:17900` | `hermes` | **Oh My Pi** | `oh-my-pi` | `:17905` | `omp` |
 
-> [!TIP]
-> **接管后何时生效？**
-> - **Cursor / Windsurf / Kiro / VS Code**：写入 `User/settings.json` 后通常即时热生效；
-> - **Claude Code / Codex / CLI 工具**：新建对话或重开终端立即生效；
-> - **Antigravity**：若接管前应用已在运行，请从系统托盘彻底退出 Antigravity 后重新打开，所有 `language_server` 与 Agent 流量即会 100% 切入 `:17893`。
+> [!IMPORTANT]
+> **生效与启动提醒**：
+> 1. **桌面客户端 / IDE**（Antigravity、Claude Desktop、ChatGPT Desktop、Cursor 等）：完成「一键接管」后，如应用原先已在后台运行，请务必从**系统托盘彻底退出原进程**，再在 Agent Proxy Hub 中点击 **「专线启动」** 使其 100% 接入独立端口；
+> 2. **终端 CLI 工具**（Claude Code、Codex、Gemini CLI 等）：请通过本软件点击 **「专线启动」**（或运行生成的隔离脚本）打开终端，在普通终端直接敲命令不会加载独立代理与安全环境变量。
 
 ---
 
-## 🚀 快速安装与使用
+## 🖼️ 界面预览
 
-### 方式一：直接下载安装程序（推荐）
+### 1. 主控制台 · 22 款 AI 独立出口席位、路由编排与 5 维防泄露体检
 
-前往 [**GitHub Releases**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases) 下载对应平台最新安装包：
-- **Windows x64**：`AgentProxyHub-Setup-v0.8.9-win-x64.exe`（默认用户级免管理员安装，同步内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式、`--minimized` 开机静默托盘自启与应用内**一键自动覆盖升级**）
-- **macOS**：`AgentProxyHub-v0.8.9-macos-arm64.dmg`
+<p align="center">
+  <img src="docs/screenshots/dashboard-dark.png" alt="Agent Proxy Hub 深色主题主控制台" width="100%" />
+</p>
+<p align="center"><sub><strong>深色主控制台</strong> · 物理网卡直绑绕过虚拟隧道、22 款 AI 应用独立出口席位、右侧检视栏一站式完成账号、中转/备用/省流编排、5 维风控体检与实时吞吐监控</sub></p>
 
-### 方式二：3 步完成首次配置
+### 2. 独立线路池 · 一键五维纯净度评分、风险提示与订阅流量卡
 
-1. **导入独立专线或机场订阅**：点击左侧「独立线路池」→「批量导入线路」，可直接粘贴 **机场订阅 URL**（自动识别 Clash YAML 与 Base64）一键拉取预览并托管同步，或通过「手动添加」配置 L1/L2 全部 10 种协议（支持单条节点链接自动填表）。
-2. **绑定主线 / 备用容灾并接管**：在控制台为每个 AI 应用选择落地出口线路，按需加配**「前置中转」**与**「备用容灾」**，点击右侧 **「一键接管」** 或 **「全链路验真」** 实流测试通道并刷新吞吐。
-3. **日常托盘操控与自动化**：可在「网卡隔离」定制关窗最小化/直接退出与托盘左键动作（快捷面板 / 主窗 / 置顶悬浮监控卡）；远程开发可在「应用接管 & CLI → Remote-SSH」生成反向隧道脚本，本地自动化可使用内置 `aph` CLI。
+<p align="center">
+  <img src="docs/screenshots/nodes-pool.png" alt="Agent Proxy Hub 独立线路池与五维纯净度评分" width="100%" />
+</p>
+<p align="center"><sub><strong>独立线路池</strong> · 工具栏一键「纯净度体检」、内嵌 S/A/B/C 五维评分胶囊（点击展开五维诊断明细与置信度），联动国家门禁与高危一键「换纯净线」</sub></p>
+
+### 3. 免解密用量统计 · 订阅纯用量舱、上下文微瓶与实时配额
+
+<p align="center">
+  <img src="docs/screenshots/usage-stats.png" alt="Agent Proxy Hub 免解密用量统计与实时配额大盘" width="100%" />
+</p>
+<p align="center"><sub><strong>免解密用量与配额舱</strong> · 零 MITM 拆包，支持订阅纯用量模式、512K/1M 上下文微瓶、官方 5h/7d 分组配额、工作区排行与 365 天活跃热力图</sub></p>
+
+<details>
+<summary>☀️ <strong>点击展开：浅色主题（Light Mode）与托盘快捷面板预览</strong></summary>
+<br />
+<p align="center">
+  <img src="docs/screenshots/dashboard-light.png" alt="浅色主题主控制台" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/tray-quick-panel.png" alt="系统托盘快捷面板" width="420" />
+</p>
+</details>
+
+---
+
+## 🚀 快速上手 3 步曲
+
+### 第 1 步：下载并安装
+前往 [**GitHub Releases Latest**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases/latest) 下载安装：
+- **Windows**：运行 `AgentProxyHub-Setup-v2.6.3-win-x64.exe`（默认免管理员安装，自动带入 `aph.exe`）
+- **macOS**：打开 `AgentProxyHub-v2.6.3-macos-arm64.dmg` 并拖入「应用程序」
+
+### 第 2 步：导入线路并一键 5 维纯净度体检
+1. 打开左侧 **「独立线路池」→「批量导入线路」**，可粘贴独立静态住宅代理（支持 `SOCKS5 / HTTP(S) / Trojan / SS / SS-2022 / VLESS / Hysteria2 / TUIC / WireGuard`）或直接托管 **机场订阅 URL**（自动识别 Clash YAML 与 Base64，并自动提取剩余流量进度卡）。
+2. 点击工具栏 **「纯净度体检」**，一键筛出 **S / A 级纯净静态住宅节点**。
+3. 在主控制台选中目标 AI 席位，在右侧检视栏配置：
+   - **主出口落地**：绑定高分纯净住宅节点；
+   - **前置中转（可选）**：叠加高速中转线路，兼顾速度与纯净度；
+   - **备用容灾（可选）**：指定故障自动切换的备用节点；
+   - **省流分流（可选）**：绑定廉价高速机房线分担 GitHub / npm / PyPI / Docker 下载；
+   - **出口国家门禁（推荐）**：锁定目标国家（如 `US / JP / SG`）。
+
+### 第 3 步：一键接管并经由本软件启动应用（关键！）
+1. 若应用已提前打开，先将其**彻底退出**（含托盘图标）；
+2. 在 Agent Proxy Hub 中点击 **「一键接管」**（可选点击 **「一键 5 维防泄露体检」** 实测确认通道干净）；
+3. 点击 **「专线启动」** 拉起应用（或在 **「多应用账号池」** 一键切换账号后直接启动）—— 此时右侧检视栏与穿透连接审计即可看到实时独立流量。
 
 <details>
 <summary>⌨️ <strong>命令行工具 (<code>aph</code> CLI) 与 Remote-SSH 用法速查</strong></summary>
 
 ```powershell
-# 查看网关状态、物理网卡与活跃席位（支持 --json / --port / --url）
+# 查看网关状态、锁定物理网卡与活跃席位（支持 --json / --port / --url）
 aph status --json
 
-# 列出全部 21 席位与端口绑定 / 容灾配置
+# 列出全部 22 款席位与端口绑定 / 容灾配置
 aph seats
 
-# 绑定主线路并同时配置显式备用容灾与前置中转
+# 绑定主线路，并同时配置显式备用容灾与前置中转
 aph bind agy <primaryNodeId> --fallback <backupNodeId> --relay <relayNodeId>
 
-# 单节点 / 全量线路直连验真，以及一键接管 / 隔离启动 / 存储清理
+# 节点连通验真与五维纯净度体检
 aph verify --all
+aph purity --all
+
+# 一键接管并通过网关受控启动目标应用（推荐方式）
 aph takeover cursor on
 aph launch cursor
+
+# 换号归零统计起点、检查/执行一键升级、清理失效备份
+aph reset-since claude
+aph update --upgrade
 aph cleanup --json
 ```
 
@@ -271,14 +339,14 @@ ssh -N -R 127.0.0.1:17891:127.0.0.1:17891 dev@your-remote-server
 <summary>📋 <strong>批量导入支持的全协议格式示例（自动识别 L1/L2、去重与 IPv6）</strong></summary>
 
 ```text
-# L1 原生内核直出协议（零外部依赖）
+# L1 原生 Rust 内核直出协议（零外部依赖）
 socks5://user1:pass1@38.154.227.14:1080#US-静态住宅-01
 http://user2:pass2@104.221.88.19:8080#US-独享HTTP-02
 https://user3:pass3@proxy.example.com:443#JP-TLS专线
 trojan://your-password@hk.example.com:443?sni=hk.example.com#HK-CN2-Trojan中转
-ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@jp.example.com:8388#JP-SS2022中转
+ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@jp.example.com:8388#JP-SS中转
 
-# L2 现代协议（按需自动拉起 sing-box Sidecar，物理网卡直绑）
+# L2 现代扩展协议（按需懒加载 sing-box Sidecar，同样直绑物理网卡 + 加密 DoH）
 vless://uuid@example.com:443?security=reality&sni=www.apple.com&pbk=xxx&sid=01#JP-Reality
 hysteria2://auth@hy2.example.com:443/?sni=hy2.example.com#US-Hy2高速
 tuic://uuid:pass@tuic.example.com:443?congestion_control=bbr#SG-TUIC
@@ -293,112 +361,74 @@ socks5://u6:p6@[2001:db8::1]:1080#IPv6-双栈节点
 
 ---
 
-## 🛠️ 本地 REST API 与开发构建
+## 🛠️ 源码构建与本地 API
 
-### 工程目录结构
+### 工程目录结构（Rust + Tauri v2 Workspace）
 
 ```text
 Agent_Proxy_Hub/
-├── AgentProxyHub.sln                   # .NET 10 解决方案
-├── CHANGELOG.md                        # 版本演进与 Release Notes 权威变更记录
+├── Cargo.toml                          # Rust 2024 Workspace 配置
+├── CHANGELOG.md                        # 版本演进与 Release Notes
 ├── LICENSE                             # PolyForm Noncommercial 1.0.0 非商用开源协议
-├── src/
-│   ├── AgentProxyHub.Core/             # 多协议代理内核、CredentialVault、国家门禁、订阅同步、日志与统计库
-│   ├── AgentProxyHub.Host/             # 跨平台本地守护与环回受保护 REST API 服务 (127.0.0.1:17880)
-│   ├── AgentProxyHub.Cli/              # 独立 CLI 工具 aph（支持 --json 脚本控制与自动化）
-│   └── AgentProxyHub.Desktop.Win/      # Windows 无边框 WebView2 主窗（秒开零黑屏）与原生托盘/悬浮窗
-├── macos/                              # macOS 原生菜单栏 NSPopover + WKWebView 宿主与脚本
-├── web/                                # React 19 + TypeScript + Vite 前端（双主题自适应 + 隐私护盾 + 365天热力图）
-├── installer/                          # Inno Setup 6 (Windows) 与 DMG (macOS) 打包脚本
-├── tests/AgentProxyHub.Tests/          # 61 项 xUnit 测试（多协议 / 21 应用 / 五维纯净度 / 原生 Protobuf / 多平台配额 / 一键升级 / CLI）
-└── docs/screenshots/                   # README 展示截图与宣传图资源
+├── crates/
+│   ├── aph-core/                       # 状态模型、DPAPI/AES-256-GCM 凭据库、日志、升级与 WebDAV 加密同步
+│   ├── aph-net/                        # 免 TUN 物理网卡直绑、多端口混合代理、省流分流、5 维纯净度、sing-box 桥接
+│   ├── aph-apps/                       # 22 款 AI 应用无损接管/受控启动、多开隔离与 20 平台多账号一键切换引擎
+│   ├── aph-telemetry/                  # 免解密会话日志/原生 SQLite 遥测、定价与官方 5h/7d 分组配额引擎
+│   ├── aph-host/                       # Axum 0.8 本地环回控制面 REST API + /ws/events 实时推送 (127.0.0.1:17880)
+│   └── aph-cli/                        # 独立命令行控制器 aph（强制 no_proxy 直连本机网关）
+├── src-tauri/                          # Tauri v2 跨平台原生桌面窗口、系统托盘与置顶悬浮监控卡宿主
+├── web/                                # React 19 + TypeScript 5.7 + Vite 6 前端界面
+├── installer/                          # Windows Inno Setup 6 与 macOS DMG 打包脚本
+└── docs/screenshots/                   # README 界面与架构示意图资源
 ```
 
-### 从源码编译与运行
+### 从源码编译、测试与运行
 
 ```powershell
-# 1. 构建前端资源（输出至 src/AgentProxyHub.Host/wwwroot）
-pnpm --dir web install --frozen-lockfile --config.node-linker=hoisted --config.package-import-method=copy
+# 1. 构建前端静态资源（输出至 src/AgentProxyHub.Host/wwwroot）
+pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
 
-# 2. 运行全套 xUnit 单元测试（61 项全绿）
-dotnet test AgentProxyHub.sln -c Release
+# 2. 运行全套 Rust Workspace 自动化测试
+cargo test --workspace
 
-# 3. 命令行脚本控制示例 (aph CLI)
-dotnet run --project src/AgentProxyHub.Cli/AgentProxyHub.Cli.csproj -c Release -- status --json
+# 3. 启动桌面客户端（Tauri v2 + Rust 原生内核）
+cargo run --release -p agent-proxy-hub
 
-# 4. 启动 Windows 无边框托盘客户端
-dotnet run --project src/AgentProxyHub.Desktop.Win/AgentProxyHub.Desktop.Win.csproj -c Release
-
-# 或启动跨平台纯 Web 本地网关（Windows / macOS 通用，访问 http://127.0.0.1:17880/）
-dotnet run --project src/AgentProxyHub.Host/AgentProxyHub.Host.csproj -c Release
+# 4. 或运行独立 aph CLI 控制器
+cargo run --release -p aph-cli -- status --json
 ```
 
 <details>
-<summary>📦 <strong>打包 Windows 安装程序 / macOS DMG 镜像</strong></summary>
+<summary>📦 <strong>打包 Windows 安装向导 / macOS Apple Silicon DMG</strong></summary>
 
 ```powershell
-# Windows 轻量安装程序（需安装 Inno Setup 6）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.9
-
-# Windows 离线独立版（内置完整 .NET 10 运行时）
-powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer.ps1 -Version 0.8.9 -SelfContained
+# Windows 单文件安装向导（需安装 Inno Setup 6）
+powershell -ExecutionPolicy Bypass -File .\installer\windows\build-installer-rust.ps1 -Version 2.6.3
 ```
 
 ```bash
-# macOS Apple Silicon / Intel DMG 镜像
-chmod +x installer/macos/build-dmg.sh
-./installer/macos/build-dmg.sh osx-arm64 0.8.9
+# macOS Apple Silicon DMG 镜像（亦支持在 Intel Mac 交叉编译 arm64）
+chmod +x installer/macos/build-dmg-rust.sh
+./installer/macos/build-dmg-rust.sh aarch64-apple-darwin 2.6.3
 ```
 
 </details>
 
 <details>
-<summary>🔌 <strong>本地 REST API 端点速查（默认监听 <code>127.0.0.1:17880</code>，受环回 Origin/Host 守卫保护）</strong></summary>
+<summary>🔌 <strong>本地 REST API 概览（默认监听 <code>127.0.0.1:17880</code>，受环回 Host / Origin 安全守卫保护）</strong></summary>
 
-| 方法 | 路径 | 说明 |
-| :---: | :--- | :--- |
-| `GET` | `/api/health` | 零开销本地启动健康检查（绕过系统代理） |
-| `WS` | `/ws/events` | 受环回 Origin/Host 校验的实时状态与速率推送通道 |
-| `GET` | `/api/overview` | 获取物理网卡、绕过隧道、21 款席位配置、多开实例、桌面偏好、节点池、实时吞吐、配额与接管状态 |
-| `GET / POST` | `/api/maintenance/{stats,cleanup}` | 查询 `~/.agent-proxy-hub` 目录占用并安全清理失效接管备份与 `.tmp` 缓存 |
-| `POST` | `/api/seats/reorder` | 保存自定义 AI 席位展示顺序 |
-| `POST` | `/api/seats/{id}/restart` | 优雅关闭旧进程并携独立代理端口重连（严格保护 Antigravity） |
-| `GET / POST / PUT / DELETE` | `/api/instances` | 多开隔离实例（独立 `ProfileDir` + `:17920+`）增删改查与 `/launch` 隔离启动 |
-| `GET / PUT` | `/api/preferences` | 读写桌面关闭行为、托盘左键动作、悬浮监控窗位置与脱敏 WebDAV 配置 |
-| `POST` | `/api/engine/singbox/import` | 离线导入 `.zip / .tar.gz / exe` 内核包（含 Zip-Slip 防护与 SHA-256 验真） |
-| `POST` | `/api/webdav/{test,push,pull}` | WebDAV 连通检测、PBKDF2+AES-256-GCM 加密备份上传与云端拉取恢复 |
-| `GET` | `/api/stats/conversations/{id}/audit` | 按需解析单会话上下文膨胀曲线与工具调用频次分布 |
-| `POST` | `/api/nodes/manual` | 手动添加单条 L1/L2 全协议独立代理线路（含扩展参数 `extra`） |
-| `POST` | `/api/nodes/batch-import` | 批量解析并去重导入多协议代理节点（支持 Clash YAML / Base64 / URI） |
-| `POST` | `/api/nodes/fetch-subscription` | 拉取机场订阅链接（自动兼容 `clash.meta` / `v2rayN` 与可选代理）并实时预览 |
-| `POST` | `/api/nodes/{id}/verify` | 物理网卡直连并发验真单个节点（6s 硬超时自动熔断停止 + 后台静默补跑五维纯净度体检） |
-| `POST` | `/api/nodes/verify-all` | 全量节点物理直连验真（L2 并集预热 + 8 路并发 + 22s 总超时上限 + 支持前端 Abort 取消） |
-| `POST` | `/api/nodes/{id}/purity` | 对单个节点执行多源交叉五维纯净度体检（`?force=true` 跳过 24h 缓存，自动补探公网出口 IP） |
-| `POST` | `/api/nodes/purity-all` | 批量执行线路池五维纯净度体检（4 路并发 + 10m 同 IP 情报去重 + 离线/无 IP 透明统计） |
-| `GET` | `/api/subscriptions` | 获取已托管订阅源脱敏列表（不含明文 Token/URL 路径） |
-| `POST` | `/api/subscriptions` | 创建或更新托管订阅源并执行首次增量导入（支持 `profile-title` 自动命名） |
-| `POST` | `/api/subscriptions/{id}/refresh` | 手动刷新指定订阅源，含席位出口**快照防漂移锁定**检查 |
-| `POST` | `/api/nodes/{id}/approve-insecure` | 显式批准外部导入的 `allowInsecure` 节点跳过 TLS 证书校验 |
-| `PUT` | `/api/seats/{id}` | 更新席位启停、绑定线路、前置中转、显式备用容灾 (`fallbackNodeId`)、预期国家门禁、自定义路径/`NO_PROXY` 与漂移确认 |
-| `POST` | `/api/seats/{id}/takeover` | 对目标 AI 应用执行一键无损代理接管或还原默认配置 |
-| `POST` | `/api/seats/{id}/launch` | 先校验预期出口国家硬门禁，通过后注入独立代理环境变量受控启动应用 |
-| `POST` | `/api/seats/{id}/check-country` | 通过 Cloudflare Trace 立即核验当前席位出口国家与历史记录 |
-| `GET` | `/api/seats/{id}/connections` | 查询当前席位近期最多 20 条穿透连接 SNI 审计摘要（零请求正文） |
-| `POST` | `/api/seats/{id}/verify-tunnel` | 经由 `127.0.0.1:{localPort}` 发起全链路实流验真并刷新吞吐 |
-| `GET` | `/api/engine/singbox` | 查询 L2 `sing-box` Sidecar 安装状态、版本与活跃桥接节点数 |
-| `POST` | `/api/engine/singbox/install` | 一键从官方 Release 下载安装 `sing-box` 至本地隔离目录 |
-| `POST` | `/api/engine/singbox/stop` | 手动停止 `sing-box` Sidecar 进程并释放临时桥接端口 |
-| `PUT` | `/api/isolation` | 切换锁定物理网卡、SNI 还原、全局熔断锁、IPv6 双栈及每 5 分钟自动巡检开关 (`autoHealthCheckEnabled`) |
-| `GET` | `/api/stats/dashboard` | 查询双源 AI 用量统计、自适应多规则配额水位（`5h/周/日/Credits`）与 365 天活跃热力图 |
-| `GET / PUT` | `/api/stats/quota-settings` | 读写全局预算护栏、周重置锚点、外部配额 CLI 命令与 Claude OAuth 实时配额开关 |
-| `POST` | `/api/stats/quota-refresh` | 立即触发一次外部 CLI 与 Claude / Copilot / Cursor 独立出口实时配额刷新（仍受 429 冷却保护） |
-| `POST` | `/api/stats/quota-reset-since/{seatId}` | 标记或清除席位「换号统计起点」（过滤旧号累计用量，保留原对话真实上下文体积） |
-| `GET` | `/api/system/version-jump` | 升级覆盖重启后首次启动自动检测版本跃迁并展示新版本亮点 |
-| `POST` | `/api/stats/sync` | 立即触发一次增量会话日志同步（后台默认每 5 秒自动执行） |
-| `GET` | `/api/diagnostics/logs` | 查询自动脱敏的运行时事件日志（启动自动从 `~/.agent-proxy-hub/logs/` 回填最近 200 条记录） |
-| `GET` | `/api/system/update-check` | 检查 GitHub Releases 最新版本、平台安装包资产与 `SHA256SUMS.txt`（支持本机代理自动兜底） |
-| `POST / GET` | `/api/system/{upgrade,upgrade-status}` | 触发官方域名白名单下载、SHA-256 校验与一键静默覆盖升级，并查询实时下载进度 |
+| 分类 | 核心端点示例 | 说明 |
+| :--- | :--- | :--- |
+| **健康与推送** | `GET /api/health`、`WS /ws/events`、`GET /api/overview` | 零开销探活、实时吞吐与状态推送、全局快照 |
+| **线路与体检** | `POST /api/nodes/{batch-import,verify-all,purity-all}`、`POST /api/nodes/{id}/{verify,purity}` | 全协议导入、物理直连验真与 5 维纯净度评分 |
+| **订阅与容灾** | `GET/POST /api/subscriptions`、`POST /api/subscriptions/{id}/refresh` | 托管订阅同步、流量卡提取与快照防漂移锁定 |
+| **席位与风控** | `PUT /api/seats/{id}`、`POST /api/seats/{id}/{takeover,launch,restart,check-country,verify-tunnel,risk-check}` | 独立代理/中转/备用/省流配置、一键接管、受控启动与 **一键 5 维防泄露体检** |
+| **多应用账号池** | `GET /api/accounts/platforms`、`GET /api/accounts/{platform}`、`POST /api/accounts/{platform}/{id}/{refresh,switch}` | 全 20 平台 OAuth / 本机捕获 / 导入、配额刷新与一键原子切号 |
+| **多开与隔离** | `GET/POST /api/instances`、`POST /api/instances/{id}/launch`、`GET/PUT /api/isolation` | 独立配置目录多开隔离、物理网卡锁定、防 WebRTC 与时区设置 |
+| **用量与同步** | `GET /api/stats/dashboard`、`POST /api/stats/quota-refresh`、`POST /api/webdav/{test,push,pull}` | 免解密用量统计、官方实时配额刷新与 WebDAV AES-256-GCM 加密同步 |
+| **升级与维护** | `GET /api/system/update-check`、`POST /api/system/upgrade`、`POST /api/maintenance/cleanup` | 官方白名单更新检测、SHA-256 校验覆盖升级与失效备份清理 |
 
 </details>
 
@@ -407,51 +437,44 @@ chmod +x installer/macos/build-dmg.sh
 ## ❓ 常见问题 FAQ
 
 <details>
-<summary><strong>1. 为什么「Token 消耗趋势」有数据，但右栏吞吐一开始是 0 B/s？</strong></summary>
+<summary><strong>1. 为什么我已经配好线路了，但直接从桌面打开 AI 软件却没有走独立代理？</strong></summary>
 
-- **Token 统计**直接增量扫描本地 `.claude / .codex / .gemini` 会话日志，不依赖代理流量；
-- **吞吐计数**统计流经 `127.0.0.1:17891~17911` 各席位（及 `:17920+` 多开实例）独立端口的真实 TCP 流量。请先点击席位右侧的 **「一键接管」**（已运行中的桌面端应用需彻底退出后重开一次），或直接点击 **「全链路验真」** 立即观测实流穿透数据。
-
-</details>
-
-<details>
-<summary><strong>2. 会不会把我的系统全局代理或 Clash / Mihomo 改坏？</strong></summary>
-
-**绝对不会。** Agent Proxy Hub 永远不会写入 Windows WinINET 系统代理或 macOS 系统网络代理设置，也不会修改 Clash 配置文件。所有应用接管均在写入前自动备份原始键值至 `~/.agent-proxy-hub/takeover-backups/`，随时可一键无损还原。
+因为 Agent Proxy Hub **不修改系统全局代理、也不安装 TUN 虚拟网卡**，不会劫持未经本软件启动的普通进程。请确保：
+1. 在本软件中点击 **「一键接管」**（如需），并彻底关闭此前已在后台运行的该应用（含系统托盘图标）；
+2. **始终从 Agent Proxy Hub 点击「专线启动」**（或使用本软件生成的隔离终端脚本 / `aph launch <seatId>`）启动对应 AI 应用；
+3. 启动后可在右侧检视栏查看「实时吞吐」与「近期穿透连接审计」，确认流量已走独立专线。
 
 </details>
 
 <details>
-<summary><strong>3. 为什么默认关闭 IPv6？什么时候需要开启？</strong></summary>
+<summary><strong>2. 和 Clash / Clash Verge / Mihomo / Surge 同时开会冲突吗？</strong></summary>
 
-许多海外静态住宅代理或本地宽带环境仅提供纯 IPv4 出口，若放行 IPv6 既可能触发 Happy Eyeballs 连接卡顿，也可能导致部分直连目标暴露本机真实 IPv6 地址。当你明确使用支持 IPv6 的双栈代理节点时，在控制台总控区一键打开 **IPv6** 开关即可启用双栈解析与 `[::1]` 环回监听。
-
-</details>
-
-<details>
-<summary><strong>4. 验真遇到死节点会不会一直转圈？5 分钟自动测试会影响正常对话吗？</strong></summary>
-
-- **硬超时止损**：单节点直连验真设 `6s`（全链路端口验真 `7.5s`、全量批量 `22s`）与前端 `AbortController` 双重超时上限，黑洞节点到期必定自动停止并标为离线超时，也可随时点击取消；
-- **无感静默巡检**：后台每 5 分钟仅以并发 3 挑取活跃席位绑定及最久未测的优先节点（最多 16 条）做轻量探测，自动避让手动全量验真，绝不占满本地连接池或卡顿对话。
+**完全不会冲突。** Agent Proxy Hub 永远不会改写系统全局代理或你的 Clash 规则，而是通过操作系统底层 Socket 接口直绑物理网卡，自动绕过 `Wintun / Mihomo / utun` 等虚拟隧道网卡。你可以继续用 Clash 刷网页、看视频，同时让各款 AI 工具各自走纯净独立住宅出口。
 
 </details>
 
 <details>
-<summary><strong>5. 如何搭配「线路纯净度评分」与「出口国家硬门禁」最大化避免 Claude / ChatGPT 封号与 1020 拦截？</strong></summary>
+<summary><strong>3. 开启「席位省流智能分流」会不会把 Claude / ChatGPT 的登录或对话流量误分到机房节点？</strong></summary>
 
-1. 先在 **「独立线路池」** 点击 **「纯净度体检」**，筛选出 **S 级（原生住宅 ISP）** 或无代理标记的 **A 级** 节点绑定给主力 Claude / ChatGPT / Antigravity 席位，避免多个高敏账号共用同一个出口 IP；
-2. 在右侧检视栏为每个高敏席位锁定 **「国家门禁」**（如 `US` 或 `JP`），后续通过受控启动或订阅刷新时，若出口漂移至香港/不支持地区将直接硬拦截；
-3. 保持 **「底层防泄露与隔离」** 中的 **防 WebRTC 泄露参数** 开启，必要时开启 **出口时区对齐 (`TZ`)**，若拥有 `IPQS` 或 `ipapi.is` Key 可选填入进一步提升双 ISP 与 FraudScore 精度。
+**绝对不会。** 省流分流引擎内置严格的白名单与硬锁定规则：`openai.com`、`chatgpt.com`、`anthropic.com`、`claude.ai`、`googleapis.com`、`cursor.com`、`windsurf.com`、`auth0.com`、`stripe.com`、`challenges.cloudflare.com` 等所有 AI 核心推理、账号认证与风控挑战域名**永远强制死锁在主纯净住宅线路**；仅 GitHub、npm、PyPI、crates.io、插件市场、Docker、HuggingFace 等明确的高带宽开发下载域名会被分流至你指定的机房节点。
 
 </details>
 
----
+<details>
+<summary><strong>4. 多账号一键切换会不会导致 Refresh Token 被上游吊销失效？</strong></summary>
 
-## 🔍 适用场景与核心关键词
+软件针对多号切换做了 **4 重 Refresh Token 防失效工程加固**：① 单账号刷新互斥锁防止并发撞车；② Access Token 距过期大于 5 分钟时直接懒复用不消耗 RT；③ 刷新前自动吸收本机刚轮换的新 RT，刷新后原子回写本机凭据防旧 RT 重放；④ 休眠账号支持 7 天低频经绑定出口保活，待命号配额刷新周期可在设置中按需调整（默认仅走 7 天保活，也可设为 30m / 1h / 3h / 6h / 12h / 24h）。
 
-- **AI 开发者独立代理分流**：Claude Code / Claude Desktop / ChatGPT / Codex CLI / Antigravity / Cursor / Windsurf / Kiro / VS Code Copilot / Zed / Trae / CodeBuddy 独立端口代理隔离与多账号防关联。
-- **AI 账号防封号与 IP 纯净度体检**：住宅 ISP / 双 ISP 识别、FraudScore / proxycheck 风险评分、Cloudflare 1020 防护、跨国广播 IP 检测、出口国家硬门禁、WebRTC 防泄露与时区对齐。
-- **与现有代理工具零冲突共存**：Clash / Clash Verge / Mihomo / Surge 平行共存、物理网卡 `IP_UNICAST_IF` / `IP_BOUND_IF` 硬件直绑、TLS SNI 还原与 Fake-IP 剥离、免解密 Token 用量与三层真实配额监控。
+</details>
+
+<details>
+<summary><strong>5. 如何组合使用「5 维线路评分」与「出口国家硬门禁」最大化防封号？</strong></summary>
+
+1. 先在 **「独立线路池」** 点击 **「纯净度体检」**，挑选 **S 级（原生住宅 ISP）** 或高分 **A 级** 节点绑定主力 AI 席位，并确保不同高敏账号不共用同一个公网出口 IP；
+2. 如果静态住宅直连慢，为该席位叠加一个高速 **「前置中转」**（如港/日 CN2），再为下载依赖配置 **「省流分流」** 机房节点；
+3. 在右侧检视栏锁定 **「出口国家门禁」**（如 `US / JP`）并点击 **「一键 5 维防泄露体检」**，全部通过后经由本软件 **「专线启动」** 使用。
+
+</details>
 
 ---
 
