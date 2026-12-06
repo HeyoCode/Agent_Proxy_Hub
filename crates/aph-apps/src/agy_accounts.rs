@@ -1562,34 +1562,68 @@ async fn http_json_over_node_with_options(
                 .map_err(|e| OAuthError::Network(e.to_string()))?;
             read_http_response_bounded(&mut tcp).await?
         } else {
-            let stream = connector
-                .connect_chain(relay_node, landing_node, &host, port, settings)
-                .await
-                .map_err(|e| {
-                    OAuthError::Network(format!(
-                        "经由节点「{}」拨通 {host}:{port} 失败: {e}",
-                        landing_node.name
-                    ))
-                })?;
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|e| OAuthError::Protocol(format!("无效 TLS 主机名 {host}: {e}")))?;
-            let tls_connector = TlsConnector::from(build_strict_tls_config());
-            let mut tls = tls_connector
-                .connect(server_name, stream)
-                .await
-                .map_err(|e| OAuthError::Network(format!("与 {host} 建立 TLS 失败: {e}")))?;
-            tls.write_all(req_buf.as_bytes())
-                .await
-                .map_err(|e| OAuthError::Network(e.to_string()))?;
-            if !body_bytes.is_empty() {
-                tls.write_all(body_bytes)
-                    .await
-                    .map_err(|e| OAuthError::Network(e.to_string()))?;
+            let mut last_err: Option<OAuthError> = None;
+            let mut got_bytes: Option<Vec<u8>> = None;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let attempt_res: Result<Vec<u8>, OAuthError> = async {
+                    let stream = connector
+                        .connect_chain(relay_node, landing_node, &host, port, settings)
+                        .await
+                        .map_err(|e| {
+                            OAuthError::Network(format!(
+                                "经由节点「{}」拨通 {host}:{port} 失败: {e}",
+                                landing_node.name
+                            ))
+                        })?;
+                    let server_name = ServerName::try_from(host.clone())
+                        .map_err(|e| OAuthError::Protocol(format!("无效 TLS 主机名 {host}: {e}")))?;
+                    let tls_connector = TlsConnector::from(build_strict_tls_config());
+                    let mut tls = tls_connector
+                        .connect(server_name, stream)
+                        .await
+                        .map_err(|e| OAuthError::Network(format!("与 {host} 建立 TLS 失败: {e}")))?;
+                    tls.write_all(req_buf.as_bytes())
+                        .await
+                        .map_err(|e| OAuthError::Network(e.to_string()))?;
+                    if !body_bytes.is_empty() {
+                        tls.write_all(body_bytes)
+                            .await
+                            .map_err(|e| OAuthError::Network(e.to_string()))?;
+                    }
+                    tls.flush()
+                        .await
+                        .map_err(|e| OAuthError::Network(e.to_string()))?;
+                    read_http_response_bounded(&mut tls).await
+                }
+                .await;
+
+                match attempt_res {
+                    Ok(bytes) => {
+                        got_bytes = Some(bytes);
+                        break;
+                    }
+                    Err(e) => {
+                        let msg_low = e.to_string().to_ascii_lowercase();
+                        let transient_tls = matches!(e, OAuthError::Network(_))
+                            && (msg_low.contains("cannot decrypt")
+                                || msg_low.contains("unexpected eof")
+                                || msg_low.contains("connection reset")
+                                || msg_low.contains("broken pipe")
+                                || msg_low.contains("close_notify"));
+                        last_err = Some(e);
+                        if !transient_tls || attempt > 0 {
+                            break;
+                        }
+                    }
+                }
             }
-            tls.flush()
-                .await
-                .map_err(|e| OAuthError::Network(e.to_string()))?;
-            read_http_response_bounded(&mut tls).await?
+            match got_bytes {
+                Some(b) => b,
+                None => return Err(last_err.unwrap_or_else(|| OAuthError::Network("OAuth 请求失败".to_string()))),
+            }
         };
 
         let Some(sep) = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n") else {

@@ -1985,12 +1985,28 @@ pub async fn api_refresh_platform_account(
                 acct.last_error = None;
             }
             acct.last_refreshed_at = Some(Local::now().fixed_offset());
-            updated_clone = Some(acct.clone());
+            let refreshed_email = acct.email.clone();
+            let _ = crate::accounts_api::deduplicate_accounts_locked(&mut d.accounts);
+            updated_clone = d
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .or_else(|| {
+                    d.accounts.iter().find(|a| {
+                        normalize_platform_id(&a.platform) == Some(platform)
+                            && a.email.eq_ignore_ascii_case(&refreshed_email)
+                    })
+                })
+                .cloned();
             let _ = coord.store.save(&d);
         }
+        let target_id = updated_clone
+            .as_ref()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| id.clone());
         let pool = coord.build_platform_pool_summary(&d, platform);
         (
-            pool.accounts.into_iter().find(|a| a.id == id).unwrap_or_default(),
+            pool.accounts.into_iter().find(|a| a.id == target_id).unwrap_or_default(),
             updated_clone,
         )
     };
@@ -4149,6 +4165,14 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
             let local = coord.read_cached_platform_local_cred(p);
             let active_email = local.as_ref().map(|c| c.email.as_str());
             let active_rt = local.as_ref().and_then(|c| c.refresh_token.as_deref());
+            let active_id = crate::accounts_api::select_unique_active_account_id(
+                d.accounts
+                    .iter()
+                    .filter(|a| normalize_platform_id(&a.platform) == Some(p)),
+                active_email,
+                active_rt,
+                None,
+            );
             for a in &d.accounts {
                 if normalize_platform_id(&a.platform) != Some(p) {
                     continue;
@@ -4159,13 +4183,7 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
                 {
                     continue;
                 }
-                let is_active = active_rt
-                    .filter(|s| !s.is_empty())
-                    .zip(a.refresh_token.as_deref().filter(|s| !s.is_empty()))
-                    .is_some_and(|(x, y)| x == y)
-                    || active_email
-                        .filter(|s| !s.trim().is_empty())
-                        .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
+                let is_active = active_id.as_deref() == Some(a.id.as_str());
 
                 // 休眠号 7 天低频保活心跳：带 Refresh Token 的闲置号超过 7 天未刷新时主动保活一次防闲置过期
                 let has_rt = a.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty());

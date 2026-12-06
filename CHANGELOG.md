@@ -2,6 +2,20 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.6.4] - 2026-12-06
+
+### 🛡️ 修复 Antigravity 账号切号自发分裂与双号冲突不可用
+- **彻底阻断切号前自动备份制造同名分裂副本**：
+  - 修复 `api_switch_agy_account` 切号前备份仅比对 `refresh_token` 的缺陷：改为联合校验 RT、真实邮箱、AT 及目标账号身份；同邮箱账号已在池中时绝不重复创建「切号前自动备份原号」残缺副本，真正未收录的新本地号亦走统一 `upsert` 并继承当前席位专属出口线路。
+- **启动自动合并历史分裂账号 + 刷新邮箱自愈自动去重**：
+  - 新增 `deduplicate_accounts_locked`，在软件启动加载、手动/后台刷新解析出真实邮箱时自动合并同平台重复账号；优先保留健康的 `OAuth/RT` 主号、配额与节点绑定，并吸收副本独有凭据字段，严格保留多区服（Trae/CodeBuddy）、多工作区（Codex）与 API Key 独立档案。
+- **强制单平台唯一「当前使用中」账号**：
+  - `build_account_pool_summary`、`build_platform_pool_summary` 与后台定时刷新统一按「精确 RT > 精确 API Key > 最健康同邮箱主号」唯一匹配，根除分裂双卡同时亮起「当前使用中」与互抢刷新冲突。
+- **代理瞬时 TLS 抖动重试与切号有效 AT 降级兜底**：
+  - Google OAuth 经代理遇到 `cannot decrypt peer's message` / `unexpected eof` / `connection reset` 等瞬时网络异常时自动重试 1 次；切号前刷新遇非吊销类网络波动且本地 AT 剩余有效期 > 60s 时自动降级复用有效 AT 完成切号。
+
+---
+
 ## [v2.6.3] - 2026-12-06
 
 ### ⏱️ 非使用中（待命）账号独立低频配额自动刷新

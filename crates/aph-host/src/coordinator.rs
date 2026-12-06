@@ -110,9 +110,17 @@ impl HubCoordinator {
             HubStateStore::new(opts.custom_hub_dir.as_deref())
                 .map_err(|e| format!("初始化状态存储失败: {e}"))?,
         );
-        let doc = store
+        let mut doc = store
             .load_or_create_default()
             .map_err(|e| format!("加载状态文档失败: {e}"))?;
+        let merged_dups = crate::accounts_api::deduplicate_accounts_locked(&mut doc.accounts);
+        if merged_dups > 0 {
+            let _ = store.save(&doc);
+            HubEventLogger::default_logger().info(
+                "ACCOUNT",
+                format!("启动自愈：已自动合并 {merged_dups} 条历史重复分裂账号记录（保留健康主号与节点绑定）"),
+            );
+        }
 
         let nic_manager = Arc::new(PhysicalNicManager::new(
             doc.isolation.locked_physical_nic_id.as_deref(),
@@ -627,18 +635,33 @@ impl HubCoordinator {
         let active_email_hint = local.as_ref().map(|c| c.email.as_str());
         let active_rt_hint = local.as_ref().and_then(|c| c.refresh_token.as_deref());
         let active_api_key_hint = local.as_ref().and_then(|c| c.api_key.as_deref());
-        let accounts: Vec<AccountPublicDto> = d
+        let platform_accts: Vec<&aph_core::ManagedAccount> = d
             .accounts
             .iter()
             .filter(|a| aph_apps::normalize_platform_id(&a.platform) == Some(norm))
+            .collect();
+        let unique_active_id = if is_cli_api_pool {
+            platform_accts
+                .iter()
+                .find(|a| {
+                    a.provider_meta
+                        .get("active_profile")
+                        .is_some_and(|v| v == "true")
+                })
+                .map(|a| a.id.clone())
+        } else {
+            crate::accounts_api::select_unique_active_account_id(
+                platform_accts.iter().copied(),
+                active_email_hint,
+                active_rt_hint,
+                active_api_key_hint,
+            )
+        };
+        let accounts: Vec<AccountPublicDto> = platform_accts
+            .into_iter()
             .map(|a| {
                 let mut dto = a.to_public_dto_ext(active_email_hint, active_rt_hint, active_api_key_hint);
-                if is_cli_api_pool {
-                    dto.is_active = a
-                        .provider_meta
-                        .get("active_profile")
-                        .is_some_and(|v| v == "true");
-                }
+                dto.is_active = unique_active_id.as_deref() == Some(a.id.as_str());
                 dto
             })
             .collect();
@@ -730,11 +753,24 @@ impl HubCoordinator {
 
     pub fn build_account_pool_summary(&self, d: &HubStateDocument) -> AccountPoolSummaryDto {
         let (active_email_hint, active_rt_hint) = self.read_cached_local_active_hints();
-        let accounts: Vec<AccountPublicDto> = d
+        let agy_accts: Vec<&aph_core::ManagedAccount> = d
             .accounts
             .iter()
             .filter(|a| a.platform.eq_ignore_ascii_case("antigravity"))
-            .map(|a| a.to_public_dto(active_email_hint.as_deref(), active_rt_hint.as_deref()))
+            .collect();
+        let unique_active_id = crate::accounts_api::select_unique_active_account_id(
+            agy_accts.iter().copied(),
+            active_email_hint.as_deref(),
+            active_rt_hint.as_deref(),
+            None,
+        );
+        let accounts: Vec<AccountPublicDto> = agy_accts
+            .into_iter()
+            .map(|a| {
+                let mut dto = a.to_public_dto(active_email_hint.as_deref(), active_rt_hint.as_deref());
+                dto.is_active = unique_active_id.as_deref() == Some(a.id.as_str());
+                dto
+            })
             .collect();
         let active_acct = accounts.iter().find(|a| a.is_active);
         AccountPoolSummaryDto {

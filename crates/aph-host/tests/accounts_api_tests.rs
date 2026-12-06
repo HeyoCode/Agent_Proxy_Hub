@@ -151,7 +151,19 @@ async fn antigravity_accounts_full_lifecycle_secrets_no_store_and_switch() {
     assert_eq!(patched["hasPassword"], true);
     assert_eq!(patched["hasTotp"], true);
 
-    // 6. 切号（autoRestart=false）写入隔离临时主目录的 jetski-standalone-oauth-token（必须保留 id_token_email）
+    // 6. 切号前模拟本机已存在同邮箱但不同 RT 的本地登录会话，切号绝对不能分裂出「切号前自动备份原号」副本
+    let token_file = tmp_home
+        .path()
+        .join(".gemini")
+        .join("jetski-standalone-oauth-token");
+    std::fs::create_dir_all(token_file.parent().unwrap()).expect("create .gemini dir");
+    std::fs::write(
+        &token_file,
+        r#"{"token":{"access_token":"ya29.older-local-token","token_type":"Bearer","refresh_token":"1//0gDifferentLocalSessionRT999999","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","id_token_email":"mock.user@gmail.com"}"#,
+    )
+    .expect("seed same-email different-rt local cred");
+
+    // 切号（autoRestart=false）写入隔离临时主目录的 jetski-standalone-oauth-token（必须保留 id_token_email）
     let sw: Value = client
         .post(format!("{base}/api/accounts/antigravity/{acct_id}/switch"))
         .json(&json!({ "autoRestart": false, "syncSeatNode": true }))
@@ -162,15 +174,25 @@ async fn antigravity_accounts_full_lifecycle_secrets_no_store_and_switch() {
         .await
         .expect("switch json");
     assert_eq!(sw["ok"], true);
-    let token_file = tmp_home
-        .path()
-        .join(".gemini")
-        .join("jetski-standalone-oauth-token");
     assert!(token_file.is_file());
     let file_raw = std::fs::read_to_string(&token_file).expect("read written token file");
     assert!(file_raw.contains("ya29.mock-fresh-access-token"));
     assert!(file_raw.contains("1//0gRealRefreshTokenTest1234567890"));
     assert!(file_raw.contains("\"id_token_email\":\"mock.user@gmail.com\""));
+
+    // 确认未分裂出第二个 mock.user@gmail.com 账号，且激活账号严格唯一
+    let after_switch_list: Value = client
+        .get(format!("{base}/api/accounts/antigravity"))
+        .send()
+        .await
+        .expect("list after switch")
+        .json()
+        .await
+        .expect("list json");
+    assert_eq!(after_switch_list["totalCount"], 1);
+    let accts_after = after_switch_list["accounts"].as_array().expect("accounts array");
+    assert_eq!(accts_after.len(), 1);
+    assert_eq!(accts_after.iter().filter(|a| a["isActive"] == true).count(), 1);
 
     // 7. 删除账号后，模拟本机仅有 id_token_email（无 id_token 且 access_token 已过期）一键捕获，必须识别真实邮箱与昵称
     let del: Value = client

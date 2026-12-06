@@ -538,6 +538,286 @@ pub(crate) fn upsert_account_locked(
     }
 }
 
+fn is_auto_backup_label(label: Option<&str>) -> bool {
+    let Some(s) = label.map(str::trim) else {
+        return false;
+    };
+    matches!(s, "切号前自动备份原号" | "本机捕获账号")
+}
+
+/// 判断两条非 API Key 账号记录是否属于同一平台下的同一逻辑账号（遵守多区服 / 多工作区隔离维度）
+fn accounts_represent_same_identity(a: &ManagedAccount, b: &ManagedAccount) -> bool {
+    if a.auth_mode.eq_ignore_ascii_case("api_key") || b.auth_mode.eq_ignore_ascii_case("api_key") {
+        return false;
+    }
+    let pa = aph_apps::normalize_platform_id(&a.platform).unwrap_or(a.platform.as_str());
+    let pb = aph_apps::normalize_platform_id(&b.platform).unwrap_or(b.platform.as_str());
+    if !pa.eq_ignore_ascii_case(pb) {
+        return false;
+    }
+    if matches!(pa, "trae" | "codebuddy") {
+        let r1 = a
+            .provider_meta
+            .get("region_edition")
+            .map(String::as_str)
+            .unwrap_or("intl");
+        let r2 = b
+            .provider_meta
+            .get("region_edition")
+            .map(String::as_str)
+            .unwrap_or("intl");
+        if !r1.eq_ignore_ascii_case(r2) {
+            return false;
+        }
+    }
+    if pa == "codex" {
+        if let (Some(w1), Some(w2)) = (
+            a.provider_meta
+                .get("chatgpt_account_id")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty()),
+            b.provider_meta
+                .get("chatgpt_account_id")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            if !w1.eq_ignore_ascii_case(w2) {
+                return false;
+            }
+        }
+    }
+    if pa == "kiro" {
+        for dim in ["start_url", "idc_region"] {
+            if let (Some(v1), Some(v2)) = (
+                a.provider_meta
+                    .get(dim)
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+                b.provider_meta
+                    .get(dim)
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty()),
+            ) {
+                if !v1.eq_ignore_ascii_case(v2) {
+                    return false;
+                }
+            }
+        }
+    }
+    if !is_placeholder_platform_email(&a.email)
+        && !is_placeholder_platform_email(&b.email)
+        && a.email.eq_ignore_ascii_case(&b.email)
+    {
+        return true;
+    }
+    a.refresh_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .zip(b.refresh_token.as_deref().filter(|s| !s.trim().is_empty()))
+        .is_some_and(|(r1, r2)| r1 == r2)
+}
+
+fn account_merge_priority(a: &ManagedAccount) -> (u8, u8, u8, u8, u8, u8, u8, i64, i64) {
+    let status_rank = if a.status.eq_ignore_ascii_case("valid") {
+        2
+    } else if a.status.eq_ignore_ascii_case("revoked") || a.status.eq_ignore_ascii_case("banned") {
+        0
+    } else {
+        1
+    };
+    let source_rank = if a.label.as_deref().map(str::trim) == Some("切号前自动备份原号") {
+        0
+    } else if a.source.eq_ignore_ascii_case("local") {
+        1
+    } else {
+        2
+    };
+    let real_email_rank = u8::from(!is_placeholder_platform_email(&a.email));
+    let healthy_err_rank = u8::from(a.last_error.as_deref().is_none_or(|s| s.trim().is_empty()));
+    let quota_rank = u8::from(a.quota.is_some());
+    let node_rank = u8::from(a.bound_node_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
+    let vault_rank = u8::from(
+        a.account_password.as_deref().is_some_and(|s| !s.is_empty())
+            || a.totp_secret.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || a.recovery_email.as_deref().is_some_and(|s| !s.trim().is_empty()),
+    );
+    let refreshed_ts = a
+        .last_refreshed_at
+        .map(|dt| dt.timestamp())
+        .unwrap_or(0);
+    (
+        status_rank,
+        source_rank,
+        real_email_rank,
+        healthy_err_rank,
+        quota_rank,
+        node_rank,
+        vault_rank,
+        refreshed_ts,
+        a.expiry_timestamp,
+    )
+}
+
+fn merge_duplicate_account_into_winner(winner: &mut ManagedAccount, loser: ManagedAccount) {
+    if is_placeholder_platform_email(&winner.email) && !is_placeholder_platform_email(&loser.email) {
+        winner.email = loser.email;
+    }
+    if winner.display_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        winner.display_name = loser.display_name;
+    }
+    if (winner.label.as_deref().is_none_or(|s| s.trim().is_empty())
+        || is_auto_backup_label(winner.label.as_deref()))
+        && loser.label.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && !is_auto_backup_label(loser.label.as_deref())
+    {
+        winner.label = loser.label;
+    }
+    if winner.bound_node_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        winner.bound_node_id = loser.bound_node_id;
+    }
+    if winner.quota.is_none() && loser.quota.is_some() {
+        winner.quota = loser.quota;
+    }
+    if winner.plan_tier.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        winner.plan_tier = loser.plan_tier;
+    }
+    if winner.id_token.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        winner.id_token = loser.id_token;
+    }
+    if winner.account_password.as_deref().is_none_or(|s| s.is_empty()) {
+        winner.account_password = loser.account_password;
+    }
+    if winner.recovery_email.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        winner.recovery_email = loser.recovery_email;
+    }
+    if winner.totp_secret.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        winner.totp_secret = loser.totp_secret;
+    }
+    for (k, v) in loser.provider_meta {
+        if !v.trim().is_empty() {
+            winner.provider_meta.entry(k).or_insert(v);
+        }
+    }
+    winner.extra_secrets = merge_extra_secrets_json(
+        loser.extra_secrets.as_deref(),
+        winner.extra_secrets.as_deref(),
+    );
+    let winner_missing_rt = winner
+        .refresh_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty());
+    let winner_revoked_loser_valid = winner.status.eq_ignore_ascii_case("revoked")
+        && loser.status.eq_ignore_ascii_case("valid");
+    if (winner_missing_rt || winner_revoked_loser_valid)
+        && loser.refresh_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        winner.refresh_token = loser.refresh_token;
+        if loser.access_token.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            winner.access_token = loser.access_token;
+            winner.expiry_timestamp = loser.expiry_timestamp;
+        }
+        if winner_revoked_loser_valid {
+            winner.status = "valid".to_string();
+            winner.last_error = loser.last_error;
+        }
+    } else if winner
+        .access_token
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+        && loser.access_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+    {
+        winner.access_token = loser.access_token;
+        winner.expiry_timestamp = loser.expiry_timestamp;
+    }
+    if winner.last_refreshed_at.is_none() {
+        winner.last_refreshed_at = loser.last_refreshed_at;
+    }
+    if winner.last_switched_at.is_none() {
+        winner.last_switched_at = loser.last_switched_at;
+    }
+}
+
+/// 从同平台候选账号中按优先级选出唯一一个「当前使用中」账号 ID：
+/// 1) 精确匹配 Refresh Token；2) 精确匹配 API Key；3) 匹配真实邮箱（优先健康主号而非自动备份副本）。
+pub(crate) fn select_unique_active_account_id<'a, I>(
+    candidates: I,
+    active_email_hint: Option<&str>,
+    active_rt_hint: Option<&str>,
+    active_api_key_hint: Option<&str>,
+) -> Option<String>
+where
+    I: IntoIterator<Item = &'a ManagedAccount>,
+{
+    let list: Vec<&ManagedAccount> = candidates.into_iter().collect();
+    if let Some(rt) = active_rt_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(best) = list
+            .iter()
+            .copied()
+            .filter(|a| a.refresh_token.as_deref().map(str::trim) == Some(rt))
+            .max_by_key(|a| account_merge_priority(a))
+        {
+            return Some(best.id.clone());
+        }
+    }
+    if let Some(ak) = active_api_key_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(best) = list
+            .iter()
+            .copied()
+            .filter(|a| a.api_key_secret().as_deref().map(str::trim) == Some(ak))
+            .max_by_key(|a| account_merge_priority(a))
+        {
+            return Some(best.id.clone());
+        }
+    }
+    if let Some(em) = active_email_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_placeholder_platform_email(s))
+    {
+        if let Some(best) = list
+            .iter()
+            .copied()
+            .filter(|a| {
+                !a.auth_mode.eq_ignore_ascii_case("api_key")
+                    && !a.email.trim().is_empty()
+                    && a.email.eq_ignore_ascii_case(em)
+            })
+            .max_by_key(|a| account_merge_priority(a))
+        {
+            return Some(best.id.clone());
+        }
+    }
+    None
+}
+
+/// 合并同一平台下的重复分裂账号（保留最健康的主号，并从副本补全缺失的节点/配额/凭据信息）
+pub(crate) fn deduplicate_accounts_locked(accounts: &mut Vec<ManagedAccount>) -> usize {
+    let mut merged_count = 0usize;
+    let mut i = 0usize;
+    while i < accounts.len() {
+        let mut j = i + 1;
+        while j < accounts.len() {
+            if accounts_represent_same_identity(&accounts[i], &accounts[j]) {
+                let loser = if account_merge_priority(&accounts[j]) > account_merge_priority(&accounts[i]) {
+                    let prev_i = accounts.remove(i);
+                    // 移除 i 后原 j 挪到了 j - 1，将其移回 i 保持主号顺序稳定
+                    let winner_j = accounts.remove(j - 1);
+                    accounts.insert(i, winner_j);
+                    prev_i
+                } else {
+                    accounts.remove(j)
+                };
+                merge_duplicate_account_into_winner(&mut accounts[i], loser);
+                merged_count += 1;
+                // 不递增 j，继续检查新的 accounts[j]
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    merged_count
+}
+
 // ==================== 1. 列出账号池 ====================
 
 pub async fn api_list_agy_accounts(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
@@ -1334,8 +1614,10 @@ pub async fn api_refresh_agy_account(
                     }
                     acct.quota = Some(q);
                 }
+                let mut resolved_email = None;
                 if !is_placeholder_agy_email(&u.email) {
-                    acct.email = u.email;
+                    acct.email = u.email.clone();
+                    resolved_email = Some(u.email);
                 }
                 if u.display_name.is_some() {
                     acct.display_name = u.display_name;
@@ -1343,8 +1625,32 @@ pub async fn api_refresh_agy_account(
                 acct.status = "valid".to_string();
                 acct.last_error = None;
                 acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                let _ = deduplicate_accounts_locked(&mut d.accounts);
+                let surviving = d
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == id)
+                    .or_else(|| {
+                        resolved_email.as_deref().and_then(|em| {
+                            d.accounts.iter().find(|a| {
+                                a.platform.eq_ignore_ascii_case("antigravity")
+                                    && a.email.eq_ignore_ascii_case(em)
+                            })
+                        })
+                    })
+                    .cloned();
                 let (ae, art) = coord.read_cached_local_active_hints();
-                let dto = acct.to_public_dto(ae.as_deref(), art.as_deref());
+                let active_id = select_unique_active_account_id(
+                    d.accounts.iter().filter(|a| a.platform.eq_ignore_ascii_case("antigravity")),
+                    ae.as_deref(),
+                    art.as_deref(),
+                    None,
+                );
+                let Some(surviving) = surviving else {
+                    return err_json(StatusCode::NOT_FOUND, "账号已被合并或删除");
+                };
+                let mut dto = surviving.to_public_dto(ae.as_deref(), art.as_deref());
+                dto.is_active = active_id.as_deref() == Some(surviving.id.as_str());
                 let _ = coord.store.save(&d);
                 coord.bump_revision();
                 return ok_json(json!({ "ok": true, "nodeName": landing.name, "account": dto, "lazyReusedToken": true }));
@@ -1388,8 +1694,12 @@ pub async fn api_refresh_agy_account(
                 }
                 acct.quota = Some(q);
             }
+            let mut resolved_email = None;
             if let Some(u) = ui {
-                acct.email = u.email;
+                if !is_placeholder_agy_email(&u.email) {
+                    acct.email = u.email.clone();
+                    resolved_email = Some(u.email);
+                }
                 if u.display_name.is_some() {
                     acct.display_name = u.display_name;
                 }
@@ -1397,11 +1707,35 @@ pub async fn api_refresh_agy_account(
             acct.status = "valid".to_string();
             acct.last_error = None;
             acct.last_refreshed_at = Some(Local::now().fixed_offset());
+            let _ = deduplicate_accounts_locked(&mut d.accounts);
+            let surviving = d
+                .accounts
+                .iter()
+                .find(|a| a.id == id)
+                .or_else(|| {
+                    resolved_email.as_deref().and_then(|em| {
+                        d.accounts.iter().find(|a| {
+                            a.platform.eq_ignore_ascii_case("antigravity")
+                                && a.email.eq_ignore_ascii_case(em)
+                        })
+                    })
+                })
+                .cloned();
             let (ae, art) = coord.read_cached_local_active_hints();
-            let dto = acct.to_public_dto(ae.as_deref(), art.as_deref());
+            let active_id = select_unique_active_account_id(
+                d.accounts.iter().filter(|a| a.platform.eq_ignore_ascii_case("antigravity")),
+                ae.as_deref(),
+                art.as_deref(),
+                None,
+            );
+            let Some(surviving) = surviving else {
+                return err_json(StatusCode::NOT_FOUND, "账号已被合并或删除");
+            };
+            let mut dto = surviving.to_public_dto(ae.as_deref(), art.as_deref());
+            dto.is_active = active_id.as_deref() == Some(surviving.id.as_str());
             let _ = coord.store.save(&d);
             coord.bump_revision();
-    ok_json(json!({ "ok": true, "nodeName": landing.name, "account": dto }))
+            ok_json(json!({ "ok": true, "nodeName": landing.name, "account": dto }))
         }
         Err(OAuthError::Revoked(msg)) => {
             let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1468,6 +1802,12 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
         let all = d.preferences.account_quota_refresh_all;
         let inactive_mins = d.preferences.inactive_account_quota_refresh_minutes;
         let (ae, art) = coord.read_cached_local_active_hints();
+        let active_id = select_unique_active_account_id(
+            d.accounts.iter().filter(|a| a.platform.eq_ignore_ascii_case("antigravity")),
+            ae.as_deref(),
+            art.as_deref(),
+            None,
+        );
         let now_ts = Utc::now().timestamp();
         let attempt_map = legacy_migration_attempt_map()
             .lock()
@@ -1486,14 +1826,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
             let Some(rt) = a.refresh_token.clone().filter(|s| !s.trim().is_empty()) else {
                 continue;
             };
-            let is_active = art
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .is_some_and(|r| r == rt)
-                || ae
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
+            let is_active = active_id.as_deref() == Some(a.id.as_str());
 
             let needs_identity_heal = is_placeholder_agy_email(&a.email);
 
@@ -1749,8 +2082,10 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                     acct.last_error = None;
                     acct.last_refreshed_at = Some(Local::now().fixed_offset());
                 }
+                let mut email_healed = false;
                 if let Some((real_email, real_name)) = healed_identity {
                     acct.email = real_email;
+                    email_healed = true;
                     if real_name.is_some() {
                         acct.display_name = real_name;
                     }
@@ -1763,6 +2098,9 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                         migrated_cnt += 1;
                     }
                     acct.quota = Some(q);
+                }
+                if email_healed {
+                    let _ = deduplicate_accounts_locked(&mut d.accounts);
                 }
                 let _ = coord.store.save(&d);
                 changed = true;
@@ -1899,10 +2237,37 @@ pub async fn api_switch_agy_account(
                     );
                 }
                 Err(e) => {
-                    return err_json(
-                        StatusCode::BAD_GATEWAY,
-                        format!("经专线刷新 Token 失败（未关闭当前窗口）：{e}"),
-                    );
+                    // 非吊销类瞬时网络/代理抖动（如 TLS 解密失败）：若本地缓存的 Access Token 仍未过期，降级复用避免阻塞切号
+                    if let Some(existing_at) = target_acct
+                        .access_token
+                        .clone()
+                        .filter(|s| !s.trim().is_empty() && target_acct.expiry_timestamp > now_ts + 60)
+                    {
+                        let exp_ts = target_acct.expiry_timestamp;
+                        let expiry_rfc = chrono::DateTime::<Utc>::from_timestamp(exp_ts, 0)
+                            .unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(30))
+                            .to_rfc3339();
+                        steps.push(json!({
+                            "step": "refresh",
+                            "ok": true,
+                            "detail": format!("专线刷新遇瞬时波动（{e}），已复用仍有效的 Access Token 切号")
+                        }));
+                        AntigravityTokenBundle {
+                            access_token: existing_at,
+                            token_type: "Bearer".to_string(),
+                            refresh_token: rt.clone(),
+                            expiry: expiry_rfc,
+                            expiry_timestamp: exp_ts,
+                            id_token: target_acct.id_token.clone(),
+                            email: (!is_placeholder_agy_email(&target_acct.email))
+                                .then(|| target_acct.email.clone()),
+                        }
+                    } else {
+                        return err_json(
+                            StatusCode::BAD_GATEWAY,
+                            format!("经专线刷新 Token 失败（未关闭当前窗口）：{e}"),
+                        );
+                    }
                 }
             }
         }
@@ -1938,7 +2303,7 @@ pub async fn api_switch_agy_account(
         }
     };
 
-    // Step 3: 备份当前本机在用凭据快照（未收录则自动归档，防止原号丢失；半途写失败可回滚）
+    // Step 3: 备份当前本机在用凭据快照（仅当该账号在池中确实未收录时归档，严格按 RT + 真实邮箱 + AT 去重防账号分裂）
     let write_keyring = coord.custom_user_home.is_none();
     let prev_local_bundle =
         read_local_antigravity_credential(coord.custom_user_home.as_deref(), write_keyring)
@@ -1946,40 +2311,78 @@ pub async fn api_switch_agy_account(
             .flatten();
     if let Some(ref prev) = prev_local_bundle {
         let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
-        let already_saved = d
-            .accounts
-            .iter()
-            .any(|a| a.refresh_token.as_deref() == Some(prev.refresh_token.as_str()));
-        if !already_saved && !prev.refresh_token.trim().is_empty() {
-            let (em, name) = prev
-                .email
-                .clone()
-                .filter(|e| !is_placeholder_agy_email(e))
-                .map(|e| (e, None))
-                .or_else(|| {
-                    prev.id_token
-                        .as_deref()
-                        .and_then(decode_jwt_email_unverified)
-                })
+        let prev_rt = prev.refresh_token.trim();
+        let prev_at = prev.access_token.trim();
+        let prev_email_and_name = prev
+            .email
+            .clone()
+            .filter(|e| !is_placeholder_agy_email(e))
+            .map(|e| (e, None))
+            .or_else(|| {
+                prev.id_token
+                    .as_deref()
+                    .and_then(decode_jwt_email_unverified)
+                    .filter(|(e, _)| !is_placeholder_agy_email(e))
+            });
+        let prev_real_email = prev_email_and_name.as_ref().map(|(e, _)| e.as_str());
+
+        let same_as_target = (!prev_rt.is_empty()
+            && (prev_rt == rt.as_str()
+                || prev_rt == fresh_bundle.refresh_token.as_str()))
+            || prev_real_email.is_some_and(|em| {
+                !is_placeholder_agy_email(&target_acct.email)
+                    && em.eq_ignore_ascii_case(&target_acct.email)
+            });
+
+        let already_saved_idx = d.accounts.iter().position(|a| {
+            if !a.platform.eq_ignore_ascii_case("antigravity") {
+                return false;
+            }
+            if !prev_rt.is_empty()
+                && a.refresh_token.as_deref().map(str::trim) == Some(prev_rt)
+            {
+                return true;
+            }
+            if let Some(em) = prev_real_email {
+                if !is_placeholder_agy_email(&a.email) && a.email.eq_ignore_ascii_case(em) {
+                    return true;
+                }
+            }
+            if !prev_at.is_empty() && a.access_token.as_deref().map(str::trim) == Some(prev_at) {
+                return true;
+            }
+            false
+        });
+
+        if !same_as_target && already_saved_idx.is_none() && !prev_rt.is_empty() {
+            let current_seat_node = d
+                .seats
+                .iter()
+                .find(|s| s.id.eq_ignore_ascii_case("agy"))
+                .and_then(|s| s.bound_node_id.clone());
+            let (em, name) = prev_email_and_name
                 .unwrap_or_else(|| (format!("backup-{}@antigravity.local", new_short_hex(5)), None));
-            d.accounts.push(ManagedAccount {
+            let backup_acct = ManagedAccount {
                 id: format!("acct_{}", new_short_hex(8)),
                 platform: "antigravity".to_string(),
                 email: em,
                 display_name: name,
                 label: Some("切号前自动备份原号".to_string()),
                 source: "local".to_string(),
-                refresh_token: Some(prev.refresh_token.clone()),
-                access_token: if prev.access_token.is_empty() {
+                refresh_token: Some(prev_rt.to_string()),
+                access_token: if prev_at.is_empty() {
                     None
                 } else {
-                    Some(prev.access_token.clone())
+                    Some(prev_at.to_string())
                 },
                 id_token: prev.id_token.clone(),
                 expiry_timestamp: prev.expiry_timestamp,
+                bound_node_id: current_seat_node,
                 status: "valid".to_string(),
                 ..ManagedAccount::default()
-            });
+            };
+            let _ = upsert_account_locked(&mut d.accounts, backup_acct);
+            let _ = deduplicate_accounts_locked(&mut d.accounts);
             let _ = coord.store.save(&d);
         }
     }
@@ -1988,6 +2391,9 @@ pub async fn api_switch_agy_account(
     let launch_seat_opt = {
         let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(a) = d.accounts.iter_mut().find(|a| a.id == id) {
+            if target_acct.refresh_token.is_some() {
+                a.refresh_token = target_acct.refresh_token.clone();
+            }
             a.access_token = target_acct.access_token.clone();
             a.id_token = target_acct.id_token.clone();
             a.expiry_timestamp = target_acct.expiry_timestamp;
@@ -2705,8 +3111,11 @@ pub async fn api_oauth_cancel(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_account_refresh_wait_secs;
-    use aph_core::HubUiPreferences;
+    use super::{
+        deduplicate_accounts_locked, resolve_account_refresh_wait_secs,
+        select_unique_active_account_id,
+    };
+    use aph_core::{AccountQuotaSnapshot, HubUiPreferences, ManagedAccount};
 
     #[test]
     fn resolve_refresh_wait_covers_active_standby_and_all_modes() {
@@ -2745,5 +3154,129 @@ mod tests {
 
         custom.inactive_account_quota_refresh_minutes = -10;
         assert_eq!(custom.to_redacted_copy().inactive_account_quota_refresh_minutes, 0);
+    }
+
+    #[test]
+    fn deduplicate_accounts_merges_auto_backup_clone_into_oauth_primary() {
+        let split_clone = ManagedAccount {
+            id: "acct_split".to_string(),
+            platform: "antigravity".to_string(),
+            email: "mdtest@gmail.com".to_string(),
+            label: Some("切号前自动备份原号".to_string()),
+            source: "local".to_string(),
+            refresh_token: Some("1//0gLocalCloneRT".to_string()),
+            access_token: Some("ya29.stale".to_string()),
+            expiry_timestamp: 1000,
+            bound_node_id: None,
+            status: "valid".to_string(),
+            last_error: Some("读取 OAuth 响应失败: cannot decrypt peer's message".to_string()),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+            ..ManagedAccount::default()
+        };
+        let oauth_primary = ManagedAccount {
+            id: "acct_oauth".to_string(),
+            platform: "antigravity".to_string(),
+            email: "MDTEST@gmail.com".to_string(),
+            label: Some("主力号".to_string()),
+            source: "oauth".to_string(),
+            plan_tier: Some("PRO".to_string()),
+            quota: Some(AccountQuotaSnapshot {
+                plan_tier: Some("PRO".to_string()),
+                plan_label: Some("Google AI Pro".to_string()),
+                buckets: vec![],
+                fetched_at: None,
+                source: "cloudcode_summary".to_string(),
+                error: None,
+            }),
+            refresh_token: Some("1//0gOAuthPrimaryRT".to_string()),
+            access_token: Some("ya29.fresh".to_string()),
+            expiry_timestamp: 5000,
+            bound_node_id: Some("node-jp-01".to_string()),
+            status: "valid".to_string(),
+            ..ManagedAccount::default()
+        };
+
+        // 即使分裂副本排在前面，也必须保留健康的 OAuth 主号并吸收副本里独有的 2FA 凭据
+        let mut list = vec![split_clone, oauth_primary];
+        let merged = deduplicate_accounts_locked(&mut list);
+        assert_eq!(merged, 1);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "acct_oauth");
+        assert_eq!(list[0].source, "oauth");
+        assert_eq!(list[0].bound_node_id.as_deref(), Some("node-jp-01"));
+        assert_eq!(list[0].refresh_token.as_deref(), Some("1//0gOAuthPrimaryRT"));
+        assert_eq!(list[0].totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert!(list[0].last_error.is_none());
+    }
+
+    #[test]
+    fn deduplicate_accounts_preserves_multi_region_and_api_key_accounts() {
+        let mut trae_intl = ManagedAccount {
+            id: "t1".to_string(),
+            platform: "trae".to_string(),
+            email: "dev@example.com".to_string(),
+            ..ManagedAccount::default()
+        };
+        trae_intl.provider_meta.insert("region_edition".to_string(), "intl".to_string());
+        let mut trae_cn = ManagedAccount {
+            id: "t2".to_string(),
+            platform: "trae".to_string(),
+            email: "dev@example.com".to_string(),
+            ..ManagedAccount::default()
+        };
+        trae_cn.provider_meta.insert("region_edition".to_string(), "cn".to_string());
+
+        let api_1 = ManagedAccount {
+            id: "k1".to_string(),
+            platform: "claude".to_string(),
+            auth_mode: "api_key".to_string(),
+            email: "shared@example.com".to_string(),
+            ..ManagedAccount::default()
+        };
+        let api_2 = ManagedAccount {
+            id: "k2".to_string(),
+            platform: "claude".to_string(),
+            auth_mode: "api_key".to_string(),
+            email: "shared@example.com".to_string(),
+            ..ManagedAccount::default()
+        };
+
+        let mut list = vec![trae_intl, trae_cn, api_1, api_2];
+        assert_eq!(deduplicate_accounts_locked(&mut list), 0);
+        assert_eq!(list.len(), 4);
+    }
+
+    #[test]
+    fn select_unique_active_account_prefers_rt_and_returns_at_most_one() {
+        let a1 = ManagedAccount {
+            id: "acct_1".to_string(),
+            platform: "antigravity".to_string(),
+            email: "same@gmail.com".to_string(),
+            source: "oauth".to_string(),
+            refresh_token: Some("rt-a".to_string()),
+            status: "valid".to_string(),
+            ..ManagedAccount::default()
+        };
+        let a2 = ManagedAccount {
+            id: "acct_2".to_string(),
+            platform: "antigravity".to_string(),
+            email: "same@gmail.com".to_string(),
+            source: "local".to_string(),
+            label: Some("切号前自动备份原号".to_string()),
+            refresh_token: Some("rt-b".to_string()),
+            status: "valid".to_string(),
+            ..ManagedAccount::default()
+        };
+
+        // 精确 RT 命中优先于邮箱匹配
+        assert_eq!(
+            select_unique_active_account_id([&a1, &a2], Some("same@gmail.com"), Some("rt-b"), None),
+            Some("acct_2".to_string())
+        );
+        // 无 RT 命中时按邮箱回退，且仅选中最健康主号而非双双激活
+        assert_eq!(
+            select_unique_active_account_id([&a2, &a1], Some("same@gmail.com"), Some("rt-other"), None),
+            Some("acct_1".to_string())
+        );
     }
 }
