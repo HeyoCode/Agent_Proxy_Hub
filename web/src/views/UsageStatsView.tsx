@@ -743,7 +743,12 @@ export const UsageStatsView: React.FC<Props> = React.memo(({ privacyMode = false
           </div>
 
           <div className="heatmap-scroll">
-            <div className="heatmap-grid">
+            <div
+              className="heatmap-grid"
+              style={{
+                ['--hm-cols' as string]: Math.max(1, Math.ceil((data?.activityHeatmap?.length ?? 365) / 7))
+              }}
+            >
               {data?.activityHeatmap?.map(cell => (
                 <div
                   key={cell.date}
@@ -833,7 +838,7 @@ export const UsageStatsView: React.FC<Props> = React.memo(({ privacyMode = false
                           </span>
                         </td>
                         <td>
-                          <span className="mono cell-ellipsis" style={{ fontWeight: 500, fontSize: 11.5, maxWidth: 158 }} title={row.model}>
+                          <span className="mono cell-ellipsis" style={{ fontWeight: 500, fontSize: 11.5, maxWidth: 'clamp(158px, 16vw, 340px)' }} title={row.model}>
                             {row.model}
                           </span>
                         </td>
@@ -940,13 +945,13 @@ export const UsageStatsView: React.FC<Props> = React.memo(({ privacyMode = false
                     return (
                       <tr key={ws.workspace}>
                         <td title={privacyMode ? '隐私护盾已遮蔽完整路径' : ws.workspace}>
-                          <span className="mono cell-ellipsis" style={{ fontWeight: 600, fontSize: 12, maxWidth: 280 }}>
+                          <span className="mono cell-ellipsis" style={{ fontWeight: 600, fontSize: 12, maxWidth: 'clamp(260px, 24vw, 520px)' }}>
                             {displayPath}
                           </span>
                         </td>
                         <td><span className="pill-tag tag-neutral">{ws.topApp || '—'}</span></td>
                         <td>
-                          <span className="mono cell-ellipsis" style={{ fontSize: 11.5, maxWidth: 180 }} title={ws.topModel || '—'}>
+                          <span className="mono cell-ellipsis" style={{ fontSize: 11.5, maxWidth: 'clamp(180px, 16vw, 340px)' }} title={ws.topModel || '—'}>
                             {ws.topModel || '—'}
                           </span>
                         </td>
@@ -983,7 +988,7 @@ export const UsageStatsView: React.FC<Props> = React.memo(({ privacyMode = false
                 {(data?.modelBreakdown ?? []).map(m => (
                   <tr key={m.model}>
                     <td>
-                      <span className="mono cell-ellipsis" style={{ fontWeight: 600, fontSize: 12, maxWidth: 220 }} title={m.model}>
+                      <span className="mono cell-ellipsis" style={{ fontWeight: 600, fontSize: 12, maxWidth: 'clamp(220px, 20vw, 420px)' }} title={m.model}>
                         {m.model}
                       </span>
                     </td>
@@ -1041,7 +1046,7 @@ export const UsageStatsView: React.FC<Props> = React.memo(({ privacyMode = false
                     <td className="num-r num">{row.cacheHitRate}%</td>
                     <td className="mono">{row.seatPort ?? '—'}</td>
                     <td>
-                      <div className="cell-ellipsis" style={{ fontWeight: 600, maxWidth: 210 }} title={row.boundNodeName ?? '—'}>
+                      <div className="cell-ellipsis" style={{ fontWeight: 600, maxWidth: 'clamp(210px, 18vw, 380px)' }} title={row.boundNodeName ?? '—'}>
                         {row.boundNodeName ?? '—'}
                       </div>
                       <div className="num" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{maskIp(row.exitIp, privacyMode)}</div>
@@ -1074,12 +1079,12 @@ export const UsageStatsView: React.FC<Props> = React.memo(({ privacyMode = false
                 {pricings.map(r => (
                   <tr key={r.pattern}>
                     <td>
-                      <span className="mono cell-ellipsis" style={{ fontWeight: 600, fontSize: 12, maxWidth: 200 }} title={r.pattern}>
+                      <span className="mono cell-ellipsis" style={{ fontWeight: 600, fontSize: 12, maxWidth: 'clamp(200px, 18vw, 360px)' }} title={r.pattern}>
                         {r.pattern}
                       </span>
                     </td>
                     <td>
-                      <span className="cell-ellipsis" style={{ maxWidth: 200 }} title={r.displayName}>
+                      <span className="cell-ellipsis" style={{ maxWidth: 'clamp(200px, 18vw, 360px)' }} title={r.displayName}>
                         {r.displayName}
                       </span>
                     </td>

@@ -752,11 +752,11 @@ export const NodesView: React.FC<Props> = ({
                 return (
                   <tr key={n.id}>
                     <td>
-                      <div className="cell-ellipsis" style={{ fontWeight: 600, maxWidth: 156 }} title={n.name}>
+                      <div className="cell-ellipsis" style={{ fontWeight: 600, maxWidth: 'clamp(156px, 15vw, 340px)' }} title={n.name}>
                         {n.name}
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 2 }}>
-                        <span className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 148 }} title={n.group}>
+                        <span className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 'clamp(148px, 14vw, 300px)' }} title={n.group}>
                           {n.group}
                         </span>
                         {n.allowInsecure && !n.insecureApproved && (
@@ -778,16 +778,16 @@ export const NodesView: React.FC<Props> = ({
                       </div>
                     </td>
                     <td>
-                      <div className="mono cell-ellipsis" style={{ fontSize: 11.5, maxWidth: 184 }} title={endpointText}>
+                      <div className="mono cell-ellipsis" style={{ fontSize: 11.5, maxWidth: 'clamp(184px, 16vw, 340px)' }} title={endpointText}>
                         {endpointText}
                       </div>
-                      <div className="num cell-ellipsis" style={{ fontSize: 10.5, color: 'var(--text-muted)', maxWidth: 184 }} title={endpointSubText}>
+                      <div className="num cell-ellipsis" style={{ fontSize: 10.5, color: 'var(--text-muted)', maxWidth: 'clamp(184px, 16vw, 340px)' }} title={endpointSubText}>
                         {endpointSubText}
                       </div>
                     </td>
                     <td>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                        <span className="num cell-ellipsis" style={{ fontWeight: 600, maxWidth: 118 }} title={maskedExitIp}>
+                        <span className="num cell-ellipsis" style={{ fontWeight: 600, maxWidth: 'clamp(118px, 11vw, 220px)' }} title={maskedExitIp}>
                           {maskedExitIp}
                         </span>
                         {n.protocol !== 'DIRECT_PHYSICAL' && !n.isInfoEntry && (
@@ -813,12 +813,12 @@ export const NodesView: React.FC<Props> = ({
                           )
                         )}
                       </div>
-                      <div className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-secondary)', maxWidth: 162 }} title={n.purity?.asnOrg ? `${n.purity.gradeLabel} · ${n.purity.asnOrg}` : n.ispSummary}>
+                      <div className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-secondary)', maxWidth: 'clamp(162px, 16vw, 340px)' }} title={n.purity?.asnOrg ? `${n.purity.gradeLabel} · ${n.purity.asnOrg}` : n.ispSummary}>
                         {n.purity ? `${n.purity.gradeLabel}${n.purity.isDualIsp ? ' · 双ISP' : ''}${n.purity.isBroadcastIp ? ' · 广播IP' : ''}` : n.ispSummary}
                       </div>
                     </td>
                     <td>
-                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', maxWidth: 162 }}>
+                      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', maxWidth: 'clamp(162px, 15vw, 320px)' }}>
                         {n.aiReachability.map(tag => (
                           <span key={tag} className={`pill-tag pill-tag--xs ${tag.includes('✕') || tag.includes('超时') ? 'tag-coral' : 'tag-neutral'}`}>
                             {tag}

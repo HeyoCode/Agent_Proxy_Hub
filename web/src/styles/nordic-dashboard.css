@@ -843,9 +843,9 @@ html[data-theme="dark"] .nordic-slider {
   flex: 1 1 auto;
   min-height: 266px;
   display: grid;
-  grid-template-columns: 140px minmax(0, 1fr) 140px;
+  grid-template-columns: minmax(140px, 184px) minmax(0, 1fr) minmax(140px, 184px);
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   padding-top: 8px;
 }
 
@@ -943,12 +943,22 @@ html[data-theme="dark"] .nordic-slider {
   stroke-dasharray: 4 5;
 }
 
-/* 底部 4 列圆弧仪表卡片 */
+/* 底部圆弧仪表卡片网格（按窗口宽度自适应 4 / 5 / 6 列，避免大屏单卡过宽留白） */
 .seat-gauges-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 18px;
   padding-top: 4px;
+}
+@media (min-width: 1680px) {
+  .seat-gauges-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+@media (min-width: 2120px) {
+  .seat-gauges-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
 }
 
 .seat-gauge-card {
@@ -1796,7 +1806,7 @@ html[data-theme="dark"] .nordic-slider {
 }
 .bar-fill {
   width: 100%;
-  max-width: 24px;
+  max-width: clamp(24px, 2.2vw, 38px);
   border-radius: 6px 6px 2px 2px;
   background: linear-gradient(180deg, var(--accent-indigo) 0%, #7C86FF 100%);
   transition: height 0.28s var(--ease-out-expo);
@@ -2533,10 +2543,11 @@ html[data-theme="dark"] .tray-inline-note {
 
 .heatmap-grid {
   display: grid;
-  grid-template-rows: repeat(7, 10px);
+  grid-template-rows: repeat(7, minmax(10px, 1fr));
+  grid-template-columns: repeat(var(--hm-cols, 53), minmax(10px, 1fr));
   grid-auto-flow: column;
-  grid-auto-columns: 10px;
-  gap: 3px;
+  gap: clamp(3px, 0.26vw, 5px);
+  width: 100%;
 }
 
 .heatmap-cell {
@@ -2544,6 +2555,12 @@ html[data-theme="dark"] .tray-inline-note {
   height: 10px;
   border-radius: 2.5px;
   transition: transform 0.12s ease;
+}
+.heatmap-grid .heatmap-cell {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  border-radius: 3px;
 }
 .heatmap-cell:hover {
   transform: scale(1.28);
@@ -2841,6 +2858,11 @@ html[data-mini='1'] #root {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+}
+@media (min-width: 1800px) {
+  .quota-deck-grid {
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  }
 }
 @media (max-width: 1180px) {
   .quota-deck-grid {
@@ -3365,6 +3387,11 @@ html[data-mini='1'] #root {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   align-items: stretch;
+}
+@media (min-width: 1860px) {
+  .agy-account-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 @media (max-width: 1120px) {
   .agy-account-grid {

@@ -83,8 +83,34 @@ export const OverviewView: React.FC<Props> = ({
   const [draggingSeatId, setDraggingSeatId] = useState<string | null>(null);
   const [dragOverSeatId, setDragOverSeatId] = useState<string | null>(null);
   const [savingSeatOrder, setSavingSeatOrder] = useState(false);
+  const [chartWidth, setChartWidth] = useState(420);
+  const [topoWidth, setTopoWidth] = useState(240);
+  const chartBoxRef = useRef<HTMLDivElement | null>(null);
+  const topoBoxRef = useRef<HTMLDivElement | null>(null);
   const draggingSeatRef = useRef<string | null>(null);
   const statsInFlightRef = useRef(false);
+
+  useEffect(() => {
+    const updateSizes = () => {
+      if (chartBoxRef.current) {
+        const w = Math.round(chartBoxRef.current.clientWidth);
+        if (w >= 260) setChartWidth(w);
+      }
+      if (topoBoxRef.current) {
+        const w = Math.round(topoBoxRef.current.clientWidth);
+        if (w >= 160) setTopoWidth(w);
+      }
+    };
+    updateSizes();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', updateSizes);
+      return () => window.removeEventListener('resize', updateSizes);
+    }
+    const ro = new ResizeObserver(updateSizes);
+    if (chartBoxRef.current) ro.observe(chartBoxRef.current);
+    if (topoBoxRef.current) ro.observe(topoBoxRef.current);
+    return () => ro.disconnect();
+  }, []);
 
   const seatSortMode: 'frequency' | 'manual' =
     data.preferences?.seatSortMode === 'manual' ? 'manual' : 'frequency';
@@ -254,8 +280,8 @@ export const OverviewView: React.FC<Props> = ({
   const activeIdx = hoverIdx !== null && chartPoints[hoverIdx] ? hoverIdx : (chartPoints[peakIdx]?.tokens > 0 ? peakIdx : Math.floor(chartPoints.length / 2));
 
   const svgCoords = useMemo(() => {
-    const left = 22;
-    const right = 398;
+    const left = 24;
+    const right = Math.max(left + 120, chartWidth - 24);
     const top = 38;
     const bottom = 104;
     const span = right - left;
@@ -267,10 +293,10 @@ export const OverviewView: React.FC<Props> = ({
         : 102;
       return { x, y };
     });
-  }, [chartPoints, maxTokens]);
+  }, [chartPoints, maxTokens, chartWidth]);
 
   const { line: linePath, area: areaPath } = useMemo(() => buildSmoothSvgPath(svgCoords), [svgCoords]);
-  const activeCoord = svgCoords[activeIdx] ?? { x: 210, y: 80 };
+  const activeCoord = svgCoords[activeIdx] ?? { x: chartWidth / 2, y: 80 };
   const activePoint = chartPoints[activeIdx];
 
   // 独立分流总控动态槽位：优先展示已启用与置顶席位（排除已隐藏席位），支持翻页总控全部支持应用
@@ -370,8 +396,11 @@ export const OverviewView: React.FC<Props> = ({
               />
             </div>
 
-            <div style={{ position: 'relative', marginTop: 8 }}>
-              <svg viewBox="0 0 420 138" style={{ width: '100%', height: 148, overflow: 'visible' }}>
+            <div ref={chartBoxRef} style={{ position: 'relative', marginTop: 8, width: '100%' }}>
+              <svg
+                viewBox={`0 0 ${chartWidth} 138`}
+                style={{ width: '100%', height: 148, display: 'block', overflow: 'visible' }}
+              >
                 <defs>
                   <linearGradient id="coralAreaGrad" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="0%" stopColor="#F27973" stopOpacity="0.24" />
@@ -380,7 +409,7 @@ export const OverviewView: React.FC<Props> = ({
                 </defs>
 
                 {[42, 72, 102].map(y => (
-                  <line key={y} x1="16" y1={y} x2="404" y2={y} stroke="var(--divider)" strokeWidth="1" />
+                  <line key={y} x1="12" y1={y} x2={chartWidth - 12} y2={y} stroke="var(--divider)" strokeWidth="1" />
                 ))}
 
                 {areaPath && <path d={areaPath} fill="url(#coralAreaGrad)" />}
@@ -400,30 +429,35 @@ export const OverviewView: React.FC<Props> = ({
                 <circle className="chart-hover-halo" cx={activeCoord.x} cy={activeCoord.y} r="7" fill="#F27973" fillOpacity="0.2" />
                 <circle className="chart-hover-dot" cx={activeCoord.x} cy={activeCoord.y} r="3.6" fill="#F27973" stroke="#FFFFFF" strokeWidth="1.6" />
 
-                {svgCoords.map((pt, i) => (
-                  <g key={chartPoints[i].label}>
-                    <rect
-                      x={pt.x - 24}
-                      y="10"
-                      width="48"
-                      height="112"
-                      fill="transparent"
-                      style={{ cursor: 'pointer' }}
-                      onMouseEnter={() => setHoverIdx(i)}
-                    />
-                    <text
-                      x={pt.x}
-                      y="134"
-                      textAnchor="middle"
-                      fontSize="9.8"
-                      fontFamily="var(--font-sans)"
-                      fill={i === activeIdx ? '#EA6660' : 'var(--text-muted)'}
-                      fontWeight={i === activeIdx ? '700' : '500'}
-                    >
-                      {chartPoints[i].label}
-                    </text>
-                  </g>
-                ))}
+                {svgCoords.map((pt, i) => {
+                  const hitW = chartPoints.length > 1
+                    ? Math.max(36, (chartWidth - 48) / (chartPoints.length - 1))
+                    : 64;
+                  return (
+                    <g key={chartPoints[i].label}>
+                      <rect
+                        x={pt.x - hitW / 2}
+                        y="10"
+                        width={hitW}
+                        height="112"
+                        fill="transparent"
+                        style={{ cursor: 'pointer' }}
+                        onMouseEnter={() => setHoverIdx(i)}
+                      />
+                      <text
+                        x={pt.x}
+                        y="134"
+                        textAnchor="middle"
+                        fontSize="10"
+                        fontFamily="var(--font-sans)"
+                        fill={i === activeIdx ? '#EA6660' : 'var(--text-muted)'}
+                        fontWeight={i === activeIdx ? '700' : '500'}
+                      >
+                        {chartPoints[i].label}
+                      </text>
+                    </g>
+                  );
+                })}
               </svg>
 
               {activePoint && (
@@ -431,7 +465,7 @@ export const OverviewView: React.FC<Props> = ({
                   className="chart-popover-tip"
                   style={{
                     position: 'absolute',
-                    left: `${Math.min(78, Math.max(22, (activeCoord.x / 420) * 100))}%`,
+                    left: `${Math.min(88, Math.max(12, (activeCoord.x / chartWidth) * 100))}%`,
                     top: `${Math.max(2, Math.min(54, ((activeCoord.y - 38) / 138) * 100))}%`,
                     transform: 'translate(-50%, -25%)'
                   }}
@@ -581,65 +615,77 @@ export const OverviewView: React.FC<Props> = ({
               )}
             </div>
 
-            {/* 中央精密物理网卡直出拓扑核心 SVG（活跃通道附加流光虚线） */}
-            <div className="ctrl-center-diagram">
-              <svg viewBox="0 0 240 220" style={{ width: '100%', height: '100%', overflow: 'visible' }} aria-hidden="true">
-                <path
-                  d="M8 34 H58 L84 68"
-                  className={slot0?.enabled ? 'ctrl-wire-active' : ''}
-                  stroke={slot0?.enabled ? undefined : 'var(--divider)'}
-                  strokeWidth="1.4"
-                  fill="none"
-                />
-                <path
-                  d="M8 110 H66"
-                  className={slot1?.enabled ? 'ctrl-wire-active' : ''}
-                  stroke={slot1?.enabled ? undefined : 'var(--divider)'}
-                  strokeWidth="1.4"
-                  fill="none"
-                />
-                <path
-                  d="M8 186 H58 L84 152"
-                  className={data.isolation.tlsSniRecoveryEnabled ? 'ctrl-wire-active' : ''}
-                  stroke={data.isolation.tlsSniRecoveryEnabled ? undefined : 'var(--divider)'}
-                  strokeWidth="1.4"
-                  fill="none"
-                />
+            {/* 中央精密物理网卡直出拓扑核心 SVG（宽度随窗口自适应，连线始终紧贴左右两列节点） */}
+            <div ref={topoBoxRef} className="ctrl-center-diagram">
+              {(() => {
+                const tw = Math.max(180, topoWidth);
+                const cx = tw / 2;
+                const leftBend = Math.max(20, cx - 64);
+                const rightBend = Math.min(tw - 20, cx + 64);
+                return (
+                  <svg
+                    viewBox={`0 0 ${tw} 220`}
+                    style={{ width: '100%', height: 220, display: 'block', overflow: 'visible' }}
+                    aria-hidden="true"
+                  >
+                    <path
+                      d={`M 4 34 H ${leftBend.toFixed(1)} L ${(cx - 36).toFixed(1)} 68`}
+                      className={slot0?.enabled ? 'ctrl-wire-active' : ''}
+                      stroke={slot0?.enabled ? undefined : 'var(--divider)'}
+                      strokeWidth="1.5"
+                      fill="none"
+                    />
+                    <path
+                      d={`M 4 110 H ${(cx - 56).toFixed(1)}`}
+                      className={slot1?.enabled ? 'ctrl-wire-active' : ''}
+                      stroke={slot1?.enabled ? undefined : 'var(--divider)'}
+                      strokeWidth="1.5"
+                      fill="none"
+                    />
+                    <path
+                      d={`M 4 186 H ${leftBend.toFixed(1)} L ${(cx - 36).toFixed(1)} 152`}
+                      className={data.isolation.tlsSniRecoveryEnabled ? 'ctrl-wire-active' : ''}
+                      stroke={data.isolation.tlsSniRecoveryEnabled ? undefined : 'var(--divider)'}
+                      strokeWidth="1.5"
+                      fill="none"
+                    />
 
-                <path
-                  d="M232 34 H182 L156 68"
-                  className={slot2?.enabled ? 'ctrl-wire-active' : ''}
-                  stroke={slot2?.enabled ? undefined : 'var(--divider)'}
-                  strokeWidth="1.4"
-                  fill="none"
-                />
-                <path
-                  d="M232 110 H174"
-                  className={slot3?.enabled ? 'ctrl-wire-active' : ''}
-                  stroke={slot3?.enabled ? undefined : 'var(--divider)'}
-                  strokeWidth="1.4"
-                  fill="none"
-                />
-                <path
-                  d="M232 186 H182 L156 152"
-                  className={data.isolation.globalKillSwitch ? 'ctrl-wire-active' : ''}
-                  stroke={data.isolation.globalKillSwitch ? undefined : 'var(--divider)'}
-                  strokeWidth="1.4"
-                  fill="none"
-                />
+                    <path
+                      d={`M ${(tw - 4).toFixed(1)} 34 H ${rightBend.toFixed(1)} L ${(cx + 36).toFixed(1)} 68`}
+                      className={slot2?.enabled ? 'ctrl-wire-active' : ''}
+                      stroke={slot2?.enabled ? undefined : 'var(--divider)'}
+                      strokeWidth="1.5"
+                      fill="none"
+                    />
+                    <path
+                      d={`M ${(tw - 4).toFixed(1)} 110 H ${(cx + 56).toFixed(1)}`}
+                      className={slot3?.enabled ? 'ctrl-wire-active' : ''}
+                      stroke={slot3?.enabled ? undefined : 'var(--divider)'}
+                      strokeWidth="1.5"
+                      fill="none"
+                    />
+                    <path
+                      d={`M ${(tw - 4).toFixed(1)} 186 H ${rightBend.toFixed(1)} L ${(cx + 36).toFixed(1)} 152`}
+                      className={data.isolation.globalKillSwitch ? 'ctrl-wire-active' : ''}
+                      stroke={data.isolation.globalKillSwitch ? undefined : 'var(--divider)'}
+                      strokeWidth="1.5"
+                      fill="none"
+                    />
 
-                <circle cx="120" cy="110" r="56" fill="var(--bg-subtle)" />
-                <circle cx="120" cy="110" r="46" stroke="var(--accent-indigo)" strokeOpacity="0.22" strokeWidth="1.5" strokeDasharray="4 4" fill="var(--bg-card)" />
-                <path
-                  d="M120 74 L148 90 V130 L120 146 L92 130 V90 Z"
-                  fill="var(--bg-subtle)"
-                  stroke="var(--accent-indigo)"
-                  strokeWidth="1.8"
-                  strokeLinejoin="round"
-                />
-                <circle cx="120" cy="110" r="14" fill="var(--accent-indigo)" fillOpacity="0.14" />
-                <circle cx="120" cy="110" r="5.5" fill="var(--accent-indigo)" />
-              </svg>
+                    <circle cx={cx} cy="110" r="56" fill="var(--bg-subtle)" />
+                    <circle cx={cx} cy="110" r="46" stroke="var(--accent-indigo)" strokeOpacity="0.22" strokeWidth="1.5" strokeDasharray="4 4" fill="var(--bg-card)" />
+                    <path
+                      d={`M ${cx} 74 L ${cx + 28} 90 V 130 L ${cx} 146 L ${cx - 28} 130 V 90 Z`}
+                      fill="var(--bg-subtle)"
+                      stroke="var(--accent-indigo)"
+                      strokeWidth="1.8"
+                      strokeLinejoin="round"
+                    />
+                    <circle cx={cx} cy="110" r="14" fill="var(--accent-indigo)" fillOpacity="0.14" />
+                    <circle cx={cx} cy="110" r="5.5" fill="var(--accent-indigo)" />
+                  </svg>
+                );
+              })()}
 
               <div style={{ textAlign: 'center', marginTop: -12 }}>
                 <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-primary)' }}>

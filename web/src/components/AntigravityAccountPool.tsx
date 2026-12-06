@@ -908,7 +908,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 {/* 专属出口线路绑定 */}
                 <div className="agy-binding-row">
                   <span className="agy-binding-label">专属出口线路</span>
-                  <div style={{ flex: 1, minWidth: 0, maxWidth: 250 }}>
+                  <div style={{ flex: 1, minWidth: 0, maxWidth: 340 }}>
                     <CustomSelect
                       size="sm"
                       value={acct.boundNodeId ?? ''}
