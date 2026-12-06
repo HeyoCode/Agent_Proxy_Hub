@@ -75,9 +75,9 @@ fn state_store_creates_22_seats_and_migrates_plaintext_secrets() {
     let dir = TempDir::new().unwrap();
     let store = HubStateStore::new(Some(dir.path())).unwrap();
 
-    // 1. 首次创建应包含全部 22 个席位与直出节点
+    // 1. 首次创建应包含全部 23 个席位与直出节点
     let initial = store.load_or_create_default().unwrap();
-    assert_eq!(initial.seats.len(), 22);
+    assert_eq!(initial.seats.len(), 23);
     assert_eq!(initial.nodes.len(), 1);
     assert_eq!(initial.nodes[0].protocol, ProxyProtocol::DIRECT_PHYSICAL);
 
@@ -155,7 +155,7 @@ fn state_store_backs_up_corrupt_json_and_recovers() {
     fs::write(store.state_path(), "{corrupt json!!!").unwrap();
 
     let recovered = store.load_or_create_default().unwrap();
-    assert_eq!(recovered.seats.len(), 22);
+    assert_eq!(recovered.seats.len(), 23);
 
     let has_bak = fs::read_dir(dir.path())
         .unwrap()

@@ -51,7 +51,7 @@ async fn host_rest_api_and_security_guard_end_to_end() {
         .unwrap();
     assert_eq!(tauri_resp.status().as_u16(), 200);
     let overview: Value = tauri_resp.json().await.unwrap();
-    assert_eq!(overview["seats"].as_array().unwrap().len(), 22);
+    assert_eq!(overview["seats"].as_array().unwrap().len(), 23);
 
     // 3. 手动添加节点并确认响应密码脱敏
     let added: Value = client

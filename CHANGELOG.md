@@ -2,6 +2,20 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.6.6] - 2026-12-07
+
+### ✨ 新增 Gemini Desktop 独立席位 & 右侧检视栏体验打磨
+- **内置 Google Gemini 桌面客户端（`Gemini Desktop` · 独立端口 `:17913`）**：
+  - 全部内置 AI 应用席位扩展至 23 款，老版本升级自动无损补齐 `Gemini Desktop` 席位并纳入高敏出口纯净度守护。
+  - Windows 端按语义版本自动探测最新 Electron 实进程 `%LOCALAPPDATA%\Google\Gemini\app-x.y.z\Gemini.exe`（回退根目录 `Gemini.exe` / `Programs\Gemini`），macOS 端自动适配 `/Applications/Gemini.app`，支持专线参数启动、一键接管脚本、防 WebRTC 泄露、独立配置目录多开与一键唤起主窗口。
+  - 与 `Gemini CLI`（`:17896`）按可执行文件路径双向隔离进程检测与重启操作，避免误判运行态或互相误杀。
+  - 新增四色星芒 + 桌面显示器角标专属品牌图标。
+- **右侧检视栏交互细节优化**：
+  - 程序重启后自动记忆并恢复右侧检视栏上次停驻的应用席位（`aph_last_selected_seat_id`）。
+  - 移除「唤起窗口」主按钮上的 `↗` 箭头符号并将未接管态副按钮替换为极简窗口图标，界面更克制干净。
+
+---
+
 ## [v2.6.5] - 2026-12-07
 
 ### 🖥️ 全站宽屏与最大化窗口自适应排版优化

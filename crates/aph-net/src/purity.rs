@@ -140,6 +140,7 @@ const HIGH_SENSITIVITY_SEAT_IDS: &[&str] = &[
     "claude-desktop",
     "chatgpt",
     "chatgpt-desktop",
+    "gemini-desktop",
     "agy",
     "antigravity",
     "cursor",

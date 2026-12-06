@@ -1,4 +1,4 @@
-//! 22 款 AI 应用无损代理接管、状态巡检、安全重启与受控启动服务。
+//! 23 款 AI 应用无损代理接管、状态巡检、安全重启与受控启动服务。
 //!
 //! - 不改动系统全局代理，仅写入/恢复独立端口配置与隔离启动脚本
 //! - 写操作前自动留存 `.backup.json` / `.ps1.bak`，100% 保留原有注释与无关键值
@@ -318,6 +318,8 @@ impl AppProxyTakeoverService {
         let is_multi_window_ide = find_vscode_spec(&seat_lower).is_some() || seat_lower == "zed";
         let is_claude_desktop = seat_lower == "claude-desktop";
         let is_claude_cli = seat_lower == "claude";
+        let is_gemini_desktop = seat_lower == "gemini-desktop";
+        let is_gemini_cli = seat_lower == "gemini-cli";
         let current_pid = std::process::id();
         let mut killed = 0usize;
 
@@ -371,6 +373,25 @@ impl AppProxyTakeoverService {
             if seat_lower == "chatgpt" && is_bundled_desktop_codex_path(Some(&exe_path)) {
                 continue;
             }
+            // 双向防误杀：gemini-desktop 不误杀 Gemini CLI，gemini-cli 不误杀 Gemini Desktop
+            if is_gemini_desktop
+                && (exe_path.contains("npm")
+                    || exe_path.contains("nodejs")
+                    || exe_path.contains(".gemini")
+                    || exe_path.contains("bun")
+                    || exe_path.contains("pnpm"))
+            {
+                continue;
+            }
+            if is_gemini_cli
+                && (exe_path.contains("google\\gemini")
+                    || exe_path.contains("google/gemini")
+                    || exe_path.contains("programs\\gemini")
+                    || exe_path.contains("programs/gemini")
+                    || exe_path.contains("gemini.app"))
+            {
+                continue;
+            }
 
             if !is_multi_window_ide && proc_info.kill() {
                 killed += 1;
@@ -403,6 +424,8 @@ impl AppProxyTakeoverService {
 
         let target_names: &[&str] = if base_lower == "agy" || base_lower == "antigravity" {
             &["Antigravity"]
+        } else if base_lower == "gemini-desktop" {
+            &["Gemini"]
         } else {
             resolve_process_names(&base_lower)
         };
@@ -412,6 +435,7 @@ impl AppProxyTakeoverService {
                 "agy" | "antigravity" => "Antigravity",
                 "claude-desktop" => "Claude",
                 "chatgpt-desktop" => "ChatGPT",
+                "gemini-desktop" => "Gemini",
                 "cursor" => "Cursor",
                 "windsurf" => "Windsurf",
                 "kiro" => "Kiro",
@@ -737,10 +761,15 @@ impl AppProxyTakeoverService {
             return (false, "未找到 Zed 可执行文件，请先安装或指定自定义路径。".to_string());
         }
 
-        if base_lower == "claude-desktop" || base_lower == "chatgpt-desktop" {
-            let is_gpt = base_lower == "chatgpt-desktop";
-            let label = if is_gpt { "ChatGPT Desktop" } else { "Claude Desktop" };
-            let mac_app = if is_gpt { "ChatGPT" } else { "Claude" };
+        if base_lower == "claude-desktop"
+            || base_lower == "chatgpt-desktop"
+            || base_lower == "gemini-desktop"
+        {
+            let (label, mac_app) = match base_lower.as_str() {
+                "chatgpt-desktop" => ("ChatGPT Desktop", "ChatGPT"),
+                "gemini-desktop" => ("Gemini Desktop", "Gemini"),
+                _ => ("Claude Desktop", "Claude"),
+            };
 
             if self.is_macos {
                 let target = resolve_custom_or_detected(seat, || Some(mac_app.to_string()))
@@ -763,12 +792,10 @@ impl AppProxyTakeoverService {
                 };
             }
 
-            let detected = resolve_custom_or_detected(seat, || {
-                if is_gpt {
-                    self.resolve_chatgpt_desktop_exe()
-                } else {
-                    self.resolve_claude_desktop_exe()
-                }
+            let detected = resolve_custom_or_detected(seat, || match base_lower.as_str() {
+                "chatgpt-desktop" => self.resolve_chatgpt_desktop_exe(),
+                "gemini-desktop" => self.resolve_gemini_desktop_exe(),
+                _ => self.resolve_claude_desktop_exe(),
             });
             if let Some(exe) = detected {
                 let mut cmd = Command::new(&exe);
@@ -1186,7 +1213,7 @@ impl AppProxyTakeoverService {
 
     fn inspect_generic_launcher(&self, seat: &AppSeat, expected_proxy: &str) -> SeatTakeoverStatus {
         let path = self.get_generic_launcher_path(&seat.id);
-        let proc_names = resolve_process_names(&seat.id.to_lowercase());
+        let proc_names = resolve_running_check_tokens(&seat.id.to_lowercase());
         let running = (self.process_checker)(proc_names);
         let taken_over = fs::read_to_string(&path)
             .map(|c| c.to_lowercase().contains(&expected_proxy.to_lowercase()))
@@ -1422,6 +1449,15 @@ impl AppProxyTakeoverService {
                     escape_bash_double(&http),
                     escape_bash_double(&bypass)
                 ),
+                "gemini-desktop" => format!(
+                    "#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{}\"\nexport HTTP_PROXY=\"{}\"\nexport ALL_PROXY=\"{}\"\nexport NO_PROXY=\"{}\"\nopen -a Gemini --args --proxy-server=\"{}\" --proxy-bypass-list=\"{}\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp\n",
+                    escape_bash_double(&http),
+                    escape_bash_double(&http),
+                    escape_bash_double(&socks),
+                    escape_bash_double(&no_proxy),
+                    escape_bash_double(&http),
+                    escape_bash_double(&bypass)
+                ),
                 _ => format!(
                     "#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{}\"\nexport HTTP_PROXY=\"{}\"\nexport ALL_PROXY=\"{}\"\nexport NO_PROXY=\"{}\"\necho \"[Agent Proxy Hub] {} 独立出口已就绪 ({})\"\nexec \"{}\" \"$@\"\n",
                     escape_bash_double(&http),
@@ -1445,6 +1481,15 @@ impl AppProxyTakeoverService {
                         .to_string_lossy()
                         .to_string()
                 });
+            let resolved_gemini = resolve_custom_or_detected(seat, || self.resolve_gemini_desktop_exe())
+                .unwrap_or_else(|| {
+                    self.app_data_local
+                        .join("Google")
+                        .join("Gemini")
+                        .join("Gemini.exe")
+                        .to_string_lossy()
+                        .to_string()
+                });
             let body = match seat.id.to_lowercase().as_str() {
                 "claude-desktop" => format!(
                     "$env:HTTPS_PROXY='{}'\r\n$env:HTTP_PROXY='{}'\r\n$env:ALL_PROXY='{}'\r\n$env:NO_PROXY='{}'\r\n$exe = \"$env:LOCALAPPDATA\\AnthropicClaude\\Claude.exe\"\r\nif (Test-Path $exe) {{ Start-Process -FilePath $exe -ArgumentList '--proxy-server={}','--proxy-bypass-list={}','--force-webrtc-ip-handling-policy=disable_non_proxied_udp' }} else {{ Write-Host '未在默认目录找到 Claude.exe' }}\r\n",
@@ -1462,6 +1507,16 @@ impl AppProxyTakeoverService {
                     escape_pwsh_single(&socks),
                     escape_pwsh_single(&no_proxy),
                     escape_pwsh_single(&resolved_gpt),
+                    escape_pwsh_single(&http),
+                    escape_pwsh_single(&bypass)
+                ),
+                "gemini-desktop" => format!(
+                    "$env:HTTPS_PROXY='{}'\r\n$env:HTTP_PROXY='{}'\r\n$env:ALL_PROXY='{}'\r\n$env:NO_PROXY='{}'\r\n$exe = '{}'\r\nif (Test-Path $exe) {{ Start-Process -FilePath $exe -ArgumentList '--proxy-server={}','--proxy-bypass-list={}','--force-webrtc-ip-handling-policy=disable_non_proxied_udp' }} else {{ Write-Host '未找到 Gemini Desktop' }}\r\n",
+                    escape_pwsh_single(&http),
+                    escape_pwsh_single(&http),
+                    escape_pwsh_single(&socks),
+                    escape_pwsh_single(&no_proxy),
+                    escape_pwsh_single(&resolved_gemini),
                     escape_pwsh_single(&http),
                     escape_pwsh_single(&bypass)
                 ),
@@ -1892,6 +1947,70 @@ impl AppProxyTakeoverService {
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
         resolve_chatgpt_desktop_executable(&self.app_data_local, Path::new(&pf))
     }
+
+    fn resolve_gemini_desktop_exe(&self) -> Option<String> {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        resolve_gemini_desktop_executable(&self.app_data_local, Path::new(&pf))
+    }
+}
+
+fn parse_app_version_dir(name: &str) -> Option<Vec<u64>> {
+    let rest = name
+        .strip_prefix("app-")
+        .or_else(|| name.strip_prefix("APP-"))?;
+    let parts: Vec<u64> = rest
+        .split('.')
+        .map(|seg| seg.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+/// 按优先级探测 Windows Google Gemini 桌面客户端可执行路径：
+/// 优先选用最新版本的 Electron 实进程 `app-x.y.z\Gemini.exe`（确保 `--proxy-server` 等 Chromium 参数直达不被启动器吞掉），回退根目录 `Gemini.exe`。
+pub fn resolve_gemini_desktop_executable(
+    app_data_local: &Path,
+    program_files: &Path,
+) -> Option<String> {
+    let base_dirs = [
+        app_data_local.join("Google").join("Gemini"),
+        app_data_local.join("Programs").join("Gemini"),
+        program_files.join("Google").join("Gemini"),
+        program_files.join("Gemini"),
+    ];
+    for base in &base_dirs {
+        if let Ok(entries) = fs::read_dir(base) {
+            let mut versioned: Vec<(Vec<u64>, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !p.is_dir() {
+                        return None;
+                    }
+                    let name = p.file_name()?.to_str()?;
+                    let ver = parse_app_version_dir(name)?;
+                    let exe = p.join("Gemini.exe");
+                    if exe.is_file() {
+                        Some((ver, exe))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            versioned.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, exe)) = versioned.into_iter().next() {
+                return Some(exe.to_string_lossy().to_string());
+            }
+        }
+        let root_exe = base.join("Gemini.exe");
+        if root_exe.is_file() {
+            return Some(root_exe.to_string_lossy().to_string());
+        }
+    }
+    None
 }
 
 /// 按优先级探测 Windows ChatGPT / Codex 桌面端可执行路径（优先官方 MSIX AppExecutionAlias `chatgpt-desktop.exe`）
@@ -2116,6 +2235,7 @@ fn resolve_cli_hint(seat: &AppSeat) -> String {
         "chatgpt" => "codex".to_string(),
         "claude-desktop" => "Claude".to_string(),
         "chatgpt-desktop" => "chatgpt-desktop.exe".to_string(),
+        "gemini-desktop" => "Gemini".to_string(),
         "gemini-cli" => "gemini".to_string(),
         "grok-build" => "grok".to_string(),
         "opencode" => "opencode".to_string(),
@@ -2141,11 +2261,30 @@ fn resolve_cli_hint(seat: &AppSeat) -> String {
     }
 }
 
+fn is_gemini_desktop_exe_path(exe_path: Option<&str>) -> bool {
+    let Some(raw) = exe_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let norm = raw.replace('/', "\\").to_lowercase();
+    norm.contains(r"\google\gemini\")
+        || norm.contains(r"\programs\gemini\")
+        || norm.contains("gemini.app")
+}
+
+fn resolve_running_check_tokens(seat_lower: &str) -> &'static [&'static str] {
+    match seat_lower {
+        "gemini-desktop" => &["gemini-desktop-app", "geminiapplauncher"],
+        "gemini-cli" => &["gemini-cli-proc"],
+        _ => resolve_process_names(seat_lower),
+    }
+}
+
 fn resolve_process_names(seat_lower: &str) -> &'static [&'static str] {
     match seat_lower {
         "claude" => &["claude"],
         "claude-desktop" => &["Claude"],
         "chatgpt-desktop" => &["ChatGPT"],
+        "gemini-desktop" => &["Gemini", "GeminiAppLauncher"],
         "cursor" => &["Cursor"],
         "chatgpt" => &["codex"],
         "gemini-cli" => &["gemini"],
@@ -2283,6 +2422,7 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
                     ProcessRefreshKind::nothing(),
                 );
                 let mut codex_pids = Vec::new();
+                let mut gemini_pids = Vec::new();
                 for (pid, proc_info) in sys.processes() {
                     let raw_name = proc_info.name().to_string_lossy();
                     let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
@@ -2291,6 +2431,10 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
                     }
                     if stem.eq_ignore_ascii_case("codex") {
                         codex_pids.push(*pid);
+                        continue;
+                    }
+                    if stem.eq_ignore_ascii_case("gemini") {
+                        gemini_pids.push(*pid);
                         continue;
                     }
                     fresh.insert(stem.to_lowercase());
@@ -2308,6 +2452,24 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
                             if !is_bundled_desktop_codex_path(exe_path.as_deref()) {
                                 fresh.insert("codex".to_string());
                                 break;
+                            }
+                        }
+                    }
+                }
+                if !gemini_pids.is_empty() {
+                    sys.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&gemini_pids),
+                        false,
+                        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+                    );
+                    for pid in gemini_pids {
+                        if let Some(proc_info) = sys.process(pid) {
+                            let exe_path =
+                                proc_info.exe().map(|p| p.to_string_lossy().to_string());
+                            if is_gemini_desktop_exe_path(exe_path.as_deref()) {
+                                fresh.insert("gemini-desktop-app".to_string());
+                            } else {
+                                fresh.insert("gemini-cli-proc".to_string());
                             }
                         }
                     }
@@ -2384,6 +2546,15 @@ fn collect_matching_pids(target_names: &[&str], seat_lower: &str) -> HashSet<u32
             && (exe_lower.contains("npm")
                 || exe_lower.contains("nodejs")
                 || exe_lower.contains(".claude")
+                || exe_lower.contains("bun")
+                || exe_lower.contains("pnpm"))
+        {
+            continue;
+        }
+        if seat_lower == "gemini-desktop"
+            && (exe_lower.contains("npm")
+                || exe_lower.contains("nodejs")
+                || exe_lower.contains(".gemini")
                 || exe_lower.contains("bun")
                 || exe_lower.contains("pnpm"))
         {

@@ -126,11 +126,11 @@ fn rust_store_seamlessly_loads_and_preserves_dotnet_v089_state_and_vault() {
     );
     fs::write(hub_dir.join("state.json"), dotnet_json).unwrap();
 
-    // 3. 用 Rust HubStateStore 读取并验证全部凭据精准解密 + 22 个默认席位自动补齐
+    // 3. 用 Rust HubStateStore 读取并验证全部凭据精准解密 + 23 个默认席位自动补齐
     let store = HubStateStore::new(Some(&hub_dir)).unwrap();
     let doc = store.load_or_create_default().unwrap();
 
-    assert_eq!(doc.seats.len(), 22, "应自动补齐全部 22 个默认 AI 席位");
+    assert_eq!(doc.seats.len(), 23, "应自动补齐全部 23 个默认 AI 席位");
     assert_eq!(doc.preferences.last_run_version.as_deref(), Some("0.8.9"));
     assert_eq!(doc.preferences.web_dav_password.as_deref(), Some("webdav-secret-pw"));
     assert_eq!(doc.preferences.web_dav_sync_passphrase.as_deref(), Some("sync-pass-999"));

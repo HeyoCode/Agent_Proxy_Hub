@@ -1,4 +1,4 @@
-//! 跨平台配置持久化仓库（~/.agent-proxy-hub/state.json），支持 22 款默认 AI 席位、
+//! 跨平台配置持久化仓库（~/.agent-proxy-hub/state.json），支持 23 款默认 AI 席位、
 //! 敏感字段静态加密迁移、瞬态 I/O 重试、损坏备份与符号链接防劫持。
 
 use chrono::Utc;
@@ -546,7 +546,7 @@ fn detect_unencrypted_secrets(doc: &HubStateDocument) -> bool {
     false
 }
 
-/// 无损增量补齐新增支持的内置 22 个 AI 应用席位（保留用户所有已有席位配置不动）
+/// 无损增量补齐新增支持的内置 23 个 AI 应用席位（保留用户所有已有席位配置不动）
 pub fn ensure_defaults(doc: &mut HubStateDocument) {
     let defaults = create_default_seats();
     if doc.seats.is_empty() {
@@ -631,7 +631,7 @@ fn seat(
     }
 }
 
-/// 全部 22 款内置 AI 应用席位模板（与 .NET v0.8.9 完全一致）
+/// 全部 23 款内置 AI 应用席位模板
 pub fn create_default_seats() -> Vec<AppSeat> {
     vec![
         seat("claude", "CL", "Claude", "Claude Desktop + Claude Code CLI", "claude.exe / node.exe", "Claude.app", 17891, true, "独立端口 :17891 + CLI 注入", "claude", "open -a Claude"),
@@ -640,6 +640,7 @@ pub fn create_default_seats() -> Vec<AppSeat> {
         seat("cursor", "CR", "Cursor", "AI 代码编辑器 (按需启用)", "Cursor.exe", "Cursor.app", 17894, false, "专属混合端口 :17894", "Cursor --proxy-server=socks5://127.0.0.1:17894", "open -a Cursor --args --proxy-server=socks5://127.0.0.1:17894"),
         seat("claude-desktop", "CD", "Claude Desktop", "Anthropic Claude 桌面客户端（路由）", "Claude.exe", "Claude.app", 17895, false, "独立端口 :17895 + 桌面路由", "Claude --proxy-server=http://127.0.0.1:17895", "open -a Claude --args --proxy-server=http://127.0.0.1:17895"),
         seat("chatgpt-desktop", "GD", "ChatGPT Desktop", "OpenAI ChatGPT / Codex 桌面客户端（路由）", "ChatGPT.exe", "ChatGPT.app", 17912, false, "独立端口 :17912 + 桌面路由", "chatgpt-desktop.exe --proxy-server=http://127.0.0.1:17912", "open -a ChatGPT --args --proxy-server=http://127.0.0.1:17912"),
+        seat("gemini-desktop", "GE", "Gemini Desktop", "Google Gemini 桌面客户端（路由）", "Gemini.exe", "Gemini.app", 17913, false, "独立端口 :17913 + 桌面路由", "Gemini --proxy-server=http://127.0.0.1:17913", "open -a Gemini --args --proxy-server=http://127.0.0.1:17913"),
         seat("gemini-cli", "GM", "Gemini CLI", "Google Gemini 终端编码代理", "gemini.exe / node.exe", "gemini", 17896, false, "独立端口 :17896 + CLI 注入", "gemini", "gemini"),
         seat("grok-build", "GK", "Grok Build", "xAI Grok Build 编码代理", "grok.exe / node.exe", "grok", 17897, false, "独立端口 :17897 + CLI 注入", "grok", "grok"),
         seat("opencode", "OC", "OpenCode", "OpenCode 开源终端编码助手", "opencode.exe", "opencode", 17898, false, "独立端口 :17898 + CLI 注入", "opencode", "opencode"),

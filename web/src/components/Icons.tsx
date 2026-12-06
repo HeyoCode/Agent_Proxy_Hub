@@ -281,6 +281,30 @@ export const SeatBrandIcon: React.FC<{ seatId: string; size?: number; className?
     );
   }
 
+  if (seatId === 'gemini-desktop') {
+    // Google Gemini Desktop（官方四色星芒标 + 右下角桌面显示器角标）
+    const gId = `gem-desk-g-${uid}`;
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} style={{ flexShrink: 0 }} aria-hidden="true">
+        <defs>
+          <linearGradient id={gId} x1="1" y1="1" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#4285F4" />
+            <stop offset="45%" stopColor="#9B72CB" />
+            <stop offset="78%" stopColor="#D96570" />
+            <stop offset="100%" stopColor="#34A853" />
+          </linearGradient>
+        </defs>
+        <path
+          d="M12 1.5C12 7.3 7.3 12 1.5 12 7.3 12 12 16.7 12 22.5 12 16.7 16.7 12 22.5 12 16.7 12 12 7.3 12 1.5Z"
+          fill={`url(#${gId})`}
+          transform="translate(-1,-1) scale(0.9)"
+        />
+        <rect x="13" y="14" width="10" height="7" rx="1.5" fill="var(--bg-card)" stroke="currentColor" strokeWidth="1.5" />
+        <path d="M16 22.8h4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
   if (seatId === 'gemini-cli') {
     // Google Gemini 官方四色星芒标
     const gId = `gem-g-${uid}`;

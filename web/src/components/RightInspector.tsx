@@ -702,7 +702,6 @@ export const RightInspector: React.FC<Props> = ({
                       title={`${seat.name} 已在专线保护下运行，点击立即还原并置顶窗口`}
                       onClick={handleFocusWindow}
                     >
-                      <span>↗</span>
                       <span>{focusing ? '正在唤起窗口...' : `唤起 ${seat.name} 窗口`}</span>
                     </button>
                     <button
@@ -735,9 +734,13 @@ export const RightInspector: React.FC<Props> = ({
                     className="smart-cta-icon-btn"
                     disabled={focusing}
                     title={`直接唤起已有 ${seat.name} 窗口`}
+                    aria-label={`唤起 ${seat.name} 窗口`}
                     onClick={handleFocusWindow}
                   >
-                    <span>↗</span>
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" strokeWidth="1.5" />
+                      <path d="M2 5.8h12" stroke="currentColor" strokeWidth="1.4" />
+                    </svg>
                   </button>
                 </div>
               );

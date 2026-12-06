@@ -1,4 +1,4 @@
-//! Agent Proxy Hub 22 款 AI 应用接管、Antigravity 多账号管理与多开实例隔离模块。
+//! Agent Proxy Hub 23 款 AI 应用接管、Antigravity 多账号管理与多开实例隔离模块。
 
 pub mod agy_accounts;
 pub mod instances;
@@ -90,5 +90,5 @@ pub use phase4_accounts::{
 };
 pub use takeover::{
     build_effective_no_proxy, build_windows_interactive_shell_args, is_bundled_desktop_codex_path,
-    resolve_chatgpt_desktop_executable, AppProxyTakeoverService,
+    resolve_chatgpt_desktop_executable, resolve_gemini_desktop_executable, AppProxyTakeoverService,
 };

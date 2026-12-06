@@ -77,7 +77,14 @@ export const App: React.FC = () => {
   const [themePref, setThemePref] = useState<ThemePreference>(() => loadThemePreference());
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(loadThemePreference()));
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [selectedSeatId, setSelectedSeatId] = useState<string>('claude');
+  const [selectedSeatId, setSelectedSeatId] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem('aph_last_selected_seat_id')?.trim();
+      return saved || 'claude';
+    } catch {
+      return 'claude';
+    }
+  });
   const [throughputMode, setThroughputMode] = useState<'realtime' | 'cumulative'>(() => {
     try {
       return window.localStorage.getItem('aph_throughput_mode') === 'cumulative' ? 'cumulative' : 'realtime';
@@ -351,6 +358,15 @@ export const App: React.FC = () => {
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [reloadOverview, throughputMode, wsConnected]);
+
+  useEffect(() => {
+    if (!selectedSeatId) return;
+    try {
+      window.localStorage.setItem('aph_last_selected_seat_id', selectedSeatId);
+    } catch {
+      // ignore storage quota / private mode
+    }
+  }, [selectedSeatId]);
 
   useEffect(() => {
     if (!overview?.seats.length) return;

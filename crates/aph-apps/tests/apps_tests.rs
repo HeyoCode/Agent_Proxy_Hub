@@ -88,7 +88,7 @@ async fn takeover_claude_cursor_zed_antigravity_and_guards() {
     );
 
     let seats = create_default_seats();
-    assert_eq!(seats.len(), 22);
+    assert_eq!(seats.len(), 23);
 
     // 1. Claude Code 接管 + 还原
     let claude = seats.iter().find(|s| s.id == "claude").unwrap();
@@ -126,9 +126,9 @@ async fn takeover_claude_cursor_zed_antigravity_and_guards() {
     assert!(ok_a2 && !st_a2.is_taken_over);
     assert!(!fs::read_to_string(&agy_ps1).unwrap().contains("WaitOne(150)"));
 
-    // 4. 全部 22 席位均可安全巡检
+    // 4. 全部 23 席位均可安全巡检
     let all_status = svc.inspect_all(&seats);
-    assert_eq!(all_status.len(), 22);
+    assert_eq!(all_status.len(), 23);
 }
 
 #[test]
@@ -165,6 +165,25 @@ fn desktop_codex_filtering_and_wt_encoded_command() {
     fs::write(&alias, b"").unwrap();
     let found = resolve_chatgpt_desktop_executable(&dir.path().join("local"), &dir.path().join("pf"));
     assert_eq!(found.as_deref(), Some(alias.to_string_lossy().as_ref()));
+
+    // 验证 Gemini Desktop 版本目录按语义版本优先选择最新 Electron 实进程（1.24.1 > 1.9.0 > 根目录启动器）
+    let gem_root = dir.path().join("local").join("Google").join("Gemini");
+    let gem_stub = gem_root.join("Gemini.exe");
+    let gem_old = gem_root.join("app-1.9.0").join("Gemini.exe");
+    let gem_new = gem_root.join("app-1.24.1").join("Gemini.exe");
+    fs::create_dir_all(gem_old.parent().unwrap()).unwrap();
+    fs::create_dir_all(gem_new.parent().unwrap()).unwrap();
+    fs::write(&gem_stub, b"").unwrap();
+    fs::write(&gem_old, b"").unwrap();
+    fs::write(&gem_new, b"").unwrap();
+    let found_gem = resolve_gemini_desktop_executable(&dir.path().join("local"), &dir.path().join("pf"));
+    assert_eq!(found_gem.as_deref(), Some(gem_new.to_string_lossy().as_ref()));
+
+    // 删除版本目录后应平滑回退到根目录 Gemini.exe
+    fs::remove_dir_all(gem_old.parent().unwrap()).unwrap();
+    fs::remove_dir_all(gem_new.parent().unwrap()).unwrap();
+    let found_gem_fallback = resolve_gemini_desktop_executable(&dir.path().join("local"), &dir.path().join("pf"));
+    assert_eq!(found_gem_fallback.as_deref(), Some(gem_stub.to_string_lossy().as_ref()));
 }
 
 #[test]
