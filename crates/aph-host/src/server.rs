@@ -2745,6 +2745,9 @@ async fn api_update_preferences(
     if let Some(all) = req.account_quota_refresh_all {
         p.account_quota_refresh_all = all;
     }
+    if let Some(inactive_mins) = req.inactive_account_quota_refresh_minutes {
+        p.inactive_account_quota_refresh_minutes = inactive_mins.clamp(0, 10080);
+    }
     let redacted = p.to_redacted_copy();
     let _ = coord.store.save(&d);
     coord.bump_revision();

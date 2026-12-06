@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.6.2";
+    pub const VERSION: &'static str = "2.6.3";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -787,6 +787,9 @@ pub struct HubUiPreferences {
     /// 为 true 时后台轮询刷新账号池全部有效账号；默认 false 仅刷新当前激活账号
     #[serde(default)]
     pub account_quota_refresh_all: bool,
+    /// 非使用中（待命）账号的独立低频配额刷新间隔（分钟；0 表示仅走 7 天休眠保活；仅在 account_quota_refresh_all = false 时生效）
+    #[serde(default)]
+    pub inactive_account_quota_refresh_minutes: i32,
 }
 
 fn default_account_quota_refresh_minutes() -> i32 {
@@ -816,6 +819,7 @@ impl Default for HubUiPreferences {
             seat_sort_mode: default_seat_sort_mode(),
             account_quota_refresh_minutes: default_account_quota_refresh_minutes(),
             account_quota_refresh_all: false,
+            inactive_account_quota_refresh_minutes: 0,
         }
     }
 }
@@ -868,6 +872,9 @@ impl HubUiPreferences {
             },
             account_quota_refresh_minutes: self.account_quota_refresh_minutes.clamp(0, 120),
             account_quota_refresh_all: self.account_quota_refresh_all,
+            inactive_account_quota_refresh_minutes: self
+                .inactive_account_quota_refresh_minutes
+                .clamp(0, 10080),
         }
     }
 }

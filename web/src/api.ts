@@ -156,6 +156,7 @@ export interface HubUiPreferences {
   seatSortMode?: 'frequency' | 'manual';
   accountQuotaRefreshMinutes?: number;
   accountQuotaRefreshAll?: boolean;
+  inactiveAccountQuotaRefreshMinutes?: number;
 }
 
 export interface AccountQuotaBucket {

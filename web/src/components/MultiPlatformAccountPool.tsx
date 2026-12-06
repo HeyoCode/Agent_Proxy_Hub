@@ -1336,16 +1336,31 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                   {refreshingAll ? '检活中...' : '↻ 全部检活'}
                 </button>
               )}
-              {onOpenSettings && (
-                <button
-                  type="button"
-                  className="btn-pill btn-soft btn-sm"
-                  title="前往系统设置调整账号配额自动刷新频率或 WebDAV 同步"
-                  onClick={onOpenSettings}
-                >
-                  ⚙ 自动刷新：{refreshIntervalMin > 0 ? `${refreshIntervalMin}分钟` : '已关闭'}
-                </button>
-              )}
+              {onOpenSettings && (() => {
+                const refreshAll = Boolean(data.preferences?.accountQuotaRefreshAll);
+                const inactiveMins = data.preferences?.inactiveAccountQuotaRefreshMinutes ?? 0;
+                const fmtShort = (m: number) => (m >= 1440 && m % 1440 === 0 ? `${m / 1440}天` : m >= 60 && m % 60 === 0 ? `${m / 60}h` : `${m}m`);
+                const label = refreshAll
+                  ? (refreshIntervalMin > 0 ? `${refreshIntervalMin}分钟(全部)` : '已关闭')
+                  : inactiveMins > 0
+                    ? `${refreshIntervalMin > 0 ? `${refreshIntervalMin}m` : '关'} / 待命${fmtShort(inactiveMins)}`
+                    : (refreshIntervalMin > 0 ? `${refreshIntervalMin}分钟` : '已关闭');
+                const standbyDesc = refreshAll
+                  ? (refreshIntervalMin > 0 ? `与激活号同频(${refreshIntervalMin}分钟)` : '已关闭')
+                  : inactiveMins > 0
+                    ? `每 ${fmtShort(inactiveMins)}`
+                    : '仅 7 天休眠保活';
+                return (
+                  <button
+                    type="button"
+                    className="btn-pill btn-soft btn-sm"
+                    title={`激活号：${refreshIntervalMin > 0 ? `每 ${refreshIntervalMin} 分钟` : '已关闭'} · 非使用中号：${standbyDesc}（点击前往系统设置调整）`}
+                    onClick={onOpenSettings}
+                  >
+                    ⚙ 自动刷新：{label}
+                  </button>
+                );
+              })()}
             </div>
           </div>
 

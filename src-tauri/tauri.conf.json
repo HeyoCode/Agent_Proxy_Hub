@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Agent Proxy Hub",
-  "version": "2.6.2",
+  "version": "2.6.3",
   "identifier": "com.heyocode.agentproxyhub",
   "build": {
     "beforeDevCommand": "pnpm --dir web dev",

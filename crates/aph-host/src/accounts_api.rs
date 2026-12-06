@@ -1436,24 +1436,39 @@ fn legacy_migration_attempt_map() -> &'static std::sync::Mutex<std::collections:
 const LEGACY_MIGRATION_COOLDOWN_SECS: i64 = 30 * 60;
 const AGY_DORMANT_KEEPALIVE_SECS: i64 = 7 * 24 * 3600;
 
-/// 后台定时静默刷新到期的 Antigravity 账号配额（尊重 60s 缓存防抖、用户设定刷新周期、单号专属出口隔离，并对休眠超 7 天账号低频保活防闲置过期）
+/// 计算单账号的常规后台配额刷新间隔（秒）。
+/// - 当前使用中账号：按 `active_mins`（1~120 分钟；0 表示关闭）。
+/// - 非使用中账号：若开启 `refresh_all` 则跟随 `active_mins`；否则若设置了 `inactive_mins > 0` 则按独立低频周期（5~10080 分钟）；否则返回 `None`（仅走 7 天休眠保活）。
+pub(crate) fn resolve_account_refresh_wait_secs(
+    is_active: bool,
+    active_mins: i32,
+    refresh_all: bool,
+    inactive_mins: i32,
+) -> Option<i64> {
+    if is_active || refresh_all {
+        if active_mins <= 0 {
+            return None;
+        }
+        Some((i64::from(active_mins.clamp(1, 120)) * 60).max(60))
+    } else if inactive_mins > 0 {
+        Some((i64::from(inactive_mins.clamp(5, 10080)) * 60).max(60))
+    } else {
+        None
+    }
+}
+
+/// 后台定时静默刷新到期的 Antigravity 账号配额（尊重 60s 缓存防抖、激活号/非使用中号独立刷新周期、单号专属出口隔离，并对休眠超 7 天账号低频保活防闲置过期）
 pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) -> bool {
-    let (interval_mins, refresh_all, candidates_snapshot) = {
+    let (interval_mins, refresh_all, inactive_mins, candidates_snapshot) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         let mins = d.preferences.account_quota_refresh_minutes;
         if d.accounts.is_empty() {
             return false;
         }
         let all = d.preferences.account_quota_refresh_all;
+        let inactive_mins = d.preferences.inactive_account_quota_refresh_minutes;
         let (ae, art) = coord.read_cached_local_active_hints();
         let now_ts = Utc::now().timestamp();
-        let interval_secs = if mins > 0 {
-            i64::from(mins.clamp(1, 120)) * 60
-        } else {
-            0
-        };
-        let min_debounce_secs = 60i64;
-        let effective_wait = interval_secs.max(min_debounce_secs);
         let attempt_map = legacy_migration_attempt_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -1529,20 +1544,26 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                 continue;
             }
 
-            if mins <= 0 {
+            let Some(target_wait) =
+                resolve_account_refresh_wait_secs(is_active, mins, all, inactive_mins)
+            else {
                 continue;
-            }
-            if !all && !is_active {
-                continue;
-            }
+            };
             let last_sync = a
                 .quota
                 .as_ref()
                 .and_then(|q| q.fetched_at)
                 .map(|dt| dt.timestamp())
                 .unwrap_or(0);
-            if now_ts - last_sync < effective_wait {
+            if now_ts - last_sync < target_wait {
                 continue;
+            }
+            if !is_active {
+                let retry_cooldown = target_wait.min(LEGACY_MIGRATION_COOLDOWN_SECS);
+                let last_attempt = attempt_map.get(&a.id).copied().unwrap_or(0);
+                if now_ts - last_attempt < retry_cooldown {
+                    continue;
+                }
             }
             due.push((
                 is_active,
@@ -1558,7 +1579,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
         }
         // 优先刷新当前激活账号，其次一次性升级迁刷/占位邮箱自愈账号，最后休眠保活账号
         due.sort_by_key(|item| (!item.0, !item.1, item.2));
-        (mins, all, due)
+        (mins, all, inactive_mins, due)
     };
 
     if candidates_snapshot.is_empty() {
@@ -1582,7 +1603,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
             tokio::time::sleep(Duration::from_millis(800)).await;
         }
         let _acct_guard = coord.account_refresh_lock(&id).lock_owned().await;
-        if is_migration || is_keepalive {
+        if is_migration || is_keepalive || !is_active {
             if let Ok(mut map) = legacy_migration_attempt_map().lock() {
                 map.insert(id.clone(), Utc::now().timestamp());
             }
@@ -1754,11 +1775,17 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
     }
 
     if refreshed_cnt > 0 {
+        let scope_label = if refresh_all {
+            "全部同频".to_string()
+        } else if inactive_mins > 0 {
+            format!("激活号/待命{inactive_mins}m")
+        } else {
+            "当前激活号".to_string()
+        };
         HubEventLogger::default_logger().info(
             "ACCOUNT",
             format!(
-                "后台自动同步完成：已更新 {refreshed_cnt} 个 Antigravity 账号配额（含旧缓存升级迁刷 {migrated_cnt} 个 · 周期={interval_mins}m · 范围={}）",
-                if refresh_all { "全部有效号" } else { "当前激活号" }
+                "后台自动同步完成：已更新 {refreshed_cnt} 个 Antigravity 账号配额（含旧缓存升级迁刷 {migrated_cnt} 个 · 周期={interval_mins}m · 范围={scope_label}）",
             ),
         );
     }
@@ -2674,4 +2701,49 @@ pub async fn api_oauth_cancel(
         rec.cancel_token.cancel();
     }
     ok_json(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_account_refresh_wait_secs;
+    use aph_core::HubUiPreferences;
+
+    #[test]
+    fn resolve_refresh_wait_covers_active_standby_and_all_modes() {
+        // 默认配置：激活号 5m，非使用中号不走常规轮询（仅 7 天保活）
+        assert_eq!(resolve_account_refresh_wait_secs(true, 5, false, 0), Some(300));
+        assert_eq!(resolve_account_refresh_wait_secs(false, 5, false, 0), None);
+
+        // 非使用中号配置独立低频周期（例如 60 分钟 / 360 分钟）
+        assert_eq!(resolve_account_refresh_wait_secs(true, 5, false, 60), Some(300));
+        assert_eq!(resolve_account_refresh_wait_secs(false, 5, false, 60), Some(3600));
+        assert_eq!(resolve_account_refresh_wait_secs(false, 5, false, 360), Some(21600));
+
+        // 即使关闭激活号自动刷新，显式设置的非使用中号独立低频周期仍独立生效
+        assert_eq!(resolve_account_refresh_wait_secs(true, 0, false, 60), None);
+        assert_eq!(resolve_account_refresh_wait_secs(false, 0, false, 60), Some(3600));
+
+        // 开启「与当前使用中账号同频」时跟随激活号周期
+        assert_eq!(resolve_account_refresh_wait_secs(false, 10, true, 360), Some(600));
+        assert_eq!(resolve_account_refresh_wait_secs(false, 0, true, 360), None);
+
+        // 边界值钳位：非使用中号最短 5 分钟、最长 7 天（10080 分钟）
+        assert_eq!(resolve_account_refresh_wait_secs(false, 5, false, 1), Some(300));
+        assert_eq!(resolve_account_refresh_wait_secs(false, 5, false, 99999), Some(10080 * 60));
+    }
+
+    #[test]
+    fn preferences_default_and_clamp_inactive_refresh_minutes() {
+        let parsed: HubUiPreferences = serde_json::from_str("{}").expect("empty json should parse");
+        assert_eq!(parsed.account_quota_refresh_minutes, 5);
+        assert!(!parsed.account_quota_refresh_all);
+        assert_eq!(parsed.inactive_account_quota_refresh_minutes, 0);
+
+        let mut custom = parsed;
+        custom.inactive_account_quota_refresh_minutes = 20000;
+        assert_eq!(custom.to_redacted_copy().inactive_account_quota_refresh_minutes, 10080);
+
+        custom.inactive_account_quota_refresh_minutes = -10;
+        assert_eq!(custom.to_redacted_copy().inactive_account_quota_refresh_minutes, 0);
+    }
 }

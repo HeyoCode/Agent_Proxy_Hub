@@ -363,9 +363,9 @@ export const SettingsView: React.FC<Props> = ({
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 2 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 2 }}>
             <div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>账号配额后台自动刷新周期（内置 60s 缓存防抖）</div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>当前使用中账号配额自动刷新周期（内置 60s 缓存防抖）</div>
               <select
                 className="clean-input"
                 value={prefs.accountQuotaRefreshMinutes ?? 5}
@@ -373,7 +373,7 @@ export const SettingsView: React.FC<Props> = ({
                   const mins = Number(e.target.value);
                   void savePreferences(
                     { accountQuotaRefreshMinutes: mins },
-                    mins === 0 ? '已关闭账号配额后台自动刷新' : `已设为每 ${mins} 分钟静默刷新账号配额`
+                    mins === 0 ? '已关闭当前使用中账号的后台自动刷新' : `已设为每 ${mins} 分钟静默刷新当前使用中账号配额`
                   );
                 }}
               >
@@ -385,18 +385,64 @@ export const SettingsView: React.FC<Props> = ({
               </select>
             </div>
 
-            <label className="agy-inline-switch" title="开启后后台按 800ms 串行节流轮询所有未失效账号；关闭时仅刷新当前正在使用的激活账号以降低请求频率">
-              <input
-                type="checkbox"
-                checked={Boolean(prefs.accountQuotaRefreshAll)}
-                disabled={(prefs.accountQuotaRefreshMinutes ?? 5) === 0}
-                onChange={e => void savePreferences(
-                  { accountQuotaRefreshAll: e.target.checked },
-                  e.target.checked ? '已开启：后台将轮询刷新账号池全部有效账号' : '已设为仅刷新当前激活账号配额'
-                )}
-              />
-              <span>后台轮询刷新账号池全部有效账号（默认仅刷当前激活号）</span>
-            </label>
+            {(() => {
+              const activeMins = prefs.accountQuotaRefreshMinutes ?? 5;
+              const inactiveMins = prefs.inactiveAccountQuotaRefreshMinutes ?? 0;
+              const presetInactiveValues = [0, 30, 60, 180, 360, 720, 1440];
+              const inactiveModeValue = prefs.accountQuotaRefreshAll ? 'same' : String(inactiveMins);
+              const formatInactiveLabel = (m: number) => {
+                if (m >= 1440 && m % 1440 === 0) return `${m / 1440} 天`;
+                if (m >= 60 && m % 60 === 0) return `${m / 60} 小时`;
+                return `${m} 分钟`;
+              };
+              return (
+                <div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
+                    非使用中（待命）账号自动刷新周期（串行 800ms 节流）
+                  </div>
+                  <select
+                    className="clean-input"
+                    value={inactiveModeValue}
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (val === 'same') {
+                        void savePreferences(
+                          { accountQuotaRefreshAll: true, inactiveAccountQuotaRefreshMinutes: 0 },
+                          '已设为非使用中账号与当前使用中账号同频刷新'
+                        );
+                      } else {
+                        const mins = Number(val);
+                        void savePreferences(
+                          { accountQuotaRefreshAll: false, inactiveAccountQuotaRefreshMinutes: mins },
+                          mins === 0
+                            ? '已设为非使用中账号仅走 7 天休眠保活'
+                            : `已设为非使用中账号每 ${formatInactiveLabel(mins)} 静默同步一次`
+                        );
+                      }
+                    }}
+                  >
+                    <option value="0">仅 7 天休眠保活（默认 · 最低风控）</option>
+                    <option value="30">每 30 分钟</option>
+                    <option value="60">每 1 小时（推荐 · 兼顾余量可见与低频安全）</option>
+                    <option value="180">每 3 小时</option>
+                    <option value="360">每 6 小时</option>
+                    <option value="720">每 12 小时</option>
+                    <option value="1440">每 24 小时（每天一次）</option>
+                    {!prefs.accountQuotaRefreshAll && inactiveMins > 0 && !presetInactiveValues.includes(inactiveMins) && (
+                      <option value={String(inactiveMins)}>自定义：每 {formatInactiveLabel(inactiveMins)}</option>
+                    )}
+                    <option value="same">
+                      {activeMins > 0
+                        ? `与当前使用中账号同频（每 ${activeMins} 分钟 · 最高频）`
+                        : '与当前使用中账号同频（当前已关闭）'}
+                    </option>
+                  </select>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, lineHeight: 1.45 }}>
+                    AT 有效期内自动复用令牌不重复换 RT；若多账号共用同一出口 IP，建议选择「每 1 小时」或更低频以降低 429 与关联风险。
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <div>

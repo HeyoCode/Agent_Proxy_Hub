@@ -4122,12 +4122,8 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
             return false;
         }
         let all = d.preferences.account_quota_refresh_all;
+        let inactive_mins = d.preferences.inactive_account_quota_refresh_minutes;
         let now_ts = Utc::now().timestamp();
-        let wait_secs = if mins > 0 {
-            (i64::from(mins.clamp(1, 120)) * 60).max(60)
-        } else {
-            0
-        };
         let keepalive_attempts = dormant_keepalive_attempt_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -4191,20 +4187,30 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
                     continue;
                 }
 
-                if mins <= 0 {
+                let Some(target_wait) = crate::accounts_api::resolve_account_refresh_wait_secs(
+                    is_active,
+                    mins,
+                    all,
+                    inactive_mins,
+                ) else {
                     continue;
-                }
-                if !all && !is_active {
-                    continue;
-                }
+                };
                 let last_sync = a
                     .quota
                     .as_ref()
                     .and_then(|q| q.fetched_at)
+                    .or_else(|| if is_active { None } else { a.last_refreshed_at })
                     .map(|dt| dt.timestamp())
                     .unwrap_or(0);
-                if now_ts - last_sync < wait_secs {
+                if now_ts - last_sync < target_wait {
                     continue;
+                }
+                if !is_active {
+                    let retry_cooldown = target_wait.min(DORMANT_KEEPALIVE_COOLDOWN_SECS);
+                    let last_attempt = keepalive_attempts.get(&a.id).copied().unwrap_or(0);
+                    if now_ts - last_attempt < retry_cooldown {
+                        continue;
+                    }
                 }
                 list.push((is_active, false, p.to_string(), a.clone()));
             }
@@ -4218,7 +4224,7 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
     }
 
     let mut changed = false;
-    for (idx, (_is_active, is_keepalive, platform, mut acct)) in due_list.into_iter().enumerate() {
+    for (idx, (is_active, is_keepalive, platform, mut acct)) in due_list.into_iter().enumerate() {
         if coord.shutdown_token.is_cancelled() {
             break;
         }
@@ -4229,7 +4235,7 @@ pub async fn refresh_due_multi_platform_accounts_background(coord: &Arc<HubCoord
             tokio::time::sleep(Duration::from_millis(800)).await;
         }
         let _acct_guard = coord.account_refresh_lock(&acct.id).lock_owned().await;
-        if is_keepalive {
+        if is_keepalive || !is_active {
             if let Ok(mut map) = dormant_keepalive_attempt_map().lock() {
                 map.insert(acct.id.clone(), Utc::now().timestamp());
             }
