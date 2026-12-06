@@ -775,9 +775,12 @@ impl AppProxyTakeoverService {
                 let target = resolve_custom_or_detected(seat, || Some(mac_app.to_string()))
                     .unwrap_or_else(|| mac_app.to_string());
                 let mut cmd = Command::new("open");
-                cmd.args(["-n", "-a", &target, "--args"])
-                    .arg(format!("--proxy-server={proxy_http}"))
-                    .arg(format!("--proxy-bypass-list={bypass_list}"));
+                let is_gemini_desk = base_lower == "gemini-desktop";
+                cmd.args(["-n", "-a", &target, "--args"]);
+                if !is_gemini_desk {
+                    cmd.arg(format!("--proxy-server={proxy_http}"))
+                        .arg(format!("--proxy-bypass-list={bypass_list}"));
+                }
                 if inject_webrtc_guard {
                     cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                 }
@@ -787,6 +790,13 @@ impl AppProxyTakeoverService {
                 append_split_args(&mut cmd, extra_args);
                 apply_proxy_env(&mut cmd, &proxy_http, &proxy_socks, &no_proxy, exit_timezone);
                 return match cmd.spawn() {
+                    Ok(_) if is_gemini_desk => (
+                        true,
+                        format!(
+                            "已启动 {label}（官方客户端禁止 --proxy-server 参数，已改用环境变量 + WebRTC 防护；如需强制独立分流至 :{}，可按进程名 Gemini 指向 127.0.0.1:{}）",
+                            seat.local_port, seat.local_port
+                        ),
+                    ),
                     Ok(_) => (true, format!("已携带 :{} 独立代理参数启动 {label}", seat.local_port)),
                     Err(e) => (false, format!("启动 {label} 失败: {e}")),
                 };
@@ -798,9 +808,12 @@ impl AppProxyTakeoverService {
                 _ => self.resolve_claude_desktop_exe(),
             });
             if let Some(exe) = detected {
+                let is_gemini_desk = base_lower == "gemini-desktop";
                 let mut cmd = Command::new(&exe);
-                cmd.arg(format!("--proxy-server={proxy_http}"))
-                    .arg(format!("--proxy-bypass-list={bypass_list}"));
+                if !is_gemini_desk {
+                    cmd.arg(format!("--proxy-server={proxy_http}"))
+                        .arg(format!("--proxy-bypass-list={bypass_list}"));
+                }
                 if inject_webrtc_guard {
                     cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                 }
@@ -810,6 +823,13 @@ impl AppProxyTakeoverService {
                 append_split_args(&mut cmd, extra_args);
                 apply_proxy_env(&mut cmd, &proxy_http, &proxy_socks, &no_proxy, exit_timezone);
                 return match cmd.spawn() {
+                    Ok(_) if is_gemini_desk => (
+                        true,
+                        format!(
+                            "已启动 {label}（官方客户端禁止 --proxy-server 参数，已改用环境变量 + WebRTC 防护；如需强制独立分流至 :{}，可按进程名 Gemini.exe 指向 127.0.0.1:{}）",
+                            seat.local_port, seat.local_port
+                        ),
+                    ),
                     Ok(_) => (true, format!("已携带 :{} 独立代理参数启动 {label}", seat.local_port)),
                     Err(e) => (false, format!("启动 {label} 失败: {e}")),
                 };
@@ -1450,13 +1470,11 @@ impl AppProxyTakeoverService {
                     escape_bash_double(&bypass)
                 ),
                 "gemini-desktop" => format!(
-                    "#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{}\"\nexport HTTP_PROXY=\"{}\"\nexport ALL_PROXY=\"{}\"\nexport NO_PROXY=\"{}\"\nopen -a Gemini --args --proxy-server=\"{}\" --proxy-bypass-list=\"{}\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp\n",
+                    "#!/usr/bin/env bash\n# Google Gemini Desktop 官方禁止 --proxy-server 命令行参数，改用环境变量 + WebRTC 防护启动\nexport HTTPS_PROXY=\"{}\"\nexport HTTP_PROXY=\"{}\"\nexport ALL_PROXY=\"{}\"\nexport NO_PROXY=\"{}\"\nopen -a Gemini --args --force-webrtc-ip-handling-policy=disable_non_proxied_udp\n",
                     escape_bash_double(&http),
                     escape_bash_double(&http),
                     escape_bash_double(&socks),
-                    escape_bash_double(&no_proxy),
-                    escape_bash_double(&http),
-                    escape_bash_double(&bypass)
+                    escape_bash_double(&no_proxy)
                 ),
                 _ => format!(
                     "#!/usr/bin/env bash\nexport HTTPS_PROXY=\"{}\"\nexport HTTP_PROXY=\"{}\"\nexport ALL_PROXY=\"{}\"\nexport NO_PROXY=\"{}\"\necho \"[Agent Proxy Hub] {} 独立出口已就绪 ({})\"\nexec \"{}\" \"$@\"\n",
@@ -1511,14 +1529,12 @@ impl AppProxyTakeoverService {
                     escape_pwsh_single(&bypass)
                 ),
                 "gemini-desktop" => format!(
-                    "$env:HTTPS_PROXY='{}'\r\n$env:HTTP_PROXY='{}'\r\n$env:ALL_PROXY='{}'\r\n$env:NO_PROXY='{}'\r\n$exe = '{}'\r\nif (Test-Path $exe) {{ Start-Process -FilePath $exe -ArgumentList '--proxy-server={}','--proxy-bypass-list={}','--force-webrtc-ip-handling-policy=disable_non_proxied_udp' }} else {{ Write-Host '未找到 Gemini Desktop' }}\r\n",
+                    "# Google Gemini Desktop 官方禁止 --proxy-server 命令行参数，改用环境变量 + WebRTC 防护启动\r\n$env:HTTPS_PROXY='{}'\r\n$env:HTTP_PROXY='{}'\r\n$env:ALL_PROXY='{}'\r\n$env:NO_PROXY='{}'\r\n$exe = '{}'\r\nif (Test-Path $exe) {{ Start-Process -FilePath $exe -ArgumentList '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' }} else {{ Write-Host '未找到 Gemini Desktop' }}\r\n",
                     escape_pwsh_single(&http),
                     escape_pwsh_single(&http),
                     escape_pwsh_single(&socks),
                     escape_pwsh_single(&no_proxy),
-                    escape_pwsh_single(&resolved_gemini),
-                    escape_pwsh_single(&http),
-                    escape_pwsh_single(&bypass)
+                    escape_pwsh_single(&resolved_gemini)
                 ),
                 _ => format!(
                     "$env:HTTPS_PROXY='{}'\r\n$env:HTTP_PROXY='{}'\r\n$env:ALL_PROXY='{}'\r\n$env:NO_PROXY='{}'\r\nWrite-Host '[Agent Proxy Hub] {} 独立出口已就绪 ({})' -ForegroundColor Cyan\r\nWrite-Host '直接运行: {}' -ForegroundColor Green\r\n",

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # 在 macOS 上构建 Tauri v2 + Rust 原生 Agent Proxy Hub.app 与 .dmg（零 .NET 运行时依赖）
 TARGET="${1:-aarch64-apple-darwin}"
-VERSION="${2:-2.6.6}"
+VERSION="${2:-2.6.7}"
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/AgentProxyHub.app"

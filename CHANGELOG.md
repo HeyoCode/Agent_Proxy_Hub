@@ -2,6 +2,15 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.6.7] - 2026-12-07
+
+### 🔧 修复 Gemini Desktop 无法拉起问题
+- **兼容 Google Gemini 客户端命令行安全策略**：
+  - 修复 `v2.6.6` 为 `Gemini Desktop` 传入 `--proxy-server` 参数触发官方客户端 `refusing to start (switch: --proxy-server)` 拦截导致无法拉起的问题。
+  - 改为注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 环境变量 + `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`（及多开隔离 `--user-data-dir`），启动与一键接管脚本均移除 `--proxy-server` / `--proxy-bypass-list`，并在升级加载配置时自动迁移 `v2.6.6` 遗留启动命令。
+
+---
+
 ## [v2.6.6] - 2026-12-07
 
 ### ✨ 新增 Gemini Desktop 独立席位 & 右侧检视栏体验打磨

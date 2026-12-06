@@ -554,6 +554,24 @@ pub fn ensure_defaults(doc: &mut HubStateDocument) {
         return;
     }
 
+    // 自动修复 v2.6.6 遗留的 gemini-desktop --proxy-server 启动命令（官方客户端禁止该参数）
+    for s in &mut doc.seats {
+        if s.id.eq_ignore_ascii_case("gemini-desktop") {
+            if s.launch_command_win
+                .as_deref()
+                .is_some_and(|c| c.contains("--proxy-server"))
+            {
+                s.launch_command_win = Some("Gemini".to_string());
+            }
+            if s.launch_command_mac
+                .as_deref()
+                .is_some_and(|c| c.contains("--proxy-server"))
+            {
+                s.launch_command_mac = Some("open -a Gemini".to_string());
+            }
+        }
+    }
+
     let existing_ids: HashSet<String> = doc.seats.iter().map(|s| s.id.to_lowercase()).collect();
     let mut used_ports: HashSet<i32> = doc.seats.iter().map(|s| s.local_port).collect();
     let default_node_id = doc
@@ -640,7 +658,7 @@ pub fn create_default_seats() -> Vec<AppSeat> {
         seat("cursor", "CR", "Cursor", "AI 代码编辑器 (按需启用)", "Cursor.exe", "Cursor.app", 17894, false, "专属混合端口 :17894", "Cursor --proxy-server=socks5://127.0.0.1:17894", "open -a Cursor --args --proxy-server=socks5://127.0.0.1:17894"),
         seat("claude-desktop", "CD", "Claude Desktop", "Anthropic Claude 桌面客户端（路由）", "Claude.exe", "Claude.app", 17895, false, "独立端口 :17895 + 桌面路由", "Claude --proxy-server=http://127.0.0.1:17895", "open -a Claude --args --proxy-server=http://127.0.0.1:17895"),
         seat("chatgpt-desktop", "GD", "ChatGPT Desktop", "OpenAI ChatGPT / Codex 桌面客户端（路由）", "ChatGPT.exe", "ChatGPT.app", 17912, false, "独立端口 :17912 + 桌面路由", "chatgpt-desktop.exe --proxy-server=http://127.0.0.1:17912", "open -a ChatGPT --args --proxy-server=http://127.0.0.1:17912"),
-        seat("gemini-desktop", "GE", "Gemini Desktop", "Google Gemini 桌面客户端（路由）", "Gemini.exe", "Gemini.app", 17913, false, "独立端口 :17913 + 桌面路由", "Gemini --proxy-server=http://127.0.0.1:17913", "open -a Gemini --args --proxy-server=http://127.0.0.1:17913"),
+        seat("gemini-desktop", "GE", "Gemini Desktop", "Google Gemini 桌面客户端（路由）", "Gemini.exe", "Gemini.app", 17913, false, "独立端口 :17913 + 环境变量/进程分流", "Gemini", "open -a Gemini"),
         seat("gemini-cli", "GM", "Gemini CLI", "Google Gemini 终端编码代理", "gemini.exe / node.exe", "gemini", 17896, false, "独立端口 :17896 + CLI 注入", "gemini", "gemini"),
         seat("grok-build", "GK", "Grok Build", "xAI Grok Build 编码代理", "grok.exe / node.exe", "grok", 17897, false, "独立端口 :17897 + CLI 注入", "grok", "grok"),
         seat("opencode", "OC", "OpenCode", "OpenCode 开源终端编码助手", "opencode.exe", "opencode", 17898, false, "独立端口 :17898 + CLI 注入", "opencode", "opencode"),

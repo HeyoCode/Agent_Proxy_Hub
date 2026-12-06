@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (without v prefix, e.g. 2.6.6)'
+        description: 'Release version (without v prefix, e.g. 2.6.7)'
         required: true
-        default: '2.6.6'
+        default: '2.6.7'
       platform:
         description: 'Build platform scope'
         required: true

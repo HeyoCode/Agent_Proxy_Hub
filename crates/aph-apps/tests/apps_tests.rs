@@ -184,6 +184,29 @@ fn desktop_codex_filtering_and_wt_encoded_command() {
     fs::remove_dir_all(gem_new.parent().unwrap()).unwrap();
     let found_gem_fallback = resolve_gemini_desktop_executable(&dir.path().join("local"), &dir.path().join("pf"));
     assert_eq!(found_gem_fallback.as_deref(), Some(gem_stub.to_string_lossy().as_ref()));
+
+    // 验证 Gemini Desktop 接管脚本绝不包含官方禁止的 --proxy-server 参数，且保留独立代理环境变量
+    let hub_dir = dir.path().join("hub");
+    let svc_gem = AppProxyTakeoverService::new(
+        Some(dir.path()),
+        Some(&dir.path().join("local")),
+        Some(&hub_dir),
+        Some(Box::new(|_| false)),
+        Some(false),
+    );
+    let seats_gem = create_default_seats();
+    let gem_seat = seats_gem.iter().find(|s| s.id == "gemini-desktop").unwrap();
+    let (ok, _, status) = svc_gem.set_takeover(gem_seat, true);
+    assert!(ok);
+    let script_path = status.target_path.expect("gemini launcher target_path");
+    let script_body = fs::read_to_string(&script_path).expect("gemini launcher script");
+    assert!(script_body.contains("http://127.0.0.1:17913"));
+    assert!(
+        script_body
+            .lines()
+            .filter(|l| !l.trim_start_matches('\u{feff}').trim_start().starts_with('#'))
+            .all(|l| !l.contains("--proxy-server"))
+    );
 }
 
 #[test]
