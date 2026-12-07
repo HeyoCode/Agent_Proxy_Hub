@@ -2,6 +2,17 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.6.9] - 2026-12-07
+
+### 🔧 修复 Clash Verge Service 模式下 Mihomo `SAFE_PATHS` 热重载失败问题
+- **兼容 Mihomo v1.19.6+ `SAFE_PATHS` 沙箱热重载**：
+  - 当 Clash Verge 以系统服务模式运行（Mihomo 工作目录被沙箱锁定在 `C:\ProgramData\clash-verge-service\users\...\runtime`）导致 `PUT /configs?force=true` 的 `path` 参数返回 `HTTP 400: path is not subpath of home directory or SAFE_PATHS` 时，自动无缝切换为官方标准 `{"path": "", "payload": "<YAML>"}` 内存热加载，同时支持「一键接管」与「还原默认」双方向毫秒级热生效。
+  - 内存 `payload` 副本自动将 `external-controller-pipe` / `external-controller-unix` 对齐为当前活跃控制通道（不改磁盘原文件），防止 Clash Verge GUI 断连，并将大规则集重载超时放宽至 `8s`。
+- **真事务原子回滚保护**：
+  - 若热重载最终返回异常，`apply_clash_gemini_bridge` 立即将 `profiles/Script.js`、`clash-verge.yaml` 与本次新建备份文件完整回滚到写入前原状，确保零残留。
+
+---
+
 ## [v2.6.8] - 2026-12-07
 
 ### ✨ Gemini Desktop 智能双模代理 & 使用中账号配额流量感知智能准实时刷新

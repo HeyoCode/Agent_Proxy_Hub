@@ -600,3 +600,201 @@ fn gemini_desktop_dual_mode_routing_and_mock_mihomo_hot_reload() {
     stop_flag.store(true, Ordering::Relaxed);
     let _ = server_handle.join();
 }
+
+
+#[test]
+fn clash_bridge_safe_paths_payload_fallback_and_transactional_rollback() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // 1. 验证活跃命名管道名在内存 payload 副本中被自动对齐，防止 Clash Verge Service 失联
+    let raw_pipe_yaml = "mixed-port: 7897\nexternal-controller-pipe: \\\\.\\pipe\\verge-mihomo-sidecar-release-abc\nproxies:\n- name: P1\n";
+    let sanitized = sanitize_yaml_payload_for_endpoint(
+        raw_pipe_yaml,
+        &ClashControlEndpoint::NamedPipe(r"\\.\pipe\verge-mihomo-production-abc".to_string()),
+    );
+    assert!(sanitized.contains(r"external-controller-pipe: \\.\pipe\verge-mihomo-production-abc"));
+    assert!(!sanitized.contains("sidecar-release"));
+
+    // 2. 启动模拟 Clash Verge Service (Mihomo v1.19.6+ SAFE_PATHS 沙箱) 的 Mock 控制器
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let force_500 = Arc::new(AtomicBool::new(false));
+    let payload_reload_hits = Arc::new(AtomicUsize::new(0));
+    let last_payload_yaml = Arc::new(std::sync::Mutex::new(String::new()));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let force_500_bg = Arc::clone(&force_500);
+    let payload_hits_bg = Arc::clone(&payload_reload_hits);
+    let last_yaml_bg = Arc::clone(&last_payload_yaml);
+    let stop_bg = Arc::clone(&stop_flag);
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1200)));
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&req_buf[..pos]);
+                                for l in head.lines() {
+                                    if let Some((k, v)) = l.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if req_buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    if req_str.starts_with("GET /version ") {
+                        let body = r#"{"meta":true,"version":"alpha-safe-paths"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if req_str.starts_with("PUT /configs?force=true ") {
+                        if force_500_bg.load(Ordering::SeqCst) {
+                            let body = r#"{"message":"simulated reload failure"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            continue;
+                        }
+                        let body_part = req_str.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body_part).unwrap_or_default();
+                        let path_val = parsed.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        let payload_val = parsed.get("payload").and_then(|v| v.as_str()).unwrap_or("");
+                        if !path_val.is_empty() {
+                            let err = r#"{"message":"path is not subpath of home directory or SAFE_PATHS: C:\\Users\\test\\clash-verge.yaml \n allowed paths: [C:\\ProgramData\\clash-verge-service\\users\\abc\\runtime]"}"#;
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                err.len(),
+                                err
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if !payload_val.is_empty() {
+                            *last_yaml_bg.lock().unwrap() = payload_val.to_string();
+                            payload_hits_bg.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let roaming = dir.path().join("roaming");
+    let local = dir.path().join("local");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&roaming).unwrap();
+    fs::create_dir_all(&local).unwrap();
+
+    let native_gemini = local
+        .join("Google")
+        .join("Gemini")
+        .join("app-1.24.1")
+        .join("Gemini.exe");
+    fs::create_dir_all(native_gemini.parent().unwrap()).unwrap();
+    fs::write(&native_gemini, b"").unwrap();
+
+    let clash_dir = roaming.join("io.github.clash-verge-rev.clash-verge-rev");
+    let profiles_dir = clash_dir.join("profiles");
+    fs::create_dir_all(&profiles_dir).unwrap();
+    let script_js_path = profiles_dir.join("Script.js");
+    let runtime_yaml_path = clash_dir.join("clash-verge.yaml");
+    let initial_script = "function main(config, profileName) {\n  return config;\n}\n";
+    let initial_yaml = format!(
+        "mixed-port: 7897\nexternal-controller: '{mock_addr}'\nproxies:\n- name: JP\n  type: socks5\n  server: 127.0.0.1\n  port: 1080\nrules:\n- MATCH,JP\n"
+    );
+    fs::write(&script_js_path, initial_script).unwrap();
+    fs::write(&runtime_yaml_path, &initial_yaml).unwrap();
+
+    let svc = AppProxyTakeoverService::new(
+        Some(&home),
+        Some(&roaming),
+        Some(&local),
+        Some(Box::new(|_| false)),
+        Some(false),
+    );
+    svc.set_clash_probe_overrides(Some(ClashProbeOverrides {
+        system_proxy: Some(SystemProxyState {
+            enabled: true,
+            proxy_server: "127.0.0.1:7897".to_string(),
+            local_ports: vec![7897],
+        }),
+        tun_interface_up: Some(false),
+        extra_pipe_candidates: Vec::new(),
+        disable_os_pipe_enumeration: true,
+    }));
+
+    let seats = create_default_seats();
+    let gem_seat = seats.iter().find(|s| s.id == "gemini-desktop").unwrap();
+
+    // 场景 A：热重载遭遇 HTTP 500 时，必须完整回滚 Script.js 与 clash-verge.yaml（零残留）
+    force_500.store(true, Ordering::SeqCst);
+    let (ok_fail, msg_fail, st_fail) = svc.set_takeover(gem_seat, true);
+    assert!(!ok_fail && !st_fail.is_taken_over);
+    assert!(msg_fail.contains("HTTP 500"));
+    assert_eq!(fs::read_to_string(&script_js_path).unwrap(), initial_script);
+    assert_eq!(fs::read_to_string(&runtime_yaml_path).unwrap(), initial_yaml);
+
+    // 场景 B：恢复 SAFE_PATHS 沙箱模式，自动从 path HTTP 400 无缝切换 payload 内存热重载并成功
+    force_500.store(false, Ordering::SeqCst);
+    let (ok_on, msg_on, st_on) = svc.set_takeover(gem_seat, true);
+    assert!(ok_on && st_on.is_taken_over, "SAFE_PATHS payload fallback failed: {msg_on}");
+    assert_eq!(payload_reload_hits.load(Ordering::SeqCst), 1);
+    {
+        let sent_yaml = last_payload_yaml.lock().unwrap();
+        assert!(sent_yaml.contains("APH-Gemini-Desktop"));
+        assert!(sent_yaml.contains("PROCESS-NAME,AgentProxyHub.exe,DIRECT"));
+        assert!(sent_yaml.contains("PROCESS-NAME,Gemini.exe,APH-Gemini-Desktop"));
+    }
+
+    // 场景 C：「还原默认」同样经 payload 热重载无缝恢复，且文件字节级还原
+    let (ok_off, _, st_off) = svc.set_takeover(gem_seat, false);
+    assert!(ok_off && !st_off.is_taken_over);
+    assert_eq!(payload_reload_hits.load(Ordering::SeqCst), 2);
+    assert!(!last_payload_yaml.lock().unwrap().contains("APH-Gemini-Desktop"));
+    assert_eq!(fs::read_to_string(&script_js_path).unwrap(), initial_script);
+    assert_eq!(fs::read_to_string(&runtime_yaml_path).unwrap(), initial_yaml);
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = server.join();
+}

@@ -398,6 +398,9 @@ pub fn apply_clash_gemini_bridge(
     fs::create_dir_all(backup_dir).map_err(|e| format!("创建桥接备份目录失败: {e}"))?;
 
     let mut changed_files = false;
+    let mut script_rollback: Option<(PathBuf, Option<String>)> = None;
+    let mut yaml_rollback: Option<String> = None;
+    let mut created_backups: Vec<PathBuf> = Vec::new();
 
     // 1. 幂等备份并写入 Clash Verge 全局扩展脚本 profiles/Script.js（防订阅更新覆盖）
     if let Some(ref script_path) = paths.script_js_path {
@@ -417,14 +420,17 @@ pub fn apply_clash_gemini_bridge(
             if existed {
                 fs::write(&bak_script, &raw_js)
                     .map_err(|e| format!("备份原始 Script.js 失败: {e}"))?;
+                created_backups.push(bak_script);
             } else {
                 fs::write(&marker_not_existed, b"1")
                     .map_err(|e| format!("记录 Script.js 初始状态失败: {e}"))?;
+                created_backups.push(marker_not_existed);
             }
         }
 
         let patched_js = patch_clash_script_js(&raw_js, local_port, is_macos);
         if patched_js != raw_js || !existed {
+            script_rollback = Some((script_path.clone(), if existed { Some(raw_js) } else { None }));
             atomic_write_text(script_path, &patched_js)
                 .map_err(|e| format!("写入 Script.js 失败: {e}"))?;
             changed_files = true;
@@ -438,16 +444,25 @@ pub fn apply_clash_gemini_bridge(
     if !has_yaml_bridge_markers(&raw_yaml) && !bak_yaml.exists() {
         fs::write(&bak_yaml, &raw_yaml)
             .map_err(|e| format!("备份原始运行时 YAML 失败: {e}"))?;
+        created_backups.push(bak_yaml);
     }
 
     let patched_yaml = patch_clash_runtime_yaml(&raw_yaml, local_port, is_macos);
     if patched_yaml != raw_yaml {
-        atomic_write_text(&paths.runtime_yaml_path, &patched_yaml)
-            .map_err(|e| format!("写入运行时 YAML 失败: {e}"))?;
+        yaml_rollback = Some(raw_yaml);
+        if let Err(e) = atomic_write_text(&paths.runtime_yaml_path, &patched_yaml) {
+            rollback_bridge_writes(
+                script_rollback.as_ref(),
+                None,
+                &paths.runtime_yaml_path,
+                &created_backups,
+            );
+            return Err(format!("写入运行时 YAML 失败: {e}"));
+        }
         changed_files = true;
     }
 
-    // 3. 若 Mihomo 控制面在线，立即触发 PUT /configs?force=true 热重载
+    // 3. 若 Mihomo 控制面在线，立即触发 PUT /configs?force=true 热重载（自动兼容 SAFE_PATHS 沙箱 payload 直推；失败则事务回滚）
     let mut hot_reloaded = false;
     let mut endpoint_label = None;
     if let Some(ref ep) = env.active_endpoint {
@@ -461,7 +476,20 @@ pub fn apply_clash_gemini_bridge(
                 try_secrets.push(s.clone());
             }
         }
-        reload_mihomo_configs(ep, &try_secrets, &paths.runtime_yaml_path)?;
+        if let Err(e) = reload_mihomo_configs_with_payload(
+            ep,
+            &try_secrets,
+            &paths.runtime_yaml_path,
+            Some(&patched_yaml),
+        ) {
+            rollback_bridge_writes(
+                script_rollback.as_ref(),
+                yaml_rollback.as_deref(),
+                &paths.runtime_yaml_path,
+                &created_backups,
+            );
+            return Err(e);
+        }
         hot_reloaded = true;
     }
 
@@ -524,6 +552,7 @@ pub fn restore_clash_gemini_bridge(
         }
     }
 
+    let mut restored_yaml_for_reload: Option<String> = None;
     if paths.runtime_yaml_path.is_file() {
         let raw_yaml = fs::read_to_string(&paths.runtime_yaml_path)
             .map_err(|e| format!("读取运行时 YAML 失败: {e}"))?;
@@ -531,6 +560,7 @@ pub fn restore_clash_gemini_bridge(
             let stripped = strip_clash_runtime_yaml(&raw_yaml);
             atomic_write_text(&paths.runtime_yaml_path, &stripped)
                 .map_err(|e| format!("还原运行时 YAML 失败: {e}"))?;
+            restored_yaml_for_reload = Some(stripped);
             changed_files = true;
         }
     }
@@ -551,7 +581,14 @@ pub fn restore_clash_gemini_bridge(
                     try_secrets.push(s.clone());
                 }
             }
-            if reload_mihomo_configs(ep, &try_secrets, &paths.runtime_yaml_path).is_ok() {
+            if reload_mihomo_configs_with_payload(
+                ep,
+                &try_secrets,
+                &paths.runtime_yaml_path,
+                restored_yaml_for_reload.as_deref(),
+            )
+            .is_ok()
+            {
                 hot_reloaded = true;
             }
         }
@@ -580,6 +617,30 @@ fn cleanup_bridge_backups(backup_dir: &Path) {
     let _ = fs::remove_file(backup_dir.join(BACKUP_SCRIPT_FILENAME));
     let _ = fs::remove_file(backup_dir.join(BACKUP_SCRIPT_NOT_EXISTED));
     let _ = fs::remove_file(backup_dir.join(BACKUP_RUNTIME_YAML_FILENAME));
+}
+
+fn rollback_bridge_writes(
+    script_rollback: Option<&(PathBuf, Option<String>)>,
+    yaml_rollback: Option<&str>,
+    runtime_yaml_path: &Path,
+    created_backups: &[PathBuf],
+) {
+    if let Some((script_path, prev_opt)) = script_rollback {
+        match prev_opt {
+            Some(prev_js) => {
+                let _ = atomic_write_text(script_path, prev_js);
+            }
+            None => {
+                let _ = fs::remove_file(script_path);
+            }
+        }
+    }
+    if let Some(prev_yaml) = yaml_rollback {
+        let _ = atomic_write_text(runtime_yaml_path, prev_yaml);
+    }
+    for bak in created_backups {
+        let _ = fs::remove_file(bak);
+    }
 }
 
 /// 幂等向 Clash Verge `profiles/Script.js` 注入 `APH-Gemini-Desktop` 节点与置顶防环路/进程分流规则
@@ -1395,13 +1456,89 @@ fn probe_mihomo_version(
     None
 }
 
-/// 向 Mihomo 控制面发送 `PUT /configs?force=true` 触发毫秒级配置热重载
+/// 向 Mihomo 控制面发送 `PUT /configs?force=true` 触发毫秒级配置热重载：
+/// 1) 优先按 `{"path": "..."}` 轻量路径方式重载；
+/// 2) 当遇到 Mihomo v1.19.6+ / Clash Verge Service 的 `SAFE_PATHS` 沙箱拒绝（HTTP 400）时，
+///    自动无缝切换为官方标准 `{"path": "", "payload": "<YAML>"}` 内存热加载，并保持活跃控制通道名一致。
 pub fn reload_mihomo_configs(
     endpoint: &ClashControlEndpoint,
     secrets: &[String],
     runtime_yaml_path: &Path,
 ) -> Result<(), String> {
-    let payload = serde_json::json!({
+    let fallback_yaml = fs::read_to_string(runtime_yaml_path).ok();
+    reload_mihomo_configs_with_payload(
+        endpoint,
+        secrets,
+        runtime_yaml_path,
+        fallback_yaml.as_deref(),
+    )
+}
+
+/// 在内存 YAML payload 副本中对齐当前活跃的控制通道（NamedPipe / UnixSocket），
+/// 防止 Clash Verge Service 模式下磁盘配置中的 `sidecar-release` 管道名与运行中的 `production` 管道冲突
+pub fn sanitize_yaml_payload_for_endpoint(
+    raw_yaml: &str,
+    endpoint: &ClashControlEndpoint,
+) -> String {
+    let nl = if raw_yaml.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_nl = raw_yaml.ends_with('\n');
+    let mut lines: Vec<String> = raw_yaml
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+    if had_trailing_nl && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+
+    match endpoint {
+        ClashControlEndpoint::NamedPipe(active_pipe) => {
+            for line in &mut lines {
+                if !line.starts_with(' ')
+                    && !line.starts_with('\t')
+                    && line.starts_with("external-controller-pipe:")
+                {
+                    *line = format!("external-controller-pipe: {active_pipe}");
+                }
+            }
+        }
+        ClashControlEndpoint::UnixSocket(active_sock) => {
+            let sock_str = active_sock.to_string_lossy();
+            for line in &mut lines {
+                if !line.starts_with(' ')
+                    && !line.starts_with('\t')
+                    && line.starts_with("external-controller-unix:")
+                {
+                    *line = format!("external-controller-unix: {sock_str}");
+                }
+            }
+        }
+        ClashControlEndpoint::Tcp(_) => {}
+    }
+
+    let mut joined = lines.join(nl);
+    if had_trailing_nl && !joined.is_empty() {
+        joined.push_str(nl);
+    }
+    joined
+}
+
+fn is_safe_paths_rejection(status_code: u16, body: &str) -> bool {
+    if status_code != 400 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("safe_paths")
+        || lower.contains("not subpath")
+        || lower.contains("home directory")
+}
+
+fn reload_mihomo_configs_with_payload(
+    endpoint: &ClashControlEndpoint,
+    secrets: &[String],
+    runtime_yaml_path: &Path,
+    yaml_content: Option<&str>,
+) -> Result<(), String> {
+    let path_body = serde_json::json!({
         "path": runtime_yaml_path.to_string_lossy().to_string()
     })
     .to_string();
@@ -1419,8 +1556,8 @@ pub fn reload_mihomo_configs(
             "PUT",
             "/configs?force=true",
             &secret,
-            Some(&payload),
-            Duration::from_millis(2200),
+            Some(&path_body),
+            Duration::from_millis(5000),
         ) {
             Ok(resp) if resp.status_code == 200 || resp.status_code == 204 => {
                 return Ok(());
@@ -1428,6 +1565,42 @@ pub fn reload_mihomo_configs(
             Ok(resp) if resp.status_code == 401 || resp.status_code == 403 => {
                 last_err = format!("Mihomo 控制面认证未通过 (HTTP {})", resp.status_code);
                 continue;
+            }
+            Ok(resp) if is_safe_paths_rejection(resp.status_code, &resp.body) => {
+                let raw_yaml_owned;
+                let yaml_str = match yaml_content {
+                    Some(s) => s,
+                    None => {
+                        raw_yaml_owned = fs::read_to_string(runtime_yaml_path).map_err(|e| {
+                            format!(
+                                "Mihomo 启用了 SAFE_PATHS 沙箱且读取配置内容失败: {e}"
+                            )
+                        })?;
+                        &raw_yaml_owned
+                    }
+                };
+                let sanitized = sanitize_yaml_payload_for_endpoint(yaml_str, endpoint);
+                let payload_body = serde_json::json!({
+                    "path": "",
+                    "payload": sanitized
+                })
+                .to_string();
+                let fallback_resp = send_controller_http_request(
+                    endpoint,
+                    "PUT",
+                    "/configs?force=true",
+                    &secret,
+                    Some(&payload_body),
+                    Duration::from_millis(8000),
+                )?;
+                if fallback_resp.status_code == 200 || fallback_resp.status_code == 204 {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "Mihomo 内存 payload 热重载返回 HTTP {}: {}",
+                    fallback_resp.status_code,
+                    fallback_resp.body.trim()
+                ));
             }
             Ok(resp) => {
                 return Err(format!(
