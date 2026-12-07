@@ -640,16 +640,19 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           </button>
           {onOpenSettings && (() => {
             const activeMins = data.preferences?.accountQuotaRefreshMinutes ?? 5;
+            const smartRealtime = data.preferences?.accountQuotaSmartRealtime !== false && activeMins > 0;
             const refreshAll = Boolean(data.preferences?.accountQuotaRefreshAll);
             const inactiveMins = data.preferences?.inactiveAccountQuotaRefreshMinutes ?? 0;
             const fmtShort = (m: number) => (m >= 1440 && m % 1440 === 0 ? `${m / 1440}天` : m >= 60 && m % 60 === 0 ? `${m / 60}h` : `${m}m`);
+            const activeShort = smartRealtime ? '智能实时' : (activeMins > 0 ? `${activeMins}m` : '关');
+            const activeFull = smartRealtime ? `智能准实时(空闲${activeMins}m)` : (activeMins > 0 ? `每 ${activeMins} 分钟` : '已关闭');
             const label = refreshAll
-              ? (activeMins > 0 ? `${activeMins}分钟(全部)` : '已关闭')
+              ? (activeMins > 0 ? `${smartRealtime ? '智能实时' : `${activeMins}分钟`}(全部)` : '已关闭')
               : inactiveMins > 0
-                ? `${activeMins > 0 ? `${activeMins}m` : '关'} / 待命${fmtShort(inactiveMins)}`
-                : (activeMins > 0 ? `${activeMins}分钟` : '已关闭');
+                ? `${activeShort} / 待命${fmtShort(inactiveMins)}`
+                : (smartRealtime ? '智能实时' : (activeMins > 0 ? `${activeMins}分钟` : '已关闭'));
             const standbyDesc = refreshAll
-              ? (activeMins > 0 ? `与激活号同频(${activeMins}分钟)` : '已关闭')
+              ? (activeMins > 0 ? `每 ${activeMins} 分钟常规巡检` : '已关闭')
               : inactiveMins > 0
                 ? `每 ${fmtShort(inactiveMins)}`
                 : '仅 7 天休眠保活';
@@ -657,7 +660,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               <button
                 type="button"
                 className="btn-pill btn-soft btn-sm"
-                title={`激活号：${activeMins > 0 ? `每 ${activeMins} 分钟` : '已关闭'} · 非使用中号：${standbyDesc}（点击前往系统设置调整）`}
+                title={`激活号：${activeFull} · 非使用中号：${standbyDesc}（点击前往系统设置调整）`}
                 onClick={onOpenSettings}
               >
                 ⚙ 自动刷新：{label}

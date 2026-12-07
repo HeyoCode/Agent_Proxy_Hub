@@ -21,6 +21,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::clash_bridge::{
+    apply_clash_gemini_bridge, probe_clash_environment, restore_clash_gemini_bridge,
+    ClashEnvironment, ClashProbeOverrides, GeminiRoutingMode,
+};
 use crate::jsonc::{
     is_empty_json_object, parse_jsonc, try_patch_object_in_place, try_restore_properties_in_place,
     BackupEntry,
@@ -146,6 +150,8 @@ pub struct AppProxyTakeoverService {
     backup_dir: PathBuf,
     launchers_dir: PathBuf,
     is_macos: bool,
+    has_custom_roaming: bool,
+    clash_probe_overrides: Mutex<Option<ClashProbeOverrides>>,
     process_checker: ProcessCheckerFn,
     op_lock: Mutex<()>,
     inspect_cache: Mutex<Option<InspectCache>>,
@@ -159,6 +165,9 @@ impl AppProxyTakeoverService {
         process_checker: Option<ProcessCheckerFn>,
         force_macos: Option<bool>,
     ) -> Self {
+        let has_custom_home = custom_user_home
+            .filter(|p| !p.as_os_str().is_empty())
+            .is_some();
         let user_home = custom_user_home
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
@@ -171,6 +180,8 @@ impl AppProxyTakeoverService {
             .unwrap_or_else(|| {
                 if is_macos {
                     user_home.join("Library").join("Application Support")
+                } else if has_custom_home {
+                    user_home.join("AppData").join("Roaming")
                 } else {
                     dirs::config_dir().unwrap_or_else(|| user_home.join("AppData").join("Roaming"))
                 }
@@ -182,12 +193,18 @@ impl AppProxyTakeoverService {
             .unwrap_or_else(|| {
                 if is_macos {
                     user_home.join("Library").join("Application Support")
+                } else if has_custom_home {
+                    user_home.join("AppData").join("Local")
                 } else {
                     dirs::data_local_dir()
                         .unwrap_or_else(|| user_home.join("AppData").join("Local"))
                 }
             });
 
+        let has_custom_roaming = has_custom_home
+            || custom_app_data_roaming
+                .filter(|p| !p.as_os_str().is_empty())
+                .is_some();
         let hub_dir = user_home.join(".agent-proxy-hub");
         Self {
             user_home,
@@ -196,10 +213,20 @@ impl AppProxyTakeoverService {
             backup_dir: hub_dir.join("takeover-backups"),
             launchers_dir: hub_dir.join("launchers"),
             is_macos,
+            has_custom_roaming,
+            clash_probe_overrides: Mutex::new(None),
             process_checker: process_checker.unwrap_or_else(|| Box::new(default_check_process_running)),
             op_lock: Mutex::new(()),
             inspect_cache: Mutex::new(None),
         }
+    }
+
+    /// 供自动化测试注入隔离的 Clash 控制面/系统代理/TUN 探测状态，防止触碰宿主机真实环境
+    pub fn set_clash_probe_overrides(&self, overrides: Option<ClashProbeOverrides>) {
+        if let Ok(mut guard) = self.clash_probe_overrides.lock() {
+            *guard = overrides;
+        }
+        self.invalidate_cache();
     }
 
     pub fn invalidate_cache(&self) {
@@ -271,6 +298,13 @@ impl AppProxyTakeoverService {
                     self.restore_zed_takeover()
                 }
             }
+            "gemini-desktop" => {
+                if enable {
+                    self.enable_gemini_desktop_takeover(seat)
+                } else {
+                    self.restore_gemini_desktop_takeover(seat)
+                }
+            }
             other => {
                 if let Some(spec) = find_vscode_spec(other) {
                     if enable {
@@ -296,11 +330,37 @@ impl AppProxyTakeoverService {
         }
     }
 
-    /// 若某席位已开启接管，在端口或 NO_PROXY 变更后自动同步接管配置
+    /// 若某席位已开启接管（含端口刚变更但受管配置/备份仍在的场景），自动刷新同步接管配置
     pub fn sync_if_taken_over(&self, seat: &AppSeat) {
         let status = self.inspect_seat(seat);
-        if status.is_taken_over {
+        if status.is_taken_over || self.has_active_managed_takeover(seat) {
             let _ = self.set_takeover(seat, true);
+        }
+    }
+
+    fn has_active_managed_takeover(&self, seat: &AppSeat) -> bool {
+        let lower = seat.id.to_lowercase();
+        match lower.as_str() {
+            "claude" => self.backup_dir.join("claude.backup.json").is_file(),
+            "zed" => self.backup_dir.join("zed.backup.json").is_file(),
+            "agy" | "antigravity" => {
+                self.get_antigravity_proxy_launcher_path().is_file()
+                    || self.backup_dir.join("agy-run-launch.ps1.bak").is_file()
+            }
+            "chatgpt" => self.get_codex_launcher_path().is_file(),
+            "gemini-desktop" => {
+                self.get_generic_launcher_path(&seat.id).is_file()
+                    || self.probe_clash_env().bridged_port.is_some()
+            }
+            other => {
+                if let Some(spec) = find_vscode_spec(other) {
+                    self.backup_dir
+                        .join(format!("{}.backup.json", spec.seat_id))
+                        .is_file()
+                } else {
+                    self.get_generic_launcher_path(&seat.id).is_file()
+                }
+            }
         }
     }
 
@@ -314,11 +374,29 @@ impl AppProxyTakeoverService {
             );
         }
 
+        if seat_lower == "gemini-desktop" {
+            let current_pid = std::process::id();
+            let killed = close_gemini_desktop_processes(current_pid).await;
+            self.invalidate_process_caches();
+            let (ok, msg) = self.launch_with_proxy(seat, None, None, None, true, None);
+            return if ok {
+                if killed > 0 {
+                    (
+                        true,
+                        format!("已关闭 {killed} 个旧 Gemini 窗口进程并重连 :{}：{msg}", seat.local_port),
+                    )
+                } else {
+                    (true, msg)
+                }
+            } else {
+                (false, msg)
+            };
+        }
+
         let proc_names = resolve_process_names(&seat_lower);
         let is_multi_window_ide = find_vscode_spec(&seat_lower).is_some() || seat_lower == "zed";
         let is_claude_desktop = seat_lower == "claude-desktop";
         let is_claude_cli = seat_lower == "claude";
-        let is_gemini_desktop = seat_lower == "gemini-desktop";
         let is_gemini_cli = seat_lower == "gemini-cli";
         let current_pid = std::process::id();
         let mut killed = 0usize;
@@ -373,16 +451,7 @@ impl AppProxyTakeoverService {
             if seat_lower == "chatgpt" && is_bundled_desktop_codex_path(Some(&exe_path)) {
                 continue;
             }
-            // 双向防误杀：gemini-desktop 不误杀 Gemini CLI，gemini-cli 不误杀 Gemini Desktop
-            if is_gemini_desktop
-                && (exe_path.contains("npm")
-                    || exe_path.contains("nodejs")
-                    || exe_path.contains(".gemini")
-                    || exe_path.contains("bun")
-                    || exe_path.contains("pnpm"))
-            {
-                continue;
-            }
+            // 防误杀：gemini-cli 不误杀 Gemini Desktop
             if is_gemini_cli
                 && (exe_path.contains("google\\gemini")
                     || exe_path.contains("google/gemini")
@@ -431,11 +500,25 @@ impl AppProxyTakeoverService {
         };
 
         if self.is_macos {
+            let mac_gemini_app = if base_lower == "gemini-desktop" {
+                let (native_pids, _) = collect_gemini_desktop_pids(std::process::id());
+                if !native_pids.is_empty() || self.resolve_gemini_native_target(seat).is_some() {
+                    "Gemini"
+                } else {
+                    match self.resolve_chromium_host(seat).map(|(_, l)| l) {
+                        Some("Microsoft Edge") => "Microsoft Edge",
+                        Some("Brave") => "Brave Browser",
+                        _ => "Google Chrome",
+                    }
+                }
+            } else {
+                "Gemini"
+            };
             let app_name = match base_lower.as_str() {
                 "agy" | "antigravity" => "Antigravity",
                 "claude-desktop" => "Claude",
                 "chatgpt-desktop" => "ChatGPT",
-                "gemini-desktop" => "Gemini",
+                "gemini-desktop" => mac_gemini_app,
                 "cursor" => "Cursor",
                 "windsurf" => "Windsurf",
                 "kiro" => "Kiro",
@@ -464,7 +547,13 @@ impl AppProxyTakeoverService {
                     format!("{} 为 CLI 终端工具，请直接点击「新开专线终端」", seat.name),
                 );
             }
-            let pids = collect_matching_pids(target_names, &base_lower);
+            let pids = if base_lower == "gemini-desktop" {
+                let (native_pids, container_pids) =
+                    collect_gemini_desktop_pids(std::process::id());
+                native_pids.into_iter().chain(container_pids).collect()
+            } else {
+                collect_matching_pids(target_names, &base_lower)
+            };
             if pids.is_empty() {
                 return (
                     false,
@@ -761,13 +850,24 @@ impl AppProxyTakeoverService {
             return (false, "未找到 Zed 可执行文件，请先安装或指定自定义路径。".to_string());
         }
 
-        if base_lower == "claude-desktop"
-            || base_lower == "chatgpt-desktop"
-            || base_lower == "gemini-desktop"
-        {
+        if base_lower == "gemini-desktop" {
+            return self.launch_gemini_desktop_dual_mode(
+                seat,
+                &proxy_http,
+                &proxy_socks,
+                &no_proxy,
+                &bypass_list,
+                clean_profile,
+                extra_args,
+                working_directory,
+                inject_webrtc_guard,
+                exit_timezone,
+            );
+        }
+
+        if base_lower == "claude-desktop" || base_lower == "chatgpt-desktop" {
             let (label, mac_app) = match base_lower.as_str() {
                 "chatgpt-desktop" => ("ChatGPT Desktop", "ChatGPT"),
-                "gemini-desktop" => ("Gemini Desktop", "Gemini"),
                 _ => ("Claude Desktop", "Claude"),
             };
 
@@ -775,12 +875,9 @@ impl AppProxyTakeoverService {
                 let target = resolve_custom_or_detected(seat, || Some(mac_app.to_string()))
                     .unwrap_or_else(|| mac_app.to_string());
                 let mut cmd = Command::new("open");
-                let is_gemini_desk = base_lower == "gemini-desktop";
-                cmd.args(["-n", "-a", &target, "--args"]);
-                if !is_gemini_desk {
-                    cmd.arg(format!("--proxy-server={proxy_http}"))
-                        .arg(format!("--proxy-bypass-list={bypass_list}"));
-                }
+                cmd.args(["-n", "-a", &target, "--args"])
+                    .arg(format!("--proxy-server={proxy_http}"))
+                    .arg(format!("--proxy-bypass-list={bypass_list}"));
                 if inject_webrtc_guard {
                     cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                 }
@@ -790,13 +887,6 @@ impl AppProxyTakeoverService {
                 append_split_args(&mut cmd, extra_args);
                 apply_proxy_env(&mut cmd, &proxy_http, &proxy_socks, &no_proxy, exit_timezone);
                 return match cmd.spawn() {
-                    Ok(_) if is_gemini_desk => (
-                        true,
-                        format!(
-                            "已启动 {label}（官方客户端禁止 --proxy-server 参数，已改用环境变量 + WebRTC 防护；如需强制独立分流至 :{}，可按进程名 Gemini 指向 127.0.0.1:{}）",
-                            seat.local_port, seat.local_port
-                        ),
-                    ),
                     Ok(_) => (true, format!("已携带 :{} 独立代理参数启动 {label}", seat.local_port)),
                     Err(e) => (false, format!("启动 {label} 失败: {e}")),
                 };
@@ -804,16 +894,12 @@ impl AppProxyTakeoverService {
 
             let detected = resolve_custom_or_detected(seat, || match base_lower.as_str() {
                 "chatgpt-desktop" => self.resolve_chatgpt_desktop_exe(),
-                "gemini-desktop" => self.resolve_gemini_desktop_exe(),
                 _ => self.resolve_claude_desktop_exe(),
             });
             if let Some(exe) = detected {
-                let is_gemini_desk = base_lower == "gemini-desktop";
                 let mut cmd = Command::new(&exe);
-                if !is_gemini_desk {
-                    cmd.arg(format!("--proxy-server={proxy_http}"))
-                        .arg(format!("--proxy-bypass-list={bypass_list}"));
-                }
+                cmd.arg(format!("--proxy-server={proxy_http}"))
+                    .arg(format!("--proxy-bypass-list={bypass_list}"));
                 if inject_webrtc_guard {
                     cmd.arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
                 }
@@ -823,13 +909,6 @@ impl AppProxyTakeoverService {
                 append_split_args(&mut cmd, extra_args);
                 apply_proxy_env(&mut cmd, &proxy_http, &proxy_socks, &no_proxy, exit_timezone);
                 return match cmd.spawn() {
-                    Ok(_) if is_gemini_desk => (
-                        true,
-                        format!(
-                            "已启动 {label}（官方客户端禁止 --proxy-server 参数，已改用环境变量 + WebRTC 防护；如需强制独立分流至 :{}，可按进程名 Gemini.exe 指向 127.0.0.1:{}）",
-                            seat.local_port, seat.local_port
-                        ),
-                    ),
                     Ok(_) => (true, format!("已携带 :{} 独立代理参数启动 {label}", seat.local_port)),
                     Err(e) => (false, format!("启动 {label} 失败: {e}")),
                 };
@@ -1027,6 +1106,7 @@ impl AppProxyTakeoverService {
             "agy" | "antigravity" => self.inspect_antigravity(seat, &expected_proxy),
             "chatgpt" => self.inspect_chatgpt(seat, &expected_proxy),
             "zed" => self.inspect_zed(seat, &expected_proxy),
+            "gemini-desktop" => self.inspect_gemini_desktop(seat, &expected_proxy),
             other => {
                 if let Some(spec) = find_vscode_spec(other) {
                     self.inspect_vscode_ide(seat, &expected_proxy, spec)
@@ -1968,6 +2048,472 @@ impl AppProxyTakeoverService {
         let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
         resolve_gemini_desktop_executable(&self.app_data_local, Path::new(&pf))
     }
+
+    fn resolve_gemini_native_target(&self, seat: &AppSeat) -> Option<String> {
+        if let Some(custom) = seat.custom_executable_path.as_deref() {
+            let trimmed = custom.trim().trim_matches('"');
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                let stem = Path::new(trimmed)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if !is_chromium_host_stem(stem) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        if self.is_macos {
+            let mac_candidates = [
+                PathBuf::from("/Applications/Gemini.app"),
+                self.user_home.join("Applications").join("Gemini.app"),
+            ];
+            for p in mac_candidates {
+                if p.exists() {
+                    return Some(p.to_string_lossy().to_string());
+                }
+            }
+            None
+        } else {
+            self.resolve_gemini_desktop_exe()
+        }
+    }
+
+    fn resolve_chromium_host(&self, seat: &AppSeat) -> Option<(String, &'static str)> {
+        if let Some(custom) = seat.custom_executable_path.as_deref() {
+            let trimmed = custom.trim().trim_matches('"');
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                let stem = Path::new(trimmed)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if is_chromium_host_stem(stem) {
+                    let label = if stem.to_ascii_lowercase().contains("edge") {
+                        "Microsoft Edge"
+                    } else if stem.to_ascii_lowercase().contains("brave") {
+                        "Brave"
+                    } else {
+                        "Google Chrome"
+                    };
+                    return Some((trimmed.to_string(), label));
+                }
+            }
+        }
+        if self.is_macos {
+            resolve_chromium_app_host_executable(
+                &self.user_home.join("Applications"),
+                Path::new("/Applications"),
+                Path::new("/Applications"),
+                true,
+            )
+        } else {
+            let pf =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+            let pf86 = std::env::var("ProgramFiles(x86)")
+                .unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+            resolve_chromium_app_host_executable(
+                &self.app_data_local,
+                Path::new(&pf),
+                Path::new(&pf86),
+                false,
+            )
+        }
+    }
+
+    fn get_gemini_container_default_profile_dir(&self) -> PathBuf {
+        self.user_home
+            .join(".agent-proxy-hub")
+            .join("profiles")
+            .join("gemini-desktop")
+            .join("default")
+    }
+
+    fn current_clash_probe_overrides(&self) -> ClashProbeOverrides {
+        let explicit = self
+            .clash_probe_overrides
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        match explicit {
+            Some(ov) => ov,
+            None => ClashProbeOverrides {
+                // 测试自定义 app_data_roaming 时默认关闭宿主机命名管道枚举，100% 隔离真机环境
+                disable_os_pipe_enumeration: self.has_custom_roaming,
+                ..ClashProbeOverrides::default()
+            },
+        }
+    }
+
+    fn probe_clash_env(&self) -> ClashEnvironment {
+        let ov = self.current_clash_probe_overrides();
+        probe_clash_environment(&self.user_home, &self.app_data_roaming, self.is_macos, Some(&ov))
+    }
+
+    fn inspect_gemini_desktop(&self, seat: &AppSeat, expected_proxy: &str) -> SeatTakeoverStatus {
+        let proc_tokens = resolve_running_check_tokens("gemini-desktop");
+        let running = (self.process_checker)(proc_tokens);
+        let clash_env = self.probe_clash_env();
+        let native_target = self.resolve_gemini_native_target(seat);
+        let chromium_host = self.resolve_chromium_host(seat);
+        let launcher_path = self.get_generic_launcher_path(&seat.id);
+        let launcher_matched = fs::read_to_string(&launcher_path)
+            .map(|c| c.to_ascii_lowercase().contains(&expected_proxy.to_ascii_lowercase()))
+            .unwrap_or(false);
+
+        let use_mode_a = clash_env.recommended_mode == GeminiRoutingMode::ClashNativeBridge
+            && native_target.is_some();
+
+        if use_mode_a {
+            let client_label = clash_env
+                .client_name
+                .as_deref()
+                .unwrap_or("Clash / Mihomo");
+            let taken_over = clash_env.bridged_port == Some(seat.local_port);
+            let target_path = clash_env
+                .paths
+                .as_ref()
+                .map(|p| p.runtime_yaml_path.to_string_lossy().to_string())
+                .or_else(|| Some(launcher_path.to_string_lossy().to_string()));
+            let hint = if taken_over {
+                format!(
+                    "{}；已注入 APH-Gemini-Desktop -> 127.0.0.1:{}（含防环路直连守卫），原版客户端流量直通本席位专线。",
+                    clash_env.summary_reason, seat.local_port
+                )
+            } else {
+                format!(
+                    "{}；点击「一键接管」或「专线启动」将自动无损热桥接至 :{} 并拉起原版 Gemini。",
+                    clash_env.summary_reason, seat.local_port
+                )
+            };
+            SeatTakeoverStatus {
+                seat_id: seat.id.clone(),
+                is_process_running: running,
+                supports_config_takeover: true,
+                is_taken_over: taken_over,
+                mode_summary: format!("智能双模 · 模式 A（{client_label} 进程热桥接 · 原版客户端）"),
+                target_path,
+                launch_executable: native_target,
+                status_hint: hint,
+            }
+        } else {
+            let host_label = chromium_host
+                .as_ref()
+                .map(|(_, l)| *l)
+                .unwrap_or("Chromium");
+            let reason_prefix = if clash_env.recommended_mode == GeminiRoutingMode::ClashNativeBridge
+                && native_target.is_none()
+            {
+                "未检测到本机官方 Gemini 客户端安装目录，自动采用独立桌面容器模式".to_string()
+            } else {
+                clash_env.summary_reason
+            };
+            let hint = if launcher_matched {
+                format!(
+                    "{reason_prefix}；已就绪 {host_label} 独立桌面容器 ({expected_proxy})，免开全局代理直连专线且独立持久保存登录态。"
+                )
+            } else {
+                format!(
+                    "{reason_prefix}；点击「一键接管」或「专线启动」即以无框桌面容器直连 {expected_proxy}（不影响日常浏览器）。"
+                )
+            };
+            SeatTakeoverStatus {
+                seat_id: seat.id.clone(),
+                is_process_running: running,
+                supports_config_takeover: true,
+                is_taken_over: launcher_matched,
+                mode_summary: format!("智能双模 · 模式 B（{host_label} 独立桌面容器直连 · 免 Clash）"),
+                target_path: Some(launcher_path.to_string_lossy().to_string()),
+                launch_executable: chromium_host
+                    .map(|(p, _)| p)
+                    .or(native_target)
+                    .or_else(|| Some(launcher_path.to_string_lossy().to_string())),
+                status_hint: hint,
+            }
+        }
+    }
+
+    fn write_gemini_container_launcher_script(&self, seat: &AppSeat) -> Result<PathBuf, String> {
+        fs::create_dir_all(&self.launchers_dir).map_err(|e| e.to_string())?;
+        let profile_dir = self.get_gemini_container_default_profile_dir();
+        fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+
+        let path = self.get_generic_launcher_path(&seat.id);
+        let http = format!("http://127.0.0.1:{}", seat.local_port);
+        let socks = format!("socks5h://127.0.0.1:{}", seat.local_port);
+        let no_proxy = build_effective_no_proxy(seat, self.is_macos);
+        let bypass = build_chromium_bypass_list(&no_proxy);
+        let container_args =
+            build_gemini_chromium_container_args(&profile_dir, &http, &bypass, true);
+
+        if self.is_macos {
+            let host_exe = self
+                .resolve_chromium_host(seat)
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| {
+                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string()
+                });
+            let quoted_args: Vec<String> = container_args
+                .iter()
+                .map(|a| format!("\"{}\"", escape_bash_double(a)))
+                .collect();
+            let body = format!(
+                "#!/usr/bin/env bash\n# Agent Proxy Hub — Gemini Desktop 独立桌面容器直连启动器（免全局代理，原版 Gemini 严禁传 --proxy-server）\nexport HTTPS_PROXY=\"{}\"\nexport HTTP_PROXY=\"{}\"\nexport ALL_PROXY=\"{}\"\nexport NO_PROXY=\"{}\"\nexec \"{}\" {}\n",
+                escape_bash_double(&http),
+                escape_bash_double(&http),
+                escape_bash_double(&socks),
+                escape_bash_double(&no_proxy),
+                escape_bash_double(&host_exe),
+                quoted_args.join(" ")
+            );
+            fs::write(&path, body).map_err(|e| e.to_string())?;
+            ensure_unix_executable(&path);
+        } else {
+            let host_exe = self
+                .resolve_chromium_host(seat)
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| {
+                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string()
+                });
+            let ps_args: Vec<String> = container_args
+                .iter()
+                .map(|a| format!("'{}'", escape_pwsh_single(a)))
+                .collect();
+            let body = format!(
+                "# Agent Proxy Hub — Gemini Desktop 独立桌面容器直连启动器（免系统代理/Clash，绝不篡改原版 Gemini.exe）\r\n$env:HTTPS_PROXY='{}'\r\n$env:HTTP_PROXY='{}'\r\n$env:ALL_PROXY='{}'\r\n$env:NO_PROXY='{}'\r\n$hostExe = '{}'\r\nif (Test-Path $hostExe) {{\r\n  Start-Process -FilePath $hostExe -ArgumentList {}\r\n}} else {{\r\n  Write-Host '未在默认路径找到 Chrome / Edge 浏览器宿主' -ForegroundColor Yellow\r\n}}\r\n",
+                escape_pwsh_single(&http),
+                escape_pwsh_single(&http),
+                escape_pwsh_single(&socks),
+                escape_pwsh_single(&no_proxy),
+                escape_pwsh_single(&host_exe),
+                ps_args.join(",")
+            );
+            write_utf8_bom(&path, &body).map_err(|e| e.to_string())?;
+        }
+        Ok(path)
+    }
+
+    fn enable_gemini_desktop_takeover(&self, seat: &AppSeat) -> Result<String, String> {
+        self.write_gemini_container_launcher_script(seat)?;
+        let clash_env = self.probe_clash_env();
+        let native_target = self.resolve_gemini_native_target(seat);
+
+        if clash_env.recommended_mode == GeminiRoutingMode::ClashNativeBridge
+            && native_target.is_some()
+        {
+            let outcome = apply_clash_gemini_bridge(
+                &clash_env,
+                &self.backup_dir,
+                seat.local_port,
+                self.is_macos,
+            )?;
+            return Ok(outcome.message);
+        }
+
+        // 若此前曾在 Clash 中写入过旧端口的受控块，顺带同步更新端口以防后续用户开启 Clash 时端口不一致
+        if clash_env.bridged_port.is_some() && clash_env.bridged_port != Some(seat.local_port) {
+            let _ = apply_clash_gemini_bridge(
+                &clash_env,
+                &self.backup_dir,
+                seat.local_port,
+                self.is_macos,
+            );
+        }
+
+        let host_label = self
+            .resolve_chromium_host(seat)
+            .map(|(_, l)| l)
+            .unwrap_or("Chromium");
+        Ok(format!(
+            "已启用 Gemini Desktop 独立桌面容器直连模式（{host_label} -> 127.0.0.1:{}，免开系统代理与 Clash 即可直通专线）",
+            seat.local_port
+        ))
+    }
+
+    fn restore_gemini_desktop_takeover(&self, seat: &AppSeat) -> Result<String, String> {
+        let _ = fs::remove_file(self.get_generic_launcher_path(&seat.id));
+        let ov = self.current_clash_probe_overrides();
+        let clash_res = restore_clash_gemini_bridge(
+            &self.user_home,
+            &self.app_data_roaming,
+            &self.backup_dir,
+            self.is_macos,
+            Some(&ov),
+        )?;
+        if clash_res.changed_files {
+            Ok(format!("{}，并清理了独立容器启动脚本", clash_res.message))
+        } else {
+            Ok("已还原 Gemini Desktop 默认状态并移除托管启动器".to_string())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemini_desktop_dual_mode(
+        &self,
+        seat: &AppSeat,
+        proxy_http: &str,
+        proxy_socks: &str,
+        no_proxy: &str,
+        bypass_list: &str,
+        clean_profile: Option<&str>,
+        extra_args: Option<&str>,
+        working_directory: Option<&str>,
+        inject_webrtc_guard: bool,
+        exit_timezone: Option<&str>,
+    ) -> (bool, String) {
+        let mut fallback_notice: Option<String> = None;
+
+        // 仅在非多开隔离实例时评估模式 A（Clash 进程级无损热桥接 + 原版官方客户端）
+        if clean_profile.is_none() {
+            let clash_env = self.probe_clash_env();
+            if clash_env.recommended_mode == GeminiRoutingMode::ClashNativeBridge {
+                if let Some(native_target) = self.resolve_gemini_native_target(seat) {
+                    let bridge_ready = if clash_env.bridged_port == Some(seat.local_port) {
+                        Ok(())
+                    } else {
+                        apply_clash_gemini_bridge(
+                            &clash_env,
+                            &self.backup_dir,
+                            seat.local_port,
+                            self.is_macos,
+                        )
+                        .map(|_| ())
+                    };
+
+                    match bridge_ready {
+                        Ok(()) => {
+                            self.invalidate_process_caches();
+                            let spawn_res = if self.is_macos {
+                                let mut cmd = Command::new("open");
+                                cmd.args(["-n", "-a", &native_target, "--args"]);
+                                if inject_webrtc_guard {
+                                    cmd.arg(
+                                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                                    );
+                                }
+                                append_split_args(&mut cmd, extra_args);
+                                apply_proxy_env(
+                                    &mut cmd,
+                                    proxy_http,
+                                    proxy_socks,
+                                    no_proxy,
+                                    exit_timezone,
+                                );
+                                cmd.spawn()
+                            } else {
+                                let mut cmd = Command::new(&native_target);
+                                if let Some(wd) = working_directory.filter(|d| Path::new(d).is_dir())
+                                {
+                                    cmd.current_dir(wd);
+                                }
+                                if inject_webrtc_guard {
+                                    cmd.arg(
+                                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                                    );
+                                }
+                                append_split_args(&mut cmd, extra_args);
+                                apply_proxy_env(
+                                    &mut cmd,
+                                    proxy_http,
+                                    proxy_socks,
+                                    no_proxy,
+                                    exit_timezone,
+                                );
+                                cmd.spawn()
+                            };
+
+                            match spawn_res {
+                                Ok(_) => {
+                                    let client_label = clash_env
+                                        .client_name
+                                        .as_deref()
+                                        .unwrap_or("Clash");
+                                    return (
+                                        true,
+                                        format!(
+                                            "已通过 {client_label} 进程级热桥接 (127.0.0.1:{}) 拉起原版 Gemini Desktop",
+                                            seat.local_port
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    fallback_notice = Some(format!(
+                                        "原版 Gemini 启动失败 ({e})，已自动切换独立桌面容器"
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            fallback_notice = Some(format!(
+                                "Clash 热桥接未就绪 ({e})，已自动降级为独立桌面容器直连"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 模式 B：Chromium 独立桌面容器直连（免系统代理/Clash，或用于多开隔离实例）
+        let target_profile_dir = match clean_profile {
+            Some(pd) => PathBuf::from(pd),
+            None => {
+                let _ = self.write_gemini_container_launcher_script(seat);
+                self.get_gemini_container_default_profile_dir()
+            }
+        };
+        if let Err(e) = fs::create_dir_all(&target_profile_dir) {
+            return (
+                false,
+                format!("创建 Gemini 独立桌面容器数据目录失败: {e}"),
+            );
+        }
+
+        let Some((host_exe, host_label)) = self.resolve_chromium_host(seat) else {
+            return (
+                false,
+                "未检测到本机 Chrome / Edge / Brave 浏览器宿主；可在「应用接管 & CLI」指定浏览器可执行路径，或开启 Clash 系统代理/TUN 使用原版客户端。"
+                    .to_string(),
+            );
+        };
+
+        let container_args = build_gemini_chromium_container_args(
+            &target_profile_dir,
+            proxy_http,
+            bypass_list,
+            inject_webrtc_guard,
+        );
+        let mut cmd = Command::new(&host_exe);
+        if let Some(wd) = working_directory.filter(|d| Path::new(d).is_dir()) {
+            cmd.current_dir(wd);
+        }
+        cmd.args(&container_args);
+        append_split_args(&mut cmd, extra_args);
+        apply_proxy_env(&mut cmd, proxy_http, proxy_socks, no_proxy, exit_timezone);
+
+        self.invalidate_process_caches();
+        match cmd.spawn() {
+            Ok(_) => {
+                let suffix = if clean_profile.is_some() {
+                    "（多开账号独立隔离实例）"
+                } else {
+                    "（免全局代理，独立保存登录态）"
+                };
+                let msg = match fallback_notice {
+                    Some(prefix) => format!(
+                        "{prefix}：已通过 {host_label} 直连 :{} 启动 Gemini Desktop{suffix}",
+                        seat.local_port
+                    ),
+                    None => format!(
+                        "已通过 {host_label} 独立桌面容器直连 :{} 启动 Gemini Desktop{suffix}",
+                        seat.local_port
+                    ),
+                };
+                (true, msg)
+            }
+            Err(e) => (
+                false,
+                format!("启动 Gemini Desktop 独立桌面容器 ({host_label}) 失败: {e}"),
+            ),
+        }
+    }
 }
 
 fn parse_app_version_dir(name: &str) -> Option<Vec<u64>> {
@@ -1983,6 +2529,193 @@ fn parse_app_version_dir(name: &str) -> Option<Vec<u64>> {
     } else {
         Some(parts)
     }
+}
+
+/// 按跨平台优先级探测可用作独立桌面容器（`--app` 模式）的 Chromium 内核浏览器：
+/// `Google Chrome` > `Microsoft Edge` > `Brave`。
+pub fn resolve_chromium_app_host_executable(
+    app_data_local: &Path,
+    program_files: &Path,
+    program_files_x86: &Path,
+    is_macos: bool,
+) -> Option<(String, &'static str)> {
+    if is_macos {
+        let mac_candidates: [(PathBuf, &'static str); 6] = [
+            (
+                program_files
+                    .join("Google Chrome.app")
+                    .join("Contents/MacOS/Google Chrome"),
+                "Google Chrome",
+            ),
+            (
+                app_data_local
+                    .join("Google Chrome.app")
+                    .join("Contents/MacOS/Google Chrome"),
+                "Google Chrome",
+            ),
+            (
+                program_files
+                    .join("Microsoft Edge.app")
+                    .join("Contents/MacOS/Microsoft Edge"),
+                "Microsoft Edge",
+            ),
+            (
+                app_data_local
+                    .join("Microsoft Edge.app")
+                    .join("Contents/MacOS/Microsoft Edge"),
+                "Microsoft Edge",
+            ),
+            (
+                program_files
+                    .join("Brave Browser.app")
+                    .join("Contents/MacOS/Brave Browser"),
+                "Brave",
+            ),
+            (
+                app_data_local
+                    .join("Brave Browser.app")
+                    .join("Contents/MacOS/Brave Browser"),
+                "Brave",
+            ),
+        ];
+        for (path, label) in mac_candidates {
+            if path.is_file() {
+                return Some((path.to_string_lossy().to_string(), label));
+            }
+        }
+        return None;
+    }
+
+    let win_candidates: [(PathBuf, &'static str); 9] = [
+        (
+            program_files
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe"),
+            "Google Chrome",
+        ),
+        (
+            program_files_x86
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe"),
+            "Google Chrome",
+        ),
+        (
+            app_data_local
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe"),
+            "Google Chrome",
+        ),
+        (
+            program_files_x86
+                .join("Microsoft")
+                .join("Edge")
+                .join("Application")
+                .join("msedge.exe"),
+            "Microsoft Edge",
+        ),
+        (
+            program_files
+                .join("Microsoft")
+                .join("Edge")
+                .join("Application")
+                .join("msedge.exe"),
+            "Microsoft Edge",
+        ),
+        (
+            app_data_local
+                .join("Microsoft")
+                .join("Edge")
+                .join("Application")
+                .join("msedge.exe"),
+            "Microsoft Edge",
+        ),
+        (
+            app_data_local
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("Application")
+                .join("brave.exe"),
+            "Brave",
+        ),
+        (
+            program_files
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("Application")
+                .join("brave.exe"),
+            "Brave",
+        ),
+        (
+            program_files_x86
+                .join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("Application")
+                .join("brave.exe"),
+            "Brave",
+        ),
+    ];
+
+    for (path, label) in win_candidates {
+        if path.is_file() {
+            return Some((path.to_string_lossy().to_string(), label));
+        }
+    }
+    None
+}
+
+/// 构造 Gemini Desktop 独立桌面容器启动参数（强制独立 `user-data-dir` 与独立网络栈代理端口）
+pub fn build_gemini_chromium_container_args(
+    profile_dir: &Path,
+    proxy_http: &str,
+    bypass_list: &str,
+    inject_webrtc_guard: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "--app=https://gemini.google.com".to_string(),
+        format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+        format!("--proxy-server={proxy_http}"),
+        format!("--proxy-bypass-list={bypass_list}"),
+    ];
+    if inject_webrtc_guard {
+        args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+    }
+    args.push("--no-first-run".to_string());
+    args.push("--no-default-browser-check".to_string());
+    args
+}
+
+/// 严格判断浏览器进程命令行是否为 APH 专属隔离的 Gemini Desktop 顶层容器主进程（绝不误匹配日常浏览器或 `--type=` 子进程）
+pub fn is_gemini_chromium_container_cmdline(cmd_parts: &[String]) -> bool {
+    if cmd_parts.is_empty() {
+        return false;
+    }
+    let joined = cmd_parts.join(" ").replace('\\', "/").to_ascii_lowercase();
+    if joined.contains("--type=") {
+        return false;
+    }
+    let has_isolated_gemini_profile =
+        joined.contains("--user-data-dir=") && joined.contains("profiles/gemini-desktop");
+    let has_explicit_app_container =
+        joined.contains("--app=https://gemini.google.com") && joined.contains("--user-data-dir=");
+    has_isolated_gemini_profile || has_explicit_app_container
+}
+
+fn is_chromium_host_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "chrome"
+            | "msedge"
+            | "brave"
+            | "google chrome"
+            | "microsoft edge"
+            | "brave browser"
+    )
 }
 
 /// 按优先级探测 Windows Google Gemini 桌面客户端可执行路径：
@@ -2289,7 +3022,11 @@ fn is_gemini_desktop_exe_path(exe_path: Option<&str>) -> bool {
 
 fn resolve_running_check_tokens(seat_lower: &str) -> &'static [&'static str] {
     match seat_lower {
-        "gemini-desktop" => &["gemini-desktop-app", "geminiapplauncher"],
+        "gemini-desktop" => &[
+            "gemini-desktop-app",
+            "geminiapplauncher",
+            "gemini-desktop-container",
+        ],
         "gemini-cli" => &["gemini-cli-proc"],
         _ => resolve_process_names(seat_lower),
     }
@@ -2439,6 +3176,7 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
                 );
                 let mut codex_pids = Vec::new();
                 let mut gemini_pids = Vec::new();
+                let mut browser_pids = Vec::new();
                 for (pid, proc_info) in sys.processes() {
                     let raw_name = proc_info.name().to_string_lossy();
                     let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
@@ -2452,6 +3190,9 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
                     if stem.eq_ignore_ascii_case("gemini") {
                         gemini_pids.push(*pid);
                         continue;
+                    }
+                    if is_chromium_host_stem(stem) {
+                        browser_pids.push(*pid);
                     }
                     fresh.insert(stem.to_lowercase());
                 }
@@ -2490,6 +3231,26 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
                         }
                     }
                 }
+                if !browser_pids.is_empty() {
+                    sys.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&browser_pids),
+                        false,
+                        ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+                    );
+                    for pid in browser_pids {
+                        if let Some(proc_info) = sys.process(pid) {
+                            let cmd_vec: Vec<String> = proc_info
+                                .cmd()
+                                .iter()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .collect();
+                            if is_gemini_chromium_container_cmdline(&cmd_vec) {
+                                fresh.insert("gemini-desktop-container".to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             guard.0 = Instant::now();
             guard.1 = fresh;
@@ -2500,6 +3261,136 @@ fn default_check_process_running(process_names: &[&str]) -> bool {
     process_names
         .iter()
         .any(|name| snapshot.contains(&name.to_lowercase()))
+}
+
+/// 收集当前正在运行的原版 Gemini Desktop 客户端 PID 与专属隔离 Chromium 容器顶层主进程 PID
+fn collect_gemini_desktop_pids(my_pid: u32) -> (HashSet<u32>, HashSet<u32>) {
+    let mut native_pids = HashSet::new();
+    let mut container_pids = HashSet::new();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+
+    let mut gemini_candidates = Vec::new();
+    let mut browser_candidates = Vec::new();
+    for (pid, proc_info) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == my_pid {
+            continue;
+        }
+        let raw_name = proc_info.name().to_string_lossy();
+        let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
+        if stem.eq_ignore_ascii_case("gemini") || stem.eq_ignore_ascii_case("geminiapplauncher") {
+            gemini_candidates.push(*pid);
+        } else if is_chromium_host_stem(stem) {
+            browser_candidates.push(*pid);
+        }
+    }
+
+    if !gemini_candidates.is_empty() {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&gemini_candidates),
+            false,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        for pid in gemini_candidates {
+            if let Some(proc_info) = sys.process(pid) {
+                let raw_name = proc_info.name().to_string_lossy();
+                let stem = raw_name.strip_suffix(".exe").unwrap_or(&raw_name);
+                let exe_str = proc_info
+                    .exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let exe_lower = exe_str.to_ascii_lowercase();
+                if exe_lower.contains("npm")
+                    || exe_lower.contains("nodejs")
+                    || exe_lower.contains(".gemini")
+                    || exe_lower.contains("bun")
+                    || exe_lower.contains("pnpm")
+                {
+                    continue;
+                }
+                if stem.eq_ignore_ascii_case("geminiapplauncher")
+                    || is_gemini_desktop_exe_path(Some(&exe_str))
+                {
+                    native_pids.insert(pid.as_u32());
+                }
+            }
+        }
+    }
+
+    if !browser_candidates.is_empty() {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&browser_candidates),
+            false,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+        for pid in browser_candidates {
+            if let Some(proc_info) = sys.process(pid) {
+                let cmd_vec: Vec<String> = proc_info
+                    .cmd()
+                    .iter()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .collect();
+                if is_gemini_chromium_container_cmdline(&cmd_vec) {
+                    container_pids.insert(pid.as_u32());
+                }
+            }
+        }
+    }
+
+    (native_pids, container_pids)
+}
+
+async fn close_gemini_desktop_processes(my_pid: u32) -> usize {
+    let (native_pids, container_pids) = collect_gemini_desktop_pids(my_pid);
+    let all_initial: HashSet<u32> = native_pids
+        .iter()
+        .chain(container_pids.iter())
+        .copied()
+        .collect();
+    if all_initial.is_empty() {
+        return 0;
+    }
+
+    #[cfg(windows)]
+    {
+        post_wm_close_for_pids(&all_initial);
+    }
+
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let (rem_n, rem_c) = collect_gemini_desktop_pids(my_pid);
+        if rem_n.is_empty() && rem_c.is_empty() {
+            return all_initial.len();
+        }
+    }
+
+    let (rem_n, rem_c) = collect_gemini_desktop_pids(my_pid);
+    let remaining: HashSet<u32> = rem_n.into_iter().chain(rem_c).collect();
+    if !remaining.is_empty() {
+        let mut sys = System::new();
+        let pid_objs: Vec<sysinfo::Pid> = remaining
+            .iter()
+            .map(|&p| sysinfo::Pid::from_u32(p))
+            .collect();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pid_objs),
+            false,
+            ProcessRefreshKind::nothing(),
+        );
+        for pid in pid_objs {
+            if let Some(proc_info) = sys.process(pid) {
+                let _ = proc_info.kill();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    all_initial.len()
 }
 
 fn collect_antigravity_pids_and_dirs(my_pid: u32) -> (HashSet<u32>, Vec<String>) {

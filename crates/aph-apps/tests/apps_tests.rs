@@ -185,11 +185,11 @@ fn desktop_codex_filtering_and_wt_encoded_command() {
     let found_gem_fallback = resolve_gemini_desktop_executable(&dir.path().join("local"), &dir.path().join("pf"));
     assert_eq!(found_gem_fallback.as_deref(), Some(gem_stub.to_string_lossy().as_ref()));
 
-    // 验证 Gemini Desktop 接管脚本绝不包含官方禁止的 --proxy-server 参数，且保留独立代理环境变量
+    // 验证纯直连态下 Gemini Desktop 自动采用模式 B（独立桌面容器直连 :17913，绝不给原版 Gemini.exe 传 --proxy-server）
     let hub_dir = dir.path().join("hub");
     let svc_gem = AppProxyTakeoverService::new(
         Some(dir.path()),
-        Some(&dir.path().join("local")),
+        Some(&dir.path().join("roaming_empty")),
         Some(&hub_dir),
         Some(Box::new(|_| false)),
         Some(false),
@@ -197,15 +197,18 @@ fn desktop_codex_filtering_and_wt_encoded_command() {
     let seats_gem = create_default_seats();
     let gem_seat = seats_gem.iter().find(|s| s.id == "gemini-desktop").unwrap();
     let (ok, _, status) = svc_gem.set_takeover(gem_seat, true);
-    assert!(ok);
+    assert!(ok && status.is_taken_over);
+    assert!(status.mode_summary.contains("模式 B"));
     let script_path = status.target_path.expect("gemini launcher target_path");
     let script_body = fs::read_to_string(&script_path).expect("gemini launcher script");
-    assert!(script_body.contains("http://127.0.0.1:17913"));
+    assert!(script_body.contains("--app=https://gemini.google.com"));
+    assert!(script_body.contains("profiles\\gemini-desktop\\default") || script_body.contains("profiles/gemini-desktop/default"));
+    assert!(script_body.contains("--proxy-server=http://127.0.0.1:17913"));
     assert!(
         script_body
             .lines()
             .filter(|l| !l.trim_start_matches('\u{feff}').trim_start().starts_with('#'))
-            .all(|l| !l.contains("--proxy-server"))
+            .all(|l| !l.contains("Gemini.exe"))
     );
 }
 
@@ -263,4 +266,337 @@ fn instance_manager_path_guard_and_safe_trash_delete() {
     assert!(msg.contains("回收区"));
     assert!(!valid_inst_dir.exists());
     assert!(hub_dir.join("trash").exists());
+}
+
+
+#[test]
+fn clash_bridge_script_and_yaml_idempotent_patch_and_byte_exact_restore() {
+    // 1. Clash Verge Script.js 幂等注入、端口动态更新与字节级干净还原
+    let orig_js = "// Define main function (script entry)\r\n\r\nfunction main(config, profileName) {\r\n  // keep user logic\r\n  return config;\r\n}\r\n";
+    let js_p1 = patch_clash_script_js(orig_js, 17913, false);
+    assert!(js_p1.contains(SCRIPT_BLOCK_START));
+    assert!(js_p1.contains("APH-Gemini-Desktop"));
+    assert!(js_p1.contains("PROCESS-NAME,AgentProxyHub.exe,DIRECT"));
+    assert!(js_p1.contains("PROCESS-NAME,sing-box.exe,DIRECT"));
+    assert!(js_p1.contains("PROCESS-NAME,Gemini.exe,APH-Gemini-Desktop"));
+    assert!(js_p1.contains("PROCESS-NAME,GeminiAppLauncher.exe,APH-Gemini-Desktop"));
+    assert_eq!(extract_bridged_port_from_script_js(&js_p1), Some(17913));
+
+    // 重复注入完全幂等
+    let js_p1_again = patch_clash_script_js(&js_p1, 17913, false);
+    assert_eq!(js_p1_again, js_p1);
+    assert_eq!(js_p1_again.matches(SCRIPT_BLOCK_START).count(), 1);
+
+    // 端口变更后自动平滑刷新
+    let js_p2 = patch_clash_script_js(&js_p1_again, 17988, false);
+    assert_eq!(extract_bridged_port_from_script_js(&js_p2), Some(17988));
+    assert!(!js_p2.contains("17913"));
+
+    // 一键剥离后字节级等于原始 Script.js
+    let js_restored = strip_clash_script_js(&js_p2);
+    assert_eq!(js_restored, orig_js);
+
+    // 2. Clash Verge Rev 0-缩进运行时 YAML 幂等注入、防环路置顶与字节级还原
+    let orig_yaml_zero_indent = "mixed-port: 7897\nsocks-port: 7890\n# 用户头部注释保留\nproxies:\n- name: 🇯🇵 日本家宽\n  type: ss\n  server: 198.51.100.8\n  port: 8388\nrules:\n- DOMAIN-SUFFIX,github.com,Proxy\n- MATCH,Proxy\n";
+    let y1 = patch_clash_runtime_yaml(orig_yaml_zero_indent, 17913, false);
+    assert_eq!(extract_bridged_port_from_yaml(&y1), Some(17913));
+    // 验证防环路规则与 Gemini 规则必须位于原有 DOMAIN-SUFFIX / MATCH 之前
+    let pos_aph_direct = y1.find("- PROCESS-NAME,AgentProxyHub.exe,DIRECT").unwrap();
+    let pos_sing_direct = y1.find("- PROCESS-NAME,sing-box.exe,DIRECT").unwrap();
+    let pos_gemini = y1.find("- PROCESS-NAME,Gemini.exe,APH-Gemini-Desktop").unwrap();
+    let pos_orig_rule = y1.find("- DOMAIN-SUFFIX,github.com,Proxy").unwrap();
+    assert!(pos_aph_direct < pos_gemini && pos_sing_direct < pos_gemini);
+    assert!(pos_gemini < pos_orig_rule);
+
+    // 多次重复注入与改端口后字节级还原
+    let y1_idem = patch_clash_runtime_yaml(&y1, 17913, false);
+    assert_eq!(y1_idem, y1);
+    let y2 = patch_clash_runtime_yaml(&y1_idem, 17955, false);
+    assert_eq!(extract_bridged_port_from_yaml(&y2), Some(17955));
+    assert_eq!(strip_clash_runtime_yaml(&y2), orig_yaml_zero_indent);
+
+    // 3. 兼容 2-空格缩进列表与空数组 proxies: [] / rules: []
+    let orig_yaml_indented = "mixed-port: 7890\r\nproxies:\r\n  - name: NodeA\r\nrules:\r\n  - MATCH,DIRECT\r\n";
+    let yi = patch_clash_runtime_yaml(orig_yaml_indented, 17913, true);
+    assert!(yi.contains("  - PROCESS-NAME,AgentProxyHub,DIRECT\r\n"));
+    assert!(yi.contains("  - PROCESS-NAME,Gemini,APH-Gemini-Desktop\r\n"));
+    assert_eq!(strip_clash_runtime_yaml(&yi), orig_yaml_indented);
+
+    let orig_yaml_empty = "mixed-port: 7897\nproxies: []\nrules: []\n";
+    let ye = patch_clash_runtime_yaml(orig_yaml_empty, 17913, false);
+    assert_eq!(extract_bridged_port_from_yaml(&ye), Some(17913));
+    assert_eq!(strip_clash_runtime_yaml(&ye), orig_yaml_empty);
+
+    // 4. 系统代理端口解析（Windows 注册表多协议串 & macOS scutil 输出）
+    assert_eq!(
+        parse_windows_proxy_server_ports("127.0.0.1:7897"),
+        vec![7897]
+    );
+    assert_eq!(
+        parse_windows_proxy_server_ports(
+            "http=127.0.0.1:7897;https=localhost:7897;socks=127.0.0.1:7890;ftp=192.168.1.2:8080"
+        ),
+        vec![7897, 7890]
+    );
+    let scutil_sample = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPProxy : 127.0.0.1\n  SOCKSEnable : 1\n  SOCKSPort : 7890\n  SOCKSProxy : 127.0.0.1\n}\n";
+    let mac_proxy = parse_macos_scutil_proxy(scutil_sample);
+    assert!(mac_proxy.enabled);
+    assert_eq!(mac_proxy.local_ports, vec![7897, 7890]);
+}
+
+#[test]
+fn chromium_host_priority_and_isolated_container_cmdline_guard() {
+    let dir = TempDir::new().unwrap();
+    let local = dir.path().join("local");
+    let pf = dir.path().join("pf");
+    let pf86 = dir.path().join("pf86");
+
+    let chrome = pf
+        .join("Google")
+        .join("Chrome")
+        .join("Application")
+        .join("chrome.exe");
+    let edge = pf86
+        .join("Microsoft")
+        .join("Edge")
+        .join("Application")
+        .join("msedge.exe");
+    let brave = local
+        .join("BraveSoftware")
+        .join("Brave-Browser")
+        .join("Application")
+        .join("brave.exe");
+    for p in [&chrome, &edge, &brave] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"").unwrap();
+    }
+
+    // 优先级校验：Google Chrome > Microsoft Edge > Brave
+    let (_, l1) = resolve_chromium_app_host_executable(&local, &pf, &pf86, false).unwrap();
+    assert_eq!(l1, "Google Chrome");
+    fs::remove_file(&chrome).unwrap();
+    let (_, l2) = resolve_chromium_app_host_executable(&local, &pf, &pf86, false).unwrap();
+    assert_eq!(l2, "Microsoft Edge");
+    fs::remove_file(&edge).unwrap();
+    let (_, l3) = resolve_chromium_app_host_executable(&local, &pf, &pf86, false).unwrap();
+    assert_eq!(l3, "Brave");
+
+    // 隔离容器命令行校验：绝不误伤用户日常浏览器或 --type=renderer 子进程
+    assert!(!is_gemini_chromium_container_cmdline(&[
+        "chrome.exe".into(),
+        "https://gemini.google.com".into(),
+    ]));
+    assert!(!is_gemini_chromium_container_cmdline(&[
+        "chrome.exe".into(),
+        "--type=renderer".into(),
+        r"--user-data-dir=C:\Users\me\.agent-proxy-hub\profiles\gemini-desktop\default".into(),
+    ]));
+    let container_args = build_gemini_chromium_container_args(
+        &dir.path()
+            .join(".agent-proxy-hub")
+            .join("profiles")
+            .join("gemini-desktop")
+            .join("default"),
+        "http://127.0.0.1:17913",
+        "<-loopback>;localhost;127.0.0.1",
+        true,
+    );
+    let mut full_cmd = vec!["chrome.exe".to_string()];
+    full_cmd.extend(container_args);
+    assert!(is_gemini_chromium_container_cmdline(&full_cmd));
+}
+
+#[test]
+fn gemini_desktop_dual_mode_routing_and_mock_mihomo_hot_reload() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // 启动隔离的本地 Mock Mihomo External Controller（强制校验 Bearer Secret）
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let reload_hits = Arc::new(AtomicUsize::new(0));
+    let last_reload_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let reload_hits_bg = Arc::clone(&reload_hits);
+    let last_body_bg = Arc::clone(&last_reload_body);
+    let stop_bg = Arc::clone(&stop_flag);
+    let server_handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(800)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let authed = req.lines().any(|l| {
+                        l.trim()
+                            .eq_ignore_ascii_case("Authorization: Bearer mock-secret-xyz")
+                    });
+                    if !authed {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    if req.starts_with("GET /version ") {
+                        let body = r#"{"meta":true,"version":"alpha-mock-test"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else if req.starts_with("PUT /configs?force=true ") {
+                        if let Some((_, body_part)) = req.split_once("\r\n\r\n") {
+                            *last_body_bg.lock().unwrap() = body_part.to_string();
+                        }
+                        reload_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let roaming = dir.path().join("roaming");
+    let local = dir.path().join("local");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&roaming).unwrap();
+    fs::create_dir_all(&local).unwrap();
+
+    // 准备模拟的官方 Gemini.exe 与本地 Chrome 宿主
+    let native_gemini = local
+        .join("Google")
+        .join("Gemini")
+        .join("app-1.24.1")
+        .join("Gemini.exe");
+    fs::create_dir_all(native_gemini.parent().unwrap()).unwrap();
+    fs::write(&native_gemini, b"").unwrap();
+
+    let local_chrome = local
+        .join("Google")
+        .join("Chrome")
+        .join("Application")
+        .join("chrome.exe");
+    fs::create_dir_all(local_chrome.parent().unwrap()).unwrap();
+    fs::write(&local_chrome, b"").unwrap();
+
+    // 准备模拟的 Clash Verge Rev 目录（全部位于临时目录）
+    let clash_dir = roaming.join("io.github.clash-verge-rev.clash-verge-rev");
+    let profiles_dir = clash_dir.join("profiles");
+    fs::create_dir_all(&profiles_dir).unwrap();
+    let script_js_path = profiles_dir.join("Script.js");
+    let runtime_yaml_path = clash_dir.join("clash-verge.yaml");
+
+    let initial_script = "function main(config, profileName) {\n  return config;\n}\n";
+    let initial_yaml = format!(
+        "mixed-port: 7897\nsocks-port: 7890\nexternal-controller: '{mock_addr}'\nsecret: 'mock-secret-xyz'\nproxies:\n- name: JP-Home\n  type: socks5\n  server: 127.0.0.1\n  port: 1080\nrules:\n- MATCH,JP-Home\n"
+    );
+    fs::write(&script_js_path, initial_script).unwrap();
+    fs::write(&runtime_yaml_path, &initial_yaml).unwrap();
+
+    let svc = AppProxyTakeoverService::new(
+        Some(&home),
+        Some(&roaming),
+        Some(&local),
+        Some(Box::new(|_| false)),
+        Some(false),
+    );
+    let seats = create_default_seats();
+    let mut gem_seat = seats
+        .iter()
+        .find(|s| s.id == "gemini-desktop")
+        .unwrap()
+        .clone();
+
+    // 场景 1（防假阳性测试）：Mihomo 控制面在线，但系统代理 = 关 且 TUN = 关（纯直连桌面态）
+    svc.set_clash_probe_overrides(Some(ClashProbeOverrides {
+        system_proxy: Some(SystemProxyState {
+            enabled: false,
+            proxy_server: "127.0.0.1:7897".to_string(),
+            local_ports: vec![7897],
+        }),
+        tun_interface_up: Some(false),
+        extra_pipe_candidates: Vec::new(),
+        disable_os_pipe_enumeration: true,
+    }));
+    let st_direct = svc.inspect_seat(&gem_seat);
+    assert!(
+        st_direct.mode_summary.contains("模式 B"),
+        "Clash 后台挂起但未开系统代理和 TUN 时绝不能误走模式 A: {}",
+        st_direct.mode_summary
+    );
+    let (ok_b, msg_b, st_b_on) = svc.set_takeover(&gem_seat, true);
+    assert!(ok_b && st_b_on.is_taken_over);
+    assert!(msg_b.contains("独立桌面容器直连模式"));
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 0);
+
+    // 场景 2：用户在 Clash 开启了系统代理（指向 7897），立即感知切换至模式 A 并无损热桥接
+    svc.set_clash_probe_overrides(Some(ClashProbeOverrides {
+        system_proxy: Some(SystemProxyState {
+            enabled: true,
+            proxy_server: "127.0.0.1:7897".to_string(),
+            local_ports: vec![7897],
+        }),
+        tun_interface_up: Some(false),
+        extra_pipe_candidates: Vec::new(),
+        disable_os_pipe_enumeration: true,
+    }));
+    let st_clash_pending = svc.inspect_seat(&gem_seat);
+    assert!(st_clash_pending.mode_summary.contains("模式 A"));
+    assert!(!st_clash_pending.is_taken_over);
+
+    let (ok_a, msg_a, st_a_on) = svc.set_takeover(&gem_seat, true);
+    assert!(ok_a && st_a_on.is_taken_over, "mode A takeover failed: {msg_a}");
+    assert!(msg_a.contains("热桥接"));
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        last_reload_body
+            .lock()
+            .unwrap()
+            .contains("clash-verge.yaml")
+    );
+
+    let patched_yaml = fs::read_to_string(&runtime_yaml_path).unwrap();
+    let patched_js = fs::read_to_string(&script_js_path).unwrap();
+    assert_eq!(extract_bridged_port_from_yaml(&patched_yaml), Some(17913));
+    assert_eq!(extract_bridged_port_from_script_js(&patched_js), Some(17913));
+
+    // 场景 3：席位端口修改为 17966 后，sync_if_taken_over 自动同步并再次触发热重载
+    gem_seat.local_port = 17966;
+    svc.sync_if_taken_over(&gem_seat);
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        extract_bridged_port_from_yaml(&fs::read_to_string(&runtime_yaml_path).unwrap()),
+        Some(17966)
+    );
+
+    // 场景 4：点击「还原默认」后，Script.js 与 clash-verge.yaml 100% 字节级恢复原状并热重载
+    let (ok_restore, _, st_restored) = svc.set_takeover(&gem_seat, false);
+    assert!(ok_restore && !st_restored.is_taken_over);
+    assert_eq!(reload_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(fs::read_to_string(&script_js_path).unwrap(), initial_script);
+    assert_eq!(fs::read_to_string(&runtime_yaml_path).unwrap(), initial_yaml);
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = server_handle.join();
 }

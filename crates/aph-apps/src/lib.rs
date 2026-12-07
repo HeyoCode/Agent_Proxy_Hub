@@ -1,6 +1,7 @@
 //! Agent Proxy Hub 23 款 AI 应用接管、Antigravity 多账号管理与多开实例隔离模块。
 
 pub mod agy_accounts;
+pub mod clash_bridge;
 pub mod instances;
 pub mod jsonc;
 pub mod multi_accounts;
@@ -89,6 +90,19 @@ pub use phase4_accounts::{
     PLATFORM_MINIMAX_CODE, PLATFORM_OH_MY_PI, PLATFORM_OPENCLAW, PLATFORM_OPENCODE, PLATFORM_PI,
 };
 pub use takeover::{
-    build_effective_no_proxy, build_windows_interactive_shell_args, is_bundled_desktop_codex_path,
-    resolve_chatgpt_desktop_executable, resolve_gemini_desktop_executable, AppProxyTakeoverService,
+    build_effective_no_proxy, build_gemini_chromium_container_args,
+    build_windows_interactive_shell_args, is_bundled_desktop_codex_path,
+    is_gemini_chromium_container_cmdline, resolve_chatgpt_desktop_executable,
+    resolve_chromium_app_host_executable, resolve_gemini_desktop_executable,
+    AppProxyTakeoverService,
+};
+pub use clash_bridge::{
+    apply_clash_gemini_bridge, discover_clash_config_paths, enumerate_windows_mihomo_pipes,
+    extract_bridged_port_from_script_js, extract_bridged_port_from_yaml,
+    parse_macos_scutil_proxy, parse_windows_proxy_server_ports, patch_clash_runtime_yaml,
+    patch_clash_script_js, probe_clash_environment, reload_mihomo_configs,
+    restore_clash_gemini_bridge, strip_clash_runtime_yaml, strip_clash_script_js,
+    ClashBridgeOutcome, ClashConfigPaths, ClashControlEndpoint, ClashEnvironment,
+    ClashProbeOverrides, GeminiRoutingMode, SystemProxyState, APH_GEMINI_PROXY_NAME,
+    SCRIPT_BLOCK_END, SCRIPT_BLOCK_START, YAML_BLOCK_END, YAML_BLOCK_START,
 };

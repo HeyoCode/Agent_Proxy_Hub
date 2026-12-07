@@ -2130,6 +2130,173 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
     changed
 }
 
+/// 流量感知智能准实时触发：定向轻刷当前唯一激活的 Antigravity 账号配额
+/// - 严格校验最小防抖冷却期与单账号非阻塞互斥锁（`try_lock_owned`），绝不与常规巡检或手动检活撞车
+/// - 优先复用有效期内缓存 `access_token`，零额外 OAuth Refresh Token 开销
+pub async fn refresh_active_agy_account_smart(
+    coord: &Arc<HubCoordinator>,
+    min_cooldown_secs: i64,
+) -> bool {
+    if coord.shutdown_token.is_cancelled() {
+        return false;
+    }
+    let min_wait = min_cooldown_secs.max(15);
+    let target_id = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if d.accounts.is_empty() {
+            return false;
+        }
+        let (ae, art) = coord.read_cached_local_active_hints();
+        let active_id = select_unique_active_account_id(
+            d.accounts
+                .iter()
+                .filter(|a| a.platform.eq_ignore_ascii_case("antigravity")),
+            ae.as_deref(),
+            art.as_deref(),
+            None,
+        );
+        let Some(aid) = active_id else {
+            return false;
+        };
+        let now_ts = Utc::now().timestamp();
+        d.accounts.iter().find(|a| a.id == aid).and_then(|a| {
+            if a.status.eq_ignore_ascii_case("revoked") || a.status.eq_ignore_ascii_case("banned") {
+                return None;
+            }
+            a.refresh_token.as_deref().filter(|s| !s.trim().is_empty())?;
+            let last_sync = a
+                .quota
+                .as_ref()
+                .and_then(|q| q.fetched_at)
+                .map(|dt| dt.timestamp())
+                .unwrap_or(0);
+            if now_ts - last_sync < min_wait {
+                return None;
+            }
+            Some(a.id.clone())
+        })
+    };
+
+    let Some(id) = target_id else {
+        return false;
+    };
+
+    let Ok(_acct_guard) = coord.account_refresh_lock(&id).try_lock_owned() else {
+        return false;
+    };
+
+    // 加锁后二次核对最新快照，防止另一协程刚完成刷新
+    let (rt, existing_at, exp_ts, bound_node_id) = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let now_ts = Utc::now().timestamp();
+        let Some(latest) = d.accounts.iter().find(|a| a.id == id) else {
+            return false;
+        };
+        if latest.status.eq_ignore_ascii_case("revoked")
+            || latest.status.eq_ignore_ascii_case("banned")
+        {
+            return false;
+        }
+        let Some(fresh_rt) = latest
+            .refresh_token
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return false;
+        };
+        let last_sync = latest
+            .quota
+            .as_ref()
+            .and_then(|q| q.fetched_at)
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+        if now_ts - last_sync < min_wait {
+            return false;
+        }
+        (
+            fresh_rt,
+            latest.access_token.clone(),
+            latest.expiry_timestamp,
+            latest.bound_node_id.clone(),
+        )
+    };
+
+    let Ok((landing, relay, iso)) = resolve_account_route(coord, bound_node_id.as_deref()) else {
+        return false;
+    };
+    let now_ts = Utc::now().timestamp();
+    let mut active_token = existing_at.filter(|s| !s.trim().is_empty() && exp_ts > now_ts + 300);
+    let mut new_token_info: Option<(String, Option<String>, i64)> = None;
+
+    let mut quota_snap = if let Some(ref at) = active_token {
+        best_effort_fetch_agy_quota(coord, relay.as_ref(), &landing, &iso, Some(at)).await
+    } else {
+        None
+    };
+
+    if quota_snap.is_none() {
+        if let Ok(cands) = resolve_oauth_candidates(coord) {
+            match refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, &cands, &rt).await
+            {
+                Ok((tok, _cfg)) => {
+                    let new_exp = Utc::now().timestamp() + tok.expires_in;
+                    active_token = Some(tok.access_token.clone());
+                    new_token_info = Some((tok.access_token.clone(), tok.id_token, new_exp));
+                    quota_snap = best_effort_fetch_agy_quota(
+                        coord,
+                        relay.as_ref(),
+                        &landing,
+                        &iso,
+                        active_token.as_deref(),
+                    )
+                    .await;
+                }
+                Err(OAuthError::Revoked(msg)) => {
+                    let safe_msg = HubEventLogger::redact_secrets(&msg);
+                    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
+                        acct.status = "revoked".to_string();
+                        acct.last_error = Some(safe_msg);
+                        let _ = coord.store.save(&d);
+                    }
+                    drop(d);
+                    coord.bump_revision();
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    if quota_snap.is_some() || new_token_info.is_some() {
+        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
+            if let Some((at, idt, new_exp)) = new_token_info {
+                acct.access_token = Some(at);
+                if idt.is_some() {
+                    acct.id_token = idt;
+                }
+                acct.expiry_timestamp = new_exp;
+                acct.status = "valid".to_string();
+                acct.last_error = None;
+                acct.last_refreshed_at = Some(Local::now().fixed_offset());
+            }
+            if let Some(q) = quota_snap {
+                if q.plan_tier.is_some() {
+                    acct.plan_tier = q.plan_tier.clone();
+                }
+                acct.quota = Some(q);
+            }
+            let _ = coord.store.save(&d);
+        }
+        drop(d);
+        coord.bump_revision();
+        return true;
+    }
+
+    false
+}
+
 // ==================== 9. 一键切号并联动专线启动（互斥锁 + 预检先行 + 失败回滚） ====================
 
 pub async fn api_switch_agy_account(
@@ -3119,7 +3286,9 @@ mod tests {
 
     #[test]
     fn resolve_refresh_wait_covers_active_standby_and_all_modes() {
-        // 默认配置：激活号 5m，非使用中号不走常规轮询（仅 7 天保活）
+        // 默认配置：激活号 5m，支持 1m / 2m 快捷档位；非使用中号不走常规轮询（仅 7 天保活）
+        assert_eq!(resolve_account_refresh_wait_secs(true, 1, false, 0), Some(60));
+        assert_eq!(resolve_account_refresh_wait_secs(true, 2, false, 0), Some(120));
         assert_eq!(resolve_account_refresh_wait_secs(true, 5, false, 0), Some(300));
         assert_eq!(resolve_account_refresh_wait_secs(false, 5, false, 0), None);
 
@@ -3145,6 +3314,7 @@ mod tests {
     fn preferences_default_and_clamp_inactive_refresh_minutes() {
         let parsed: HubUiPreferences = serde_json::from_str("{}").expect("empty json should parse");
         assert_eq!(parsed.account_quota_refresh_minutes, 5);
+        assert!(parsed.account_quota_smart_realtime);
         assert!(!parsed.account_quota_refresh_all);
         assert_eq!(parsed.inactive_account_quota_refresh_minutes, 0);
 
@@ -3154,6 +3324,11 @@ mod tests {
 
         custom.inactive_account_quota_refresh_minutes = -10;
         assert_eq!(custom.to_redacted_copy().inactive_account_quota_refresh_minutes, 0);
+
+        // 当关闭自动刷新（0 分钟）时，智能准实时状态自动规范化为 false
+        custom.account_quota_refresh_minutes = 0;
+        custom.account_quota_smart_realtime = true;
+        assert!(!custom.to_redacted_copy().account_quota_smart_realtime);
     }
 
     #[test]

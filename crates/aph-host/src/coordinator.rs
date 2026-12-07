@@ -9,7 +9,7 @@ use aph_apps::{
 use aph_core::{
     AccountPoolSummaryDto, AccountPublicDto, AppSeat, AppUpdateService, HubEventLogger,
     HubStateDocument, HubStateStore, LiveQuotaSnapshot, PlatformPoolSummaryDto, ProjectMetadata,
-    ProxyProtocol, StorageMaintenanceService, SubscriptionSource,
+    ProxyProtocol, SeatTrafficSnapshot, StorageMaintenanceService, SubscriptionSource,
 };
 use aph_net::{
     CleanDnsResolver, MixedProxyServer, NodeHealthChecker, NodePurityAnalyzer, PhysicalNicManager,
@@ -326,6 +326,47 @@ impl HubCoordinator {
                     tokio::select! {
                         _ = ct.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                }
+            });
+        }
+
+        // 2s 轻量流量感知智能准实时配额刷新守护（仅在产生真实推理下行流量后按 4s 尾随静默 / 45s 长流兜底 + 30s/60s 分级冷却触发）
+        if !self.is_verify_only {
+            let coord = Arc::clone(self);
+            let ct = self.shutdown_token.clone();
+            tokio::spawn(async move {
+                let mut watcher = SmartQuotaTrafficWatcher::new();
+                let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = ct.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let snapshots = coord.proxy_server.get_traffic_snapshots();
+                            let smart_enabled = {
+                                let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                                d.preferences.account_quota_smart_realtime
+                                    && d.preferences.account_quota_refresh_minutes > 0
+                                    && !d.accounts.is_empty()
+                            };
+                            if !smart_enabled {
+                                watcher.sync_baselines(&snapshots);
+                                continue;
+                            }
+                            let due_platforms = watcher.observe(&snapshots, Utc::now().timestamp());
+                            for (platform, min_cooldown_secs) in due_platforms {
+                                let coord_bg = Arc::clone(&coord);
+                                tokio::spawn(async move {
+                                    let _ = crate::multi_accounts_api::refresh_active_platform_account_smart(
+                                        &coord_bg,
+                                        platform,
+                                        min_cooldown_secs,
+                                    )
+                                    .await;
+                                });
+                            }
+                        }
                     }
                 }
             });
@@ -1190,4 +1231,279 @@ fn sample_process_memory_snapshot() -> MemorySnapshot {
     }
 
     state.cached
+}
+
+
+/// 流量感知智能准实时配额刷新：判定为有效 AI 推理响应的最小累计下行字节阈值（1.5 KB，过滤 TCP Keep-Alive/心跳小包）
+pub const SMART_QUOTA_MIN_RX_DELTA_BYTES: i64 = 1536;
+/// 流式输出结束后的尾随静默等待窗口（秒）：等待官方服务端完成本轮扣费结算再查配额
+pub const SMART_QUOTA_TRAILING_QUIET_SECS: i64 = 4;
+/// 连续不间断 Agent 长任务的最大等待上限（秒）：避免数分钟持续流式期间长时间不更新进度
+pub const SMART_QUOTA_MAX_CONTINUOUS_STREAM_SECS: i64 = 45;
+/// Tier A 官方高频耐受接口（Antigravity / Codex / Gemini CLI / Zed / Trae / CodeBuddy）最小防抖冷却（秒）
+pub const SMART_QUOTA_TIER_A_COOLDOWN_SECS: i64 = 30;
+/// Tier B Usage 限流敏感接口（Claude / Cursor / Copilot / Kiro / Windsurf）最小防抖冷却（秒）
+pub const SMART_QUOTA_TIER_B_COOLDOWN_SECS: i64 = 60;
+
+/// 将席位 ID（兼容 `:inst:*` 多开隔离实例）映射到对应的账号池平台 ID
+pub fn seat_id_to_smart_quota_platform(seat_id: &str) -> Option<&'static str> {
+    let base = seat_id.split(":inst:").next().unwrap_or(seat_id);
+    match base.to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" => Some("antigravity"),
+        "claude" | "claude-desktop" => Some("claude"),
+        "chatgpt" | "chatgpt-desktop" | "codex" => Some("codex"),
+        "gemini-cli" => Some("gemini-cli"),
+        "cursor" => Some("cursor"),
+        "vscode-copilot" => Some("copilot"),
+        "kiro" => Some("kiro"),
+        "windsurf" => Some("windsurf"),
+        "zed" => Some("zed"),
+        "trae" => Some("trae"),
+        "codebuddy" => Some("codebuddy"),
+        _ => None,
+    }
+}
+
+/// 返回指定平台的智能准实时刷新最小冷却时间（秒）
+pub fn smart_quota_min_cooldown_secs(platform: &str) -> i64 {
+    match platform.to_ascii_lowercase().as_str() {
+        "claude" | "cursor" | "copilot" | "kiro" | "windsurf" => SMART_QUOTA_TIER_B_COOLDOWN_SECS,
+        _ => SMART_QUOTA_TIER_A_COOLDOWN_SECS,
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct PlatformTrafficWatchState {
+    last_total_rx: i64,
+    accumulated_rx_delta: i64,
+    dirty_pending: bool,
+    dirty_since_secs: Option<i64>,
+    last_activity_secs: Option<i64>,
+    last_triggered_secs: Option<i64>,
+    initialized: bool,
+}
+
+/// 流量感知智能准实时配额刷新纯状态机（无 I/O、完全确定性，便于独立单元测试）
+#[derive(Debug, Default)]
+pub struct SmartQuotaTrafficWatcher {
+    platforms: HashMap<&'static str, PlatformTrafficWatchState>,
+}
+
+impl SmartQuotaTrafficWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn aggregate_platform_rx(snapshots: &[SeatTrafficSnapshot]) -> HashMap<&'static str, i64> {
+        let mut totals: HashMap<&'static str, i64> = HashMap::new();
+        for snap in snapshots {
+            if let Some(platform) = seat_id_to_smart_quota_platform(&snap.seat_id) {
+                let entry = totals.entry(platform).or_insert(0);
+                *entry = entry.saturating_add(snap.bytes_rx.max(0));
+            }
+        }
+        totals
+    }
+
+    /// 同步当前各平台流量基线并清空挂起状态（用于智能实时关闭期间，避免重新开启时把历史流量误判为新对话）
+    pub fn sync_baselines(&mut self, snapshots: &[SeatTrafficSnapshot]) {
+        let totals = Self::aggregate_platform_rx(snapshots);
+        for (platform, total_rx) in totals {
+            let st = self.platforms.entry(platform).or_default();
+            st.last_total_rx = total_rx;
+            st.accumulated_rx_delta = 0;
+            st.dirty_pending = false;
+            st.dirty_since_secs = None;
+            st.last_activity_secs = None;
+            st.initialized = true;
+        }
+    }
+
+    /// 推进一轮 2s 流量观测，返回本轮通过防抖与分级冷却护栏、需要立即定向刷新激活号的 `(platform, min_cooldown_secs)` 列表
+    pub fn observe(
+        &mut self,
+        snapshots: &[SeatTrafficSnapshot],
+        now_secs: i64,
+    ) -> Vec<(&'static str, i64)> {
+        let totals = Self::aggregate_platform_rx(snapshots);
+        let mut all_keys: Vec<&'static str> = self.platforms.keys().copied().collect();
+        for &p in totals.keys() {
+            if !all_keys.contains(&p) {
+                all_keys.push(p);
+            }
+        }
+        all_keys.sort_unstable();
+
+        let mut triggered = Vec::new();
+        for platform in all_keys {
+            let st = self.platforms.entry(platform).or_default();
+            let current_rx = totals.get(platform).copied().unwrap_or(st.last_total_rx);
+
+            if !st.initialized {
+                st.last_total_rx = current_rx;
+                st.initialized = true;
+                continue;
+            }
+
+            let step_delta = if current_rx >= st.last_total_rx {
+                current_rx - st.last_total_rx
+            } else {
+                // 监听器重建导致计数归零时平滑重置基线
+                0
+            };
+            st.last_total_rx = current_rx;
+
+            if step_delta > 0 {
+                st.accumulated_rx_delta = st.accumulated_rx_delta.saturating_add(step_delta);
+                st.last_activity_secs = Some(now_secs);
+                if !st.dirty_pending && st.accumulated_rx_delta >= SMART_QUOTA_MIN_RX_DELTA_BYTES {
+                    st.dirty_pending = true;
+                    st.dirty_since_secs = Some(now_secs);
+                }
+            }
+
+            if st.dirty_pending {
+                let quiet_elapsed = now_secs.saturating_sub(st.last_activity_secs.unwrap_or(now_secs));
+                let stream_elapsed = now_secs.saturating_sub(st.dirty_since_secs.unwrap_or(now_secs));
+                let cooldown = smart_quota_min_cooldown_secs(platform);
+                let cooldown_ok = st
+                    .last_triggered_secs
+                    .is_none_or(|last| now_secs.saturating_sub(last) >= cooldown);
+
+                if cooldown_ok
+                    && (quiet_elapsed >= SMART_QUOTA_TRAILING_QUIET_SECS
+                        || stream_elapsed >= SMART_QUOTA_MAX_CONTINUOUS_STREAM_SECS)
+                {
+                    st.dirty_pending = false;
+                    st.dirty_since_secs = None;
+                    st.accumulated_rx_delta = 0;
+                    st.last_triggered_secs = Some(now_secs);
+                    triggered.push((platform, cooldown));
+                }
+            }
+        }
+
+        triggered
+    }
+}
+
+
+#[cfg(test)]
+mod smart_quota_tests {
+    use super::*;
+
+    fn snap(seat_id: &str, bytes_rx: i64) -> SeatTrafficSnapshot {
+        SeatTrafficSnapshot {
+            seat_id: seat_id.to_string(),
+            bytes_rx,
+            ..SeatTrafficSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn smart_quota_watcher_filters_small_heartbeats_and_waits_for_trailing_quiet() {
+        let mut w = SmartQuotaTrafficWatcher::new();
+
+        // t=100: 首次采样记录存量基线（哪怕已有 50MB 历史流量也绝不误触发）
+        assert!(w.observe(&[snap("agy", 50_000_000)], 100).is_empty());
+
+        // t=102..110: 小于 1.5KB 的 TCP 心跳噪音绝不触发刷新
+        assert!(w.observe(&[snap("agy", 50_000_800)], 102).is_empty());
+        assert!(w.observe(&[snap("agy", 50_001_200)], 110).is_empty());
+
+        // t=120..124: AI 开始流式回复（累计新增 4KB > 1.5KB），流式进行中不抢刷
+        assert!(w.observe(&[snap("agy", 50_004_000)], 120).is_empty());
+        assert!(w.observe(&[snap("agy", 50_008_000)], 122).is_empty());
+        assert!(w.observe(&[snap("agy", 50_010_000)], 124).is_empty());
+
+        // t=126: 仅静默 2s (< 4s)，仍等待官方结算
+        assert!(w.observe(&[snap("agy", 50_010_000)], 126).is_empty());
+
+        // t=128: 静默满 4s，精准触发 1 次（Tier A = 30s 冷却）
+        let due = w.observe(&[snap("agy", 50_010_000)], 128);
+        assert_eq!(due, vec![("antigravity", SMART_QUOTA_TIER_A_COOLDOWN_SECS)]);
+
+        // t=130..140: 后续空闲期间绝不重复触发
+        assert!(w.observe(&[snap("agy", 50_010_000)], 130).is_empty());
+        assert!(w.observe(&[snap("agy", 50_010_000)], 140).is_empty());
+    }
+
+    #[test]
+    fn smart_quota_watcher_enforces_tier_cooldowns_merges_bursts_and_supports_long_stream() {
+        let mut w = SmartQuotaTrafficWatcher::new();
+        assert!(w
+            .observe(&[snap("agy", 0), snap("claude-desktop", 0)], 1000)
+            .is_empty());
+
+        // Tier A (antigravity, 30s) 与 Tier B (claude, 60s) 同时完成第一轮对话
+        assert!(w
+            .observe(&[snap("agy", 4096), snap("claude-desktop", 4096)], 1002)
+            .is_empty());
+        let first = w.observe(&[snap("agy", 4096), snap("claude-desktop", 4096)], 1006);
+        assert_eq!(
+            first,
+            vec![
+                ("antigravity", SMART_QUOTA_TIER_A_COOLDOWN_SECS),
+                ("claude", SMART_QUOTA_TIER_B_COOLDOWN_SECS),
+            ]
+        );
+
+        // 冷却期内再次发生连续对话（t=1015 结束），两个平台均被防抖合并，但保留 pending 标记
+        assert!(w
+            .observe(&[snap("agy", 12000), snap("claude-desktop", 12000)], 1015)
+            .is_empty());
+        assert!(w
+            .observe(&[snap("agy", 12000), snap("claude-desktop", 12000)], 1025)
+            .is_empty());
+
+        // t=1036: 距 1006 满 30s，Tier A (antigravity) 冷却到期自动补刷 1 次；Tier B (claude) 仍在 60s 冷却内
+        let t30 = w.observe(&[snap("agy", 12000), snap("claude-desktop", 12000)], 1036);
+        assert_eq!(t30, vec![("antigravity", SMART_QUOTA_TIER_A_COOLDOWN_SECS)]);
+
+        // t=1066: 距 1006 满 60s，Tier B (claude) 冷却到期自动补刷 1 次
+        let t60 = w.observe(&[snap("agy", 12000), snap("claude-desktop", 12000)], 1066);
+        assert_eq!(t60, vec![("claude", SMART_QUOTA_TIER_B_COOLDOWN_SECS)]);
+
+        // 验证超长连续流式任务（每 2s 持续吐字、从未出现 4s 静默）在持续满 45s 时兜底同步一次中间进度
+        let mut rx = 12000;
+        let mut long_stream_triggers = Vec::new();
+        for t in (1100..=1150).step_by(2) {
+            rx += 2048;
+            let res = w.observe(&[snap("agy", rx), snap("claude-desktop", 12000)], t);
+            if !res.is_empty() {
+                long_stream_triggers.push((t, res));
+            }
+        }
+        assert_eq!(long_stream_triggers.len(), 1);
+        assert_eq!(long_stream_triggers[0].0, 1146);
+        assert_eq!(
+            long_stream_triggers[0].1,
+            vec![("antigravity", SMART_QUOTA_TIER_A_COOLDOWN_SECS)]
+        );
+    }
+
+    #[test]
+    fn smart_quota_watcher_aggregates_multi_instances_and_respects_baseline_sync_when_disabled() {
+        let mut w = SmartQuotaTrafficWatcher::new();
+        // 关闭状态下 sync_baselines 吞掉存量与增量，重新开启后绝不误触发
+        w.sync_baselines(&[snap("agy", 100), snap("agy:inst:work", 200)]);
+        w.sync_baselines(&[snap("agy", 50_000), snap("agy:inst:work", 80_000)]);
+        assert!(w
+            .observe(&[snap("agy", 50_000), snap("agy:inst:work", 80_000)], 2000)
+            .is_empty());
+
+        // 多开隔离实例产生推理流量也应正确映射并触发对应平台刷新
+        assert!(w
+            .observe(&[snap("agy", 50_000), snap("agy:inst:work", 83_000)], 2002)
+            .is_empty());
+        let due = w.observe(&[snap("agy", 50_000), snap("agy:inst:work", 83_000)], 2006);
+        assert_eq!(due, vec![("antigravity", SMART_QUOTA_TIER_A_COOLDOWN_SECS)]);
+
+        // 映射辅助函数覆盖校验
+        assert_eq!(seat_id_to_smart_quota_platform("chatgpt-desktop"), Some("codex"));
+        assert_eq!(seat_id_to_smart_quota_platform("vscode-copilot:inst:1"), Some("copilot"));
+        assert_eq!(seat_id_to_smart_quota_platform("gemini-desktop"), None);
+        assert_eq!(smart_quota_min_cooldown_secs("antigravity"), 30);
+        assert_eq!(smart_quota_min_cooldown_secs("claude"), 60);
+    }
 }

@@ -561,9 +561,26 @@ export const RightInspector: React.FC<Props> = ({
   const directBindText = overview?.os === 'mac' ? 'IP_BOUND_IF' : 'IP_UNICAST_IF';
   const totalBytes = (snap?.bytesTx ?? 0) + (snap?.bytesRx ?? 0);
 
+  const isGeminiDesktopSeat = seat?.id?.split(':inst:')[0].toLowerCase() === 'gemini-desktop';
+  const geminiIsModeA = Boolean(takeover?.modeSummary?.includes('模式 A'));
+
   let takeoverDotClass = 'idle';
   let takeoverHintText = '仅端口监听 · 点击下方「一键接管」接入流量';
-  if (takeover?.isTakenOver) {
+  if (isGeminiDesktopSeat) {
+    if (takeover?.isTakenOver) {
+      takeoverDotClass = 'ok';
+      takeoverHintText = geminiIsModeA
+        ? `Clash 进程热桥接已生效 · 原版客户端直通 :${seat?.localPort}`
+        : `独立桌面容器直连已就绪 · 免 Clash 直通 :${seat?.localPort}`;
+    } else if (takeover?.isProcessRunning && totalBytes === 0) {
+      takeoverDotClass = 'warn';
+      takeoverHintText = `进程运行中尚未接入 · 点击上方重启切入 :${seat?.localPort}`;
+    } else {
+      takeoverHintText = geminiIsModeA
+        ? `检测到 Clash 引流 · 点击「专线启动」自动热桥接原版客户端`
+        : `免 Clash 独立桌面容器模式 · 点击「专线启动」直通 :${seat?.localPort}`;
+    }
+  } else if (takeover?.isTakenOver) {
     takeoverDotClass = 'ok';
     takeoverHintText = totalBytes === 0 && takeover.isProcessRunning
       ? `已接管配置 · 重启 ${seat?.name ?? ''} 后即走 :${seat?.localPort}`
@@ -850,14 +867,16 @@ export const RightInspector: React.FC<Props> = ({
                                   : `${seat.name} · 5h / 7d`;
 
               const agyRefreshMin = overview?.preferences?.accountQuotaRefreshMinutes ?? 5;
+              const smartRealtime = overview?.preferences?.accountQuotaSmartRealtime !== false && agyRefreshMin > 0;
+              const refreshTag = smartRealtime ? '智能实时' : (agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '手动刷');
               const managedSyncHint = (() => {
                 const iso = activePlatformAccount?.quota?.fetchedAt ?? activePlatformAccount?.lastRefreshedAt;
-                if (!iso) return agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '手动刷';
+                if (!iso) return refreshTag;
                 const ts = Date.parse(iso);
-                if (!Number.isFinite(ts)) return agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '实时';
+                if (!Number.isFinite(ts)) return smartRealtime ? '智能实时' : (agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '实时');
                 const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
                 const age = mins < 1 ? '刚刚' : mins < 60 ? `${mins}m前` : `${Math.floor(mins / 60)}h前`;
-                return agyRefreshMin > 0 ? `${age} · 每${agyRefreshMin}m刷` : age;
+                return agyRefreshMin > 0 ? `${age} · ${refreshTag}` : age;
               })();
 
               const sourceLabel = hasManagedLiveBuckets

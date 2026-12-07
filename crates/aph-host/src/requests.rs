@@ -179,6 +179,8 @@ pub struct PreferencesUpdateRequest {
     pub account_quota_refresh_all: Option<bool>,
     #[serde(default)]
     pub inactive_account_quota_refresh_minutes: Option<i32>,
+    #[serde(default)]
+    pub account_quota_smart_realtime: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

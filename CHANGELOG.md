@@ -2,6 +2,21 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.6.8] - 2026-12-07
+
+### ✨ Gemini Desktop 智能双模代理 & 使用中账号配额流量感知智能准实时刷新
+- **Gemini Desktop 智能双模代理（零系统代理篡改、零官方二进制修改）**：
+  - 新增 Clash Verge Rev / Mihomo / Clash Party 进程级无损热桥接器（`clash_bridge.rs`）：双条件实时感知控制面（Windows 命名管道 / Unix Socket / TCP）与数据面（系统代理指向 Clash 或 TUN 虚拟网卡在线），杜绝 Clash 后台挂起未引流时的假阳性。
+  - **模式 A（Clash 活跃引流态）**：首次备份后幂等写入全局 `profiles/Script.js` 与运行时 `clash-verge.yaml`，注入 `APH-Gemini-Desktop`（`:17913`）节点、置顶防环路直连规则（`AgentProxyHub` / `sing-box` -> `DIRECT`）与 `Gemini` 进程分流规则，并经控制通道发送 `PUT /configs?force=true` 毫秒级热重载后拉起原版官方 `Gemini`；「还原默认」时精准剥离受控块并热还原。
+  - **模式 B（系统纯直连态 / 多开隔离实例 / 自动降级）**：按 `Chrome > Edge > Brave` 优先级以 `--app=https://gemini.google.com` + 专属隔离 `--user-data-dir` + `--proxy-server=http://127.0.0.1:17913` + WebRTC 防泄露启动无框独立桌面容器；运行态检测、窗口唤起与优雅重启严格隔离在容器主进程 PID 上，绝不误伤日常浏览器。
+  - 同步加固 `api_seat_restart` 重启自动启端口与 `sync_if_taken_over` 改端口后自动热同步。
+- **使用中账号配额「流量感知智能准实时刷新」**：
+  - 新增确定性流量感知状态机与 2 秒轻量内存采样守护协程：监听激活席位（含桌面端与 `:inst:*` 多开实例）下行推理流量，过滤 `< 1.5 KB` 心跳噪音，流式结束静默 `4 秒` 后自动刷新（连续长任务满 `45 秒` 兜底同步一次中间进度），空闲无对话时自动退回常规 `5 分钟` 巡检零额外心跳。
+  - 严格分平台分级冷却护栏：官方高频耐受接口（Antigravity / Codex / Gemini CLI / Zed / Trae / CodeBuddy）最小间隔 `30 秒`，Usage 限流敏感接口（Claude / Cursor / Copilot / Kiro / Windsurf）最小间隔 `60 秒`，优先复用缓存 `access_token`、`try_lock_owned` 防并发撞车并服从 `429` 指数退避；待命账号绝不参与对话实时触发。
+  - 设置页新增「智能准实时（推荐）」及 `1 分钟` / `2 分钟` 档位（向后兼容历史配置与 WebDAV 同步），右栏配额卡与账号池状态栏同步展示实时模式徽标。
+
+---
+
 ## [v2.6.7] - 2026-12-07
 
 ### 🔧 修复 Gemini Desktop 无法拉起问题

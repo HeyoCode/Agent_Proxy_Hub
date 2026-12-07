@@ -157,6 +157,7 @@ export interface HubUiPreferences {
   accountQuotaRefreshMinutes?: number;
   accountQuotaRefreshAll?: boolean;
   inactiveAccountQuotaRefreshMinutes?: number;
+  accountQuotaSmartRealtime?: boolean;
 }
 
 export interface AccountQuotaBucket {

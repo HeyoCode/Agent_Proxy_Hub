@@ -2283,6 +2283,18 @@ async fn api_seat_restart(
         }
     }
 
+    {
+        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = d.seats.iter().position(|s| s.id == id) {
+            if !d.seats[idx].enabled {
+                d.seats[idx].enabled = true;
+                let _ = coord.store.save(&d);
+                let eff = build_effective_seats(&d);
+                coord.proxy_server.update_topology(&eff, &d.nodes, &d.isolation);
+            }
+        }
+    }
+
     let (ok, message) = coord.takeover_service.graceful_restart_with_proxy(&seat).await;
     HubEventLogger::default_logger()
         .info("PROXY", format!("席位重启重连 {} (:{}) -> {message}", seat.name, seat.local_port));
@@ -2741,6 +2753,15 @@ async fn api_update_preferences(
     }
     if let Some(mins) = req.account_quota_refresh_minutes {
         p.account_quota_refresh_minutes = mins.clamp(0, 120);
+        if p.account_quota_refresh_minutes == 0 {
+            p.account_quota_smart_realtime = false;
+        }
+    }
+    if let Some(smart) = req.account_quota_smart_realtime {
+        p.account_quota_smart_realtime = smart;
+        if smart && p.account_quota_refresh_minutes == 0 {
+            p.account_quota_refresh_minutes = 5;
+        }
     }
     if let Some(all) = req.account_quota_refresh_all {
         p.account_quota_refresh_all = all;

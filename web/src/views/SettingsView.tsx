@@ -364,29 +364,59 @@ export const SettingsView: React.FC<Props> = ({
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 2 }}>
-            <div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>当前使用中账号配额自动刷新周期（内置 60s 缓存防抖）</div>
-              <select
-                className="clean-input"
-                value={prefs.accountQuotaRefreshMinutes ?? 5}
-                onChange={e => {
-                  const mins = Number(e.target.value);
-                  void savePreferences(
-                    { accountQuotaRefreshMinutes: mins },
-                    mins === 0 ? '已关闭当前使用中账号的后台自动刷新' : `已设为每 ${mins} 分钟静默刷新当前使用中账号配额`
-                  );
-                }}
-              >
-                <option value={0}>关闭自动刷新（仅手动检活时刷新）</option>
-                <option value={5}>每 5 分钟（推荐 · 及时跟踪 5h / 7d 窗口）</option>
-                <option value={10}>每 10 分钟</option>
-                <option value={15}>每 15 分钟</option>
-                <option value={30}>每 30 分钟</option>
-              </select>
-            </div>
+            {(() => {
+              const activeMins = prefs.accountQuotaRefreshMinutes ?? 5;
+              const smartRealtime = prefs.accountQuotaSmartRealtime !== false && activeMins > 0;
+              const presetActiveValues = [0, 1, 2, 5, 10, 15, 30];
+              const activeModeValue = activeMins === 0 ? '0' : (smartRealtime ? 'smart' : String(activeMins));
+              return (
+                <div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
+                    当前使用中账号配额自动刷新策略
+                  </div>
+                  <select
+                    className="clean-input"
+                    value={activeModeValue}
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (val === 'smart') {
+                        void savePreferences(
+                          { accountQuotaSmartRealtime: true, accountQuotaRefreshMinutes: 5 },
+                          '已启用智能准实时刷新（对话结束后数秒自动同步，空闲每 5 分钟巡检）'
+                        );
+                      } else {
+                        const mins = Number(val);
+                        void savePreferences(
+                          { accountQuotaSmartRealtime: false, accountQuotaRefreshMinutes: mins },
+                          mins === 0
+                            ? '已关闭当前使用中账号的后台自动刷新'
+                            : `已设为每 ${mins} 分钟静默刷新当前使用中账号配额`
+                        );
+                      }
+                    }}
+                  >
+                    <option value="smart">智能准实时（推荐 · 对话后数秒自动刷新，空闲每 5 分钟巡检）</option>
+                    <option value="1">每 1 分钟（高频轮询）</option>
+                    <option value="2">每 2 分钟</option>
+                    <option value="5">每 5 分钟（均衡轮询）</option>
+                    <option value="10">每 10 分钟</option>
+                    <option value="15">每 15 分钟</option>
+                    <option value="30">每 30 分钟</option>
+                    {!smartRealtime && !presetActiveValues.includes(activeMins) && (
+                      <option value={String(activeMins)}>自定义：每 {activeMins} 分钟</option>
+                    )}
+                    <option value="0">关闭自动刷新（仅手动检活时刷新）</option>
+                  </select>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, lineHeight: 1.45 }}>
+                    智能准实时仅在激活席位产生真实推理流量后触发（流静默 4s 结算 / 长流 45s 兜底，分平台 30s~60s 防抖冷却，遇 429 自动退避），空闲零额外心跳。
+                  </div>
+                </div>
+              );
+            })()}
 
             {(() => {
               const activeMins = prefs.accountQuotaRefreshMinutes ?? 5;
+              const smartRealtime = prefs.accountQuotaSmartRealtime !== false && activeMins > 0;
               const inactiveMins = prefs.inactiveAccountQuotaRefreshMinutes ?? 0;
               const presetInactiveValues = [0, 30, 60, 180, 360, 720, 1440];
               const inactiveModeValue = prefs.accountQuotaRefreshAll ? 'same' : String(inactiveMins);
@@ -408,7 +438,7 @@ export const SettingsView: React.FC<Props> = ({
                       if (val === 'same') {
                         void savePreferences(
                           { accountQuotaRefreshAll: true, inactiveAccountQuotaRefreshMinutes: 0 },
-                          '已设为非使用中账号与当前使用中账号同频刷新'
+                          '已设为非使用中账号按常规周期全量同步'
                         );
                       } else {
                         const mins = Number(val);
@@ -433,7 +463,9 @@ export const SettingsView: React.FC<Props> = ({
                     )}
                     <option value="same">
                       {activeMins > 0
-                        ? `与当前使用中账号同频（每 ${activeMins} 分钟 · 最高频）`
+                        ? (smartRealtime
+                            ? `按兜底巡检同频（每 ${activeMins} 分钟 · 不参与实时流量触发）`
+                            : `与当前使用中账号同频（每 ${activeMins} 分钟 · 最高频）`)
                         : '与当前使用中账号同频（当前已关闭）'}
                     </option>
                   </select>

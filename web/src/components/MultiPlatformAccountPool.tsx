@@ -1337,16 +1337,19 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                 </button>
               )}
               {onOpenSettings && (() => {
+                const smartRealtime = data.preferences?.accountQuotaSmartRealtime !== false && refreshIntervalMin > 0;
                 const refreshAll = Boolean(data.preferences?.accountQuotaRefreshAll);
                 const inactiveMins = data.preferences?.inactiveAccountQuotaRefreshMinutes ?? 0;
                 const fmtShort = (m: number) => (m >= 1440 && m % 1440 === 0 ? `${m / 1440}天` : m >= 60 && m % 60 === 0 ? `${m / 60}h` : `${m}m`);
+                const activeShort = smartRealtime ? '智能实时' : (refreshIntervalMin > 0 ? `${refreshIntervalMin}m` : '关');
+                const activeFull = smartRealtime ? `智能准实时(空闲${refreshIntervalMin}m)` : (refreshIntervalMin > 0 ? `每 ${refreshIntervalMin} 分钟` : '已关闭');
                 const label = refreshAll
-                  ? (refreshIntervalMin > 0 ? `${refreshIntervalMin}分钟(全部)` : '已关闭')
+                  ? (refreshIntervalMin > 0 ? `${smartRealtime ? '智能实时' : `${refreshIntervalMin}分钟`}(全部)` : '已关闭')
                   : inactiveMins > 0
-                    ? `${refreshIntervalMin > 0 ? `${refreshIntervalMin}m` : '关'} / 待命${fmtShort(inactiveMins)}`
-                    : (refreshIntervalMin > 0 ? `${refreshIntervalMin}分钟` : '已关闭');
+                    ? `${activeShort} / 待命${fmtShort(inactiveMins)}`
+                    : (smartRealtime ? '智能实时' : (refreshIntervalMin > 0 ? `${refreshIntervalMin}分钟` : '已关闭'));
                 const standbyDesc = refreshAll
-                  ? (refreshIntervalMin > 0 ? `与激活号同频(${refreshIntervalMin}分钟)` : '已关闭')
+                  ? (refreshIntervalMin > 0 ? `每 ${refreshIntervalMin} 分钟常规巡检` : '已关闭')
                   : inactiveMins > 0
                     ? `每 ${fmtShort(inactiveMins)}`
                     : '仅 7 天休眠保活';
@@ -1354,7 +1357,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                   <button
                     type="button"
                     className="btn-pill btn-soft btn-sm"
-                    title={`激活号：${refreshIntervalMin > 0 ? `每 ${refreshIntervalMin} 分钟` : '已关闭'} · 非使用中号：${standbyDesc}（点击前往系统设置调整）`}
+                    title={`激活号：${activeFull} · 非使用中号：${standbyDesc}（点击前往系统设置调整）`}
                     onClick={onOpenSettings}
                   >
                     ⚙ 自动刷新：{label}

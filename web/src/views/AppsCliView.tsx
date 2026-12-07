@@ -94,9 +94,15 @@ export const AppsCliView: React.FC<Props> = ({
 
   const codeText = (() => {
     if (cliTab === 'ps' && focusedSeat) {
+      if (focusedSeat.id === 'gemini-desktop') {
+        return `# Gemini Desktop 智能双模（官方客户端封禁 --proxy-server 且忽略环境变量）\n# · 模式 A（Clash 活跃引流态）：点击左侧「一键接管 / 专线启动」自动热桥接 PROCESS-NAME,Gemini.exe -> 127.0.0.1:${focusedPort}\n# · 模式 B（免 Clash 直连态）：使用独立桌面容器直通 127.0.0.1:${focusedPort}（不影响日常浏览器）\n$profileDir = Join-Path $HOME ".agent-proxy-hub\\profiles\\gemini-desktop\\default"\n$hostExe = @("$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe", "\${env:ProgramFiles(x86)}\\Microsoft\\Edge\\Application\\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1\nStart-Process -FilePath $hostExe -ArgumentList "--app=https://gemini.google.com","--user-data-dir=$profileDir","--proxy-server=http://127.0.0.1:${focusedPort}","--force-webrtc-ip-handling-policy=disable_non_proxied_udp","--no-first-run"`;
+      }
       return `# PowerShell · ${focusedSeat.name} 独立专线注入\n$env:HTTPS_PROXY="http://127.0.0.1:${focusedPort}"\n$env:HTTP_PROXY="http://127.0.0.1:${focusedPort}"\n$env:ALL_PROXY="socks5h://127.0.0.1:${focusedPort}"\n$env:NO_PROXY="${effectiveNoProxyWin}"\n${focusedCmdWin}`;
     }
     if (cliTab === 'zsh' && focusedSeat) {
+      if (focusedSeat.id === 'gemini-desktop') {
+        return `# Gemini Desktop 智能双模（macOS）\n# · 模式 A（Clash 活跃引流态）：点击「一键接管 / 专线启动」自动热桥接 PROCESS-NAME,Gemini -> 127.0.0.1:${focusedPort}\n# · 模式 B（免 Clash 直连态）：使用独立桌面容器直通 127.0.0.1:${focusedPort}\nPROFILE_DIR="$HOME/.agent-proxy-hub/profiles/gemini-desktop/default"\nmkdir -p "$PROFILE_DIR"\n"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --app="https://gemini.google.com" --user-data-dir="$PROFILE_DIR" --proxy-server="http://127.0.0.1:${focusedPort}" --force-webrtc-ip-handling-policy=disable_non_proxied_udp --no-first-run &`;
+      }
       return `# Zsh / macOS · ${focusedSeat.name} 独立专线注入\nexport HTTPS_PROXY="http://127.0.0.1:${focusedPort}"\nexport HTTP_PROXY="http://127.0.0.1:${focusedPort}"\nexport ALL_PROXY="socks5h://127.0.0.1:${focusedPort}"\nexport NO_PROXY="${effectiveNoProxyMac}"\n${focusedCmdMac}`;
     }
     if (cliTab === 'ssh' && focusedSeat) {
@@ -671,7 +677,13 @@ export const AppsCliView: React.FC<Props> = ({
                   <input
                     className="clean-input mono"
                     style={{ fontSize: 11.5 }}
-                    placeholder={data.os === 'mac' ? '例如：/Applications/Cursor.app' : '例如：D:\\Apps\\Cursor\\Cursor.exe'}
+                    placeholder={
+                      focusedSeat.id === 'gemini-desktop'
+                        ? (data.os === 'mac'
+                            ? '留空智能探测（支持指定 Gemini.app 或 Google Chrome 可执行文件）'
+                            : '留空智能探测（支持指定 Gemini.exe 或 chrome.exe / msedge.exe）')
+                        : (data.os === 'mac' ? '例如：/Applications/Cursor.app' : '例如：D:\\Apps\\Cursor\\Cursor.exe')
+                    }
                     value={customExeDraft}
                     onChange={e => setCustomExeDraft(e.target.value)}
                   />
