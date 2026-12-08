@@ -2,6 +2,23 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.7.0] - 2026-12-08
+
+### ✨ 多平台账号信息导出、卡片复选框多选与 `.aphbak` 加密备份闭环
+- **全平台卡片常驻复选框与多选批量交互（覆盖全部 20 款账号池平台）**：
+  - 所有账号卡片左上角新增常驻复选框（支持单选、`Shift + 点击` 区间连选、跨平台按账号 ID 累加勾选）；列表头部新增「全选当前列表（三态半选）/ 仅选有效号 / 导出已选 (N) / 清空选择」控制条。
+  - 顶部工具栏按钮随勾选数动态切换为 `⇡ 导出账号` / `⇡ 导出已选 (N)`，单张账号卡片底部新增快捷「导出」按钮，不破坏主列表多选集。
+- **四种导出格式与 100% 无损回导闭环**：
+  - **标准无损 JSON (`aph-accounts-bundle-v1`)**：支持单平台或全平台完整迁移（保留 `refresh_token`、`id_token`、密码/辅邮/2FA、`provider_meta`、`extra_secrets` 及配额快照；对 `Cursor / Copilot / Zed / Trae / Windsurf` 自动保留长效 `access_token`）。
+  - **单行分隔文本 (`TXT`)**：支持 `----` / `|` 复合列（`email----password----recovery_email----totp----token`）及纯令牌/Key 列表，与逐行导入解析器 100% 对称兼容。
+  - **Excel 资产盘点表格 (`CSV`)**：自动写入 `UTF-8 BOM`（Windows Excel 直开中文无乱码）并内置 `= + - @ \t \r` 公式注入转义防护。
+  - **口令加密备份包 (`.aphbak`)**：基于 PBKDF2-SHA256（100,000 次迭代）+ AES-256-GCM 封装 `aph-accounts-encrypted-v1` 信封；导入弹窗同步支持 `📂 读取文件`、自动检测加密包弹出解密口令框及跨平台备份包一键分发还原。
+- **精细凭据分级与安全红线**：
+  - 支持「完整迁移 / 仅认证令牌 / 安全脱敏台账（零凭据泄露，可选打码邮箱）」三档，导出弹窗内置防窥默认遮罩预览（隐私模式下强制锁定遮罩）。
+  - `POST /api/accounts/export` 与 `POST /api/accounts/export/reveal` 强制 `Sec-Fetch-Site` 同源校验、`Cache-Control: no-store`、`is_verify_only` 只读拦截与受控下载目录原子落盘（Unix `0600` 权限，支持一键打开所在文件夹）。
+
+---
+
 ## [v2.6.9] - 2026-12-07
 
 ### 🔧 修复 Clash Verge Service 模式下 Mihomo `SAFE_PATHS` 热重载失败问题

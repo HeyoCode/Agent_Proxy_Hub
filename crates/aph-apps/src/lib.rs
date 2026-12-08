@@ -1,5 +1,6 @@
 //! Agent Proxy Hub 23 款 AI 应用接管、Antigravity 多账号管理与多开实例隔离模块。
 
+pub mod account_export;
 pub mod agy_accounts;
 pub mod clash_bridge;
 pub mod instances;
@@ -10,6 +11,16 @@ pub mod phase3_accounts;
 pub mod phase4_accounts;
 pub mod takeover;
 
+pub use account_export::{
+    build_safe_export_filename, decrypt_accounts_aphbak, encrypt_accounts_aphbak, escape_csv_cell,
+    export_accounts_bundle, extra_secrets_map_to_json, is_aph_accounts_bundle,
+    is_encrypted_accounts_aphbak, is_safe_export_filename, mask_email_for_redacted,
+    mask_secret_preview_value, normalize_txt_delimiter, parse_aph_accounts_bundle,
+    platform_requires_access_token, AccountExportFormat, AccountExportOptions,
+    AccountExportSecretLevel, CrossPlatformBundleItem, EncryptedAccountsEnvelope,
+    ExportedAccountRecord, ExportedAccountsBundle, RenderedAccountExport,
+    ACCOUNT_EXPORT_ENCRYPTED_FORMAT, ACCOUNT_EXPORT_JSON_FORMAT,
+};
 pub use agy_accounts::{
     build_antigravity_credential_payload, build_google_oauth_authorize_url,
     decode_base32_rfc4648, decode_jwt_aud_unverified, decode_jwt_email_unverified,

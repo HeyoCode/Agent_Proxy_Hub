@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AccountImportPreviewItem,
+  AccountImportPreviewResponse,
   AccountPublicDto,
   AccountSecretsDto,
   AccountSwitchStep,
@@ -9,6 +9,7 @@ import {
   formatCompactTokens,
   normalizeAgyQuotaBuckets
 } from '../api';
+import { AccountExportModal } from './AccountExportModal';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { TierBadge } from './TierBadge';
 import { maskEmail, maskIp, maskSensitiveText } from '../privacy';
@@ -16,6 +17,9 @@ import { maskEmail, maskIp, maskSensitiveText } from '../privacy';
 interface Props {
   data: OverviewResponse;
   privacyMode?: boolean;
+  selectedAccountIds?: Set<string>;
+  onChangeSelectedAccountIds?: React.Dispatch<React.SetStateAction<Set<string>>>;
+  onOpenExport?: (opts?: { singleAccountId?: string }) => void;
   onReload: () => Promise<void>;
   onOpenSettings?: () => void;
   onToast: (msg: string) => void;
@@ -57,11 +61,42 @@ function formatExpiryLabel(expiryTimestamp: number, status: string): { text: str
 export const AntigravityAccountPool: React.FC<Props> = ({
   data,
   privacyMode = false,
+  selectedAccountIds: controlledSelectedIds,
+  onChangeSelectedAccountIds,
+  onOpenExport,
   onReload,
   onOpenSettings,
   onToast
 }) => {
   const accounts = data.accountPool?.accounts ?? [];
+  const totalAllPlatformAccounts = useMemo(() => {
+    const ids = new Set<string>();
+    for (const a of data.accountPool?.accounts ?? []) ids.add(a.id);
+    for (const p of data.platformPools ?? []) {
+      for (const a of p.accounts ?? []) ids.add(a.id);
+    }
+    return ids.size;
+  }, [data.accountPool, data.platformPools]);
+
+  // 多选复选框状态（优先受父层 MultiPlatformAccountPool 跨平台托管，独立挂载时自带回退状态）
+  const [localSelectedIds, setLocalSelectedIds] = useState<Set<string>>(new Set());
+  const selectedIds = controlledSelectedIds ?? localSelectedIds;
+  const setSelectedIds = onChangeSelectedAccountIds ?? setLocalSelectedIds;
+  const lastClickedIdxRef = useRef<number | null>(null);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+
+  // 独立挂载时的本地导出弹窗状态
+  const [localExportOpen, setLocalExportOpen] = useState(false);
+  const [localExportSingleId, setLocalExportSingleId] = useState<string | null>(null);
+
+  function triggerExport(opts?: { singleAccountId?: string }) {
+    if (onOpenExport) {
+      onOpenExport(opts);
+    } else {
+      setLocalExportSingleId(opts?.singleAccountId ?? null);
+      setLocalExportOpen(true);
+    }
+  }
   const activeAcctObj = accounts.find(a => a.isActive) ?? null;
   const activeEmailTop = data.accountPool?.activeEmail ?? activeAcctObj?.email ?? null;
   const agySeat = data.seats.find(s => s.id === 'agy');
@@ -109,25 +144,23 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const [oauthManualInput, setOauthManualInput] = useState('');
   const [oauthBusy, setOauthBusy] = useState(false);
 
-  // 弹窗 2：批量 / 单条导入 RT + 密码 + 辅邮 + 2FA
+  // 弹窗 2：批量 / 单条导入 RT + 密码 + 辅邮 + 2FA + .aphbak 解密
   const [rtOpen, setRtOpen] = useState(false);
   const [rtText, setRtText] = useState('');
+  const [rtPassphrase, setRtPassphrase] = useState('');
   const [rtNodeId, setRtNodeId] = useState<string>(agySeat?.boundNodeId ?? '');
   const [rtLabelPrefix, setRtLabelPrefix] = useState('');
   const [rtSkipVerify, setRtSkipVerify] = useState(false);
-  const [rtPreview, setRtPreview] = useState<{
-    total: number;
-    validCount: number;
-    credentialCount: number;
-    items: AccountImportPreviewItem[];
-  } | null>(null);
+  const [rtPreview, setRtPreview] = useState<AccountImportPreviewResponse | null>(null);
   const [rtImportResults, setRtImportResults] = useState<Array<{
     lineNumber: number;
+    platform?: string;
     ok: boolean;
     email?: string | null;
     message: string;
   }> | null>(null);
   const [rtImporting, setRtImporting] = useState(false);
+  const rtFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // 弹窗 3：编辑单账号备注与密码 / 辅邮 / 2FA 凭据
   const [editAccount, setEditAccount] = useState<AccountPublicDto | null>(null);
@@ -182,23 +215,114 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     });
   }, [accounts, searchText, statusFilter]);
 
-  // 实时预览 RT / 密码 / 2FA 导入文本（防抖 220ms）
+  const visibleSelectedCount = useMemo(
+    () => filteredAccounts.filter(a => selectedIds.has(a.id)).length,
+    [filteredAccounts, selectedIds]
+  );
+  const allVisibleSelected = filteredAccounts.length > 0 && visibleSelectedCount === filteredAccounts.length;
+  const someVisibleSelected = visibleSelectedCount > 0 && visibleSelectedCount < filteredAccounts.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  function handleToggleSelectCard(
+    acctId: string,
+    idx: number,
+    e: React.MouseEvent<HTMLInputElement> | React.ChangeEvent<HTMLInputElement>
+  ) {
+    const shiftKey = 'shiftKey' in e && Boolean(e.shiftKey);
+    const shouldCheck = !selectedIds.has(acctId);
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (shiftKey && lastClickedIdxRef.current !== null && lastClickedIdxRef.current < filteredAccounts.length) {
+        const start = Math.min(lastClickedIdxRef.current, idx);
+        const end = Math.max(lastClickedIdxRef.current, idx);
+        for (let i = start; i <= end; i++) {
+          const id = filteredAccounts[i]?.id;
+          if (!id) continue;
+          if (shouldCheck) next.add(id);
+          else next.delete(id);
+        }
+      } else {
+        if (shouldCheck) next.add(acctId);
+        else next.delete(acctId);
+      }
+      return next;
+    });
+    lastClickedIdxRef.current = idx;
+  }
+
+  function handleToggleSelectAllVisible() {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const a of filteredAccounts) next.delete(a.id);
+      } else {
+        for (const a of filteredAccounts) next.add(a.id);
+      }
+      return next;
+    });
+  }
+
+  function handleSelectOnlyValidVisible() {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      for (const a of filteredAccounts) {
+        if (a.status !== 'revoked' && a.status !== 'banned') {
+          next.add(a.id);
+        } else {
+          next.delete(a.id);
+        }
+      }
+      return next;
+    });
+  }
+
+  function handleClearSelection() {
+    setSelectedIds(new Set());
+    lastClickedIdxRef.current = null;
+  }
+
+  function handleReadRtImportFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === 'string' ? reader.result : '';
+      if (content) {
+        setRtText(content);
+        setRtImportResults(null);
+        onToast(`已载入文件：${file.name}`);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+    e.target.value = '';
+  }
+
+  // 实时预览 RT / 密码 / 2FA / .aphbak 导入文本（防抖 220ms）
   useEffect(() => {
     if (!rtOpen) return;
     if (!rtText.trim()) {
       setRtPreview(null);
       return;
     }
+    let alive = true;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await api.previewAgyImport(rtText);
-        setRtPreview(res);
+        const res = await api.previewAgyImport(rtText, rtPassphrase || undefined);
+        if (alive) setRtPreview(res);
       } catch {
-        setRtPreview(null);
+        if (alive) setRtPreview(null);
       }
     }, 220);
-    return () => window.clearTimeout(timer);
-  }, [rtOpen, rtText]);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [rtOpen, rtText, rtPassphrase]);
 
   // 展开凭据抽屉时的 1s TOTP 倒计时（归零自动静默续刷验证码）
   const vaultReqSeqRef = useRef(0);
@@ -511,22 +635,27 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         rawText: rtText,
         boundNodeId: rtNodeId || undefined,
         labelPrefix: rtLabelPrefix.trim() || undefined,
-        skipVerify: rtSkipVerify
+        skipVerify: rtSkipVerify,
+        passphrase: rtPassphrase || undefined
       });
       await onReload();
       if (res.failedCount === 0 && res.importedCount > 0) {
         setRtOpen(false);
         setRtText('');
+        setRtPassphrase('');
         setRtPreview(null);
         setRtImportResults(null);
       } else {
         setRtImportResults(res.results ?? []);
       }
       const firstErr = (res.results ?? []).find(r => !r.ok)?.message;
+      const platHint = res.crossPlatform && (res.importedPlatforms?.length ?? 0) > 1
+        ? `（跨 ${res.importedPlatforms!.length} 个平台自动还原）`
+        : '';
       onToast(
         firstErr
           ? `导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条（${firstErr}）`
-          : `导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条`
+          : `导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条${platHint}`
       );
     } catch (err) {
       onToast(err instanceof Error ? err.message : '导入失败');
@@ -624,6 +753,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           </button>
           <button
             type="button"
+            className={`btn-pill ${selectedIds.size > 0 ? 'btn-primary' : 'btn-soft'} btn-sm`}
+            disabled={totalAllPlatformAccounts === 0}
+            title="导出已勾选账号、当前平台或全部 20 平台加密备份"
+            onClick={() => triggerExport()}
+          >
+            {selectedIds.size > 0 ? `⇡ 导出已选 (${selectedIds.size})` : '⇡ 导出账号'}
+          </button>
+          <button
+            type="button"
             className="btn-pill btn-soft btn-sm"
             disabled={capturingLocal}
             onClick={handleCaptureLocal}
@@ -718,6 +856,61 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       </div>
 
       {/* 切号流水线进度反馈 */}
+      {accounts.length > 0 && (
+        <div className={`agy-bulk-select-bar ${selectedIds.size > 0 ? 'has-selection' : ''}`}>
+          <div className="agy-bulk-left">
+            <label className="agy-bulk-check-label" title="全选或取消全选当前可见列表（卡片支持 Shift + 点击区间连选）">
+              <input
+                ref={selectAllRef}
+                type="checkbox"
+                className="agy-select-check-input"
+                checked={allVisibleSelected}
+                onChange={handleToggleSelectAllVisible}
+              />
+              <span>全选当前列表 ({filteredAccounts.length})</span>
+            </label>
+            <button
+              type="button"
+              className="btn-pill btn-soft btn-xs"
+              onClick={handleSelectOnlyValidVisible}
+            >
+              仅选有效号
+            </button>
+            {selectedIds.size > 0 && (
+              <span className="agy-pill indigo mono">
+                {selectedIds.size > visibleSelectedCount
+                  ? `本页 ${visibleSelectedCount} / 跨平台共选 ${selectedIds.size} 个`
+                  : `已选 ${selectedIds.size} 个`}
+              </span>
+            )}
+          </div>
+          <div className="agy-bulk-right">
+            {selectedIds.size > 0 ? (
+              <>
+                <button
+                  type="button"
+                  className="btn-pill btn-primary btn-xs"
+                  onClick={() => triggerExport()}
+                >
+                  ⇡ 导出已选 ({selectedIds.size})
+                </button>
+                <button
+                  type="button"
+                  className="btn-pill btn-soft btn-xs"
+                  onClick={handleClearSelection}
+                >
+                  清空选择
+                </button>
+              </>
+            ) : (
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                勾选卡片可批量或跨平台导出 · 支持 Shift 连选
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {switchBanner && (
         <div className="agy-switch-banner">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
@@ -778,14 +971,29 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             const isLowQuota = !isCritQuota && minRemainingPct !== null && minRemainingPct <= 20;
             const syncRel = formatRelativeSync(acct.quota?.fetchedAt ?? acct.lastRefreshedAt);
             const showActiveTelemetry = acct.isActive && agyQuotaTelemetry && (agyQuotaTelemetry.todayTokens > 0 || (agyQuotaTelemetry.todayRequests ?? 0) > 0);
+            const isSelected = selectedIds.has(acct.id);
 
             return (
               <div
                 key={acct.id}
-                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''} ${(isLowQuota || isCritQuota) && acct.status !== 'revoked' ? 'is-low' : ''}`}
+                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''} ${(isLowQuota || isCritQuota) && acct.status !== 'revoked' ? 'is-low' : ''} ${isSelected ? 'is-selected' : ''}`}
               >
                 <div className="agy-card-head">
                   <div className="agy-card-id">
+                    <label
+                      className="agy-select-check-wrap"
+                      title="勾选导出此账号（按住 Shift 点击支持区间连选）"
+                      onClick={e => e.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        className="agy-select-check-input"
+                        checked={isSelected}
+                        aria-label={`选择导出账号 ${acct.email}`}
+                        onClick={e => handleToggleSelectCard(acct.id, idx, e)}
+                        onChange={() => {}}
+                      />
+                    </label>
                     <div
                       className="agy-avatar"
                       style={{ background: AVATAR_GRADIENTS[idx % AVATAR_GRADIENTS.length] }}
@@ -1118,6 +1326,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                     <button
                       type="button"
                       className="btn-pill btn-soft btn-xs"
+                      title="快捷导出该账号信息或凭据"
+                      onClick={() => triggerExport({ singleAccountId: acct.id })}
+                    >
+                      导出
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-pill btn-soft btn-xs"
                       title="编辑备注与密码 / 2FA 凭据档案"
                       onClick={() => openEditModal(acct)}
                     >
@@ -1286,18 +1502,37 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             </div>
 
             <div className="agy-field">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <label className="agy-field-label">粘贴导入内容（每行一条或 JSON 数组）</label>
-                {rtPreview && (
-                  <span className="agy-pill emerald">
-                    识别 {rtPreview.validCount}/{rtPreview.total} 条有效 · 含 {rtPreview.credentialCount} 组密码/2FA
-                  </span>
-                )}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <label className="agy-field-label">粘贴导入内容（支持 RT / JSON / APH 跨平台包 / .aphbak 加密包）</label>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    ref={rtFileInputRef}
+                    type="file"
+                    accept=".json,.txt,.aphbak,.csv"
+                    style={{ display: 'none' }}
+                    onChange={handleReadRtImportFile}
+                  />
+                  <button
+                    type="button"
+                    className="vault-tiny-btn"
+                    onClick={() => rtFileInputRef.current?.click()}
+                  >
+                    📂 读取文件
+                  </button>
+                  {rtPreview && !rtPreview.requiresPassphrase && (
+                    <span className="agy-pill emerald">
+                      识别 {rtPreview.validCount}/{rtPreview.total} 条有效
+                      {rtPreview.isBundle && (rtPreview.platforms?.length ?? 0) > 1
+                        ? ` · 跨 ${rtPreview.platforms!.length} 平台`
+                        : ` · 含 ${rtPreview.credentialCount} 组密码/2FA`}
+                    </span>
+                  )}
+                </div>
               </div>
               <textarea
                 className="nordic-textarea mono"
                 rows={4}
-                placeholder={'1//0g...\nuser@gmail.com----Password123----backup@outlook.com----JBSWY3DPEHPK3PXP----1//0g...'}
+                placeholder={'1//0g...\nuser@gmail.com----Password123----backup@outlook.com----JBSWY3DPEHPK3PXP----1//0g...\n或粘贴 / 读取 .json / .aphbak 备份文件'}
                 value={rtText}
                 onChange={e => {
                   setRtText(e.target.value);
@@ -1305,6 +1540,31 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 }}
               />
             </div>
+
+            {(rtPreview?.requiresPassphrase || rtPreview?.encryptedBackup || rtText.includes('aph-accounts-encrypted-v1')) && (
+              <div className="agy-passphrase-box">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <label className="agy-field-label" style={{ color: 'var(--accent-indigo)' }}>
+                    🔐 检测到 .aphbak 口令加密备份包，请输入解密口令
+                  </label>
+                  {rtPreview?.encryptedBackup && !rtPreview.requiresPassphrase && (
+                    <span className="agy-pill emerald">解密成功 ✓</span>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  className="nordic-input mono"
+                  placeholder="输入导出该 .aphbak 文件时设置的加密口令"
+                  value={rtPassphrase}
+                  onChange={e => setRtPassphrase(e.target.value)}
+                />
+                {rtPreview?.decryptError && (
+                  <div style={{ fontSize: 11.5, color: 'var(--accent-coral-text)' }}>
+                    {rtPreview.decryptError}
+                  </div>
+                )}
+              </div>
+            )}
 
             {rtImportResults && rtImportResults.some(r => !r.ok) && (() => {
               const okCnt = rtImportResults.filter(r => r.ok).length;
@@ -1347,11 +1607,20 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               <div className="agy-parse-preview">
                 {rtPreview.items.slice(0, 6).map(item => (
                   <div key={item.lineNumber} className="agy-parse-row">
-                    <span className="mono" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      #{item.lineNumber} {item.email || '(待经专线换取邮箱)'}
+                    <span className="mono" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      {item.platformName && <span className="agy-pill slate">{item.platformName}</span>}
+                      <span>#{item.lineNumber} {item.email || '(待经专线换取邮箱)'}</span>
                     </span>
                     <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                      {item.hasRefreshToken ? <span className="agy-pill emerald">RT ✓</span> : <span className="agy-pill coral">缺 RT</span>}
+                      {item.hasRefreshToken ? (
+                        <span className="agy-pill emerald">RT ✓</span>
+                      ) : item.hasAccessToken ? (
+                        <span className="agy-pill emerald">Token ✓</span>
+                      ) : item.hasApiKey ? (
+                        <span className="agy-pill indigo">Key ✓</span>
+                      ) : (
+                        <span className="agy-pill coral">缺凭据</span>
+                      )}
                       {item.hasPassword && <span className="agy-pill indigo">密码 ✓</span>}
                       {item.hasTotp && <span className="agy-pill emerald">2FA ✓</span>}
                       {item.hasRecoveryEmail && <span className="agy-pill slate">辅邮 ✓</span>}
@@ -1531,6 +1800,23 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             </div>
           </form>
         </div>
+      )}
+
+      {!onOpenExport && (
+        <AccountExportModal
+          open={localExportOpen}
+          onClose={() => {
+            setLocalExportOpen(false);
+            setLocalExportSingleId(null);
+          }}
+          data={data}
+          currentPlatform="antigravity"
+          currentPlatformName="Antigravity"
+          initialSelectedIds={localExportSingleId ? [localExportSingleId] : Array.from(selectedIds)}
+          singleCardMode={Boolean(localExportSingleId)}
+          privacyMode={privacyMode}
+          onToast={onToast}
+        />
       )}
     </div>
   );

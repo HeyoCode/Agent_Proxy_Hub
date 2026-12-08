@@ -863,7 +863,43 @@ pub async fn api_list_agy_accounts(State(coord): State<Arc<HubCoordinator>>) -> 
 pub async fn api_preview_agy_import(
     Json(req): Json<AccountImportPreviewRequest>,
 ) -> ApiResult {
-    let items = parse_account_import_batch(&req.raw_text);
+    let raw_for_legacy = match crate::account_export_api::preprocess_import_payload(
+        &req.raw_text,
+        req.passphrase.as_deref(),
+        "antigravity",
+    ) {
+        crate::account_export_api::ImportPreprocessOutcome::NeedsPassphrase => {
+            return ok_json(json!({
+                "total": 0,
+                "validCount": 0,
+                "credentialCount": 0,
+                "encryptedBackup": true,
+                "requiresPassphrase": true,
+                "message": "检测到 .aphbak 口令加密备份包，请输入导出时设置的口令后解析预览。",
+                "items": [],
+            }));
+        }
+        crate::account_export_api::ImportPreprocessOutcome::DecryptError(msg) => {
+            return ok_json(json!({
+                "total": 0,
+                "validCount": 0,
+                "credentialCount": 0,
+                "encryptedBackup": true,
+                "requiresPassphrase": true,
+                "decryptError": msg,
+                "items": [],
+            }));
+        }
+        crate::account_export_api::ImportPreprocessOutcome::CrossPlatformBundle {
+            items,
+            from_encrypted,
+        } => {
+            return crate::account_export_api::build_bundle_preview_response(&items, from_encrypted);
+        }
+        crate::account_export_api::ImportPreprocessOutcome::StandardText(text) => text,
+    };
+
+    let items = parse_account_import_batch(&raw_for_legacy);
     let valid_count = items.iter().filter(|i| i.valid).count();
     let credential_count = items
         .iter()
@@ -900,7 +936,37 @@ pub async fn api_import_agy_rt(
     State(coord): State<Arc<HubCoordinator>>,
     Json(req): Json<AccountImportRtRequest>,
 ) -> ApiResult {
-    let parsed = parse_account_import_batch(&req.raw_text);
+    let raw_for_legacy = match crate::account_export_api::preprocess_import_payload(
+        &req.raw_text,
+        req.passphrase.as_deref(),
+        "antigravity",
+    ) {
+        crate::account_export_api::ImportPreprocessOutcome::NeedsPassphrase => {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "检测到 .aphbak 口令加密备份包，请先输入解密口令。",
+            );
+        }
+        crate::account_export_api::ImportPreprocessOutcome::DecryptError(msg) => {
+            return err_json(StatusCode::BAD_REQUEST, msg);
+        }
+        crate::account_export_api::ImportPreprocessOutcome::CrossPlatformBundle {
+            items,
+            from_encrypted,
+        } => {
+            return crate::account_export_api::import_cross_platform_bundle(
+                coord,
+                "antigravity",
+                items,
+                &req,
+                from_encrypted,
+            )
+            .await;
+        }
+        crate::account_export_api::ImportPreprocessOutcome::StandardText(text) => text,
+    };
+
+    let parsed = parse_account_import_batch(&raw_for_legacy);
     if parsed.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "未检测到任何可导入内容");
     }

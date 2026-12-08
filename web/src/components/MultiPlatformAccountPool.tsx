@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AccountImportPreviewItem,
+  AccountImportPreviewResponse,
   AccountPlatformId,
   AccountPublicDto,
   AccountSecretsDto,
@@ -10,6 +10,7 @@ import {
   normalizeAgyQuotaBuckets,
   seatIdToAccountPlatform
 } from '../api';
+import { AccountExportModal } from './AccountExportModal';
 import { AntigravityAccountPool } from './AntigravityAccountPool';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { SeatBrandIcon } from './Icons';
@@ -609,14 +610,56 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
   const [akNodeId, setAkNodeId] = useState('');
   const [akSaving, setAkSaving] = useState(false);
 
+  // 跨平台全局多选复选框状态 & 统一导出弹窗状态
+  const [selectedAccountIds, setSelectedAccountIds] = useState<Set<string>>(new Set());
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportSingleId, setExportSingleId] = useState<string | null>(null);
+  const lastClickedIdxRef = useRef<number | null>(null);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const allExistingAccountIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const a of data.accountPool?.accounts ?? []) ids.add(a.id);
+    for (const p of data.platformPools ?? []) {
+      for (const a of p.accounts ?? []) ids.add(a.id);
+    }
+    return ids;
+  }, [data.accountPool, data.platformPools]);
+
+  // 自动清理已被删除的选中 ID，避免悬空计数
+  useEffect(() => {
+    setSelectedAccountIds(prev => {
+      let changed = false;
+      for (const id of prev) {
+        if (!allExistingAccountIds.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (allExistingAccountIds.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [allExistingAccountIds]);
+
+  function openExportModal(opts?: { singleAccountId?: string }) {
+    setExportSingleId(opts?.singleAccountId ?? null);
+    setExportOpen(true);
+  }
+
   // 批量导入弹窗
   const [importOpen, setImportOpen] = useState(false);
   const [importText, setImportText] = useState('');
+  const [importPassphrase, setImportPassphrase] = useState('');
   const [importNodeId, setImportNodeId] = useState('');
   const [importLabelPrefix, setImportLabelPrefix] = useState('');
   const [importSkipVerify, setImportSkipVerify] = useState(false);
-  const [importPreview, setImportPreview] = useState<{ total: number; validCount: number; credentialCount: number; items: AccountImportPreviewItem[] } | null>(null);
-  const [importResults, setImportResults] = useState<Array<{ lineNumber: number; ok: boolean; email?: string | null; message: string }> | null>(null);
+  const [importPreview, setImportPreview] = useState<AccountImportPreviewResponse | null>(null);
+  const [importResults, setImportResults] = useState<Array<{ lineNumber: number; platform?: string; ok: boolean; email?: string | null; message: string }> | null>(null);
   const [importing, setImporting] = useState(false);
 
   useEffect(() => {
@@ -666,6 +709,8 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     setOauthManualInput('');
     setImportPreview(null);
     setImportResults(null);
+    setImportPassphrase('');
+    lastClickedIdxRef.current = null;
   }, [activePlatform]);
 
   // 同步当前席位默认线路到各弹窗默认选项
@@ -702,7 +747,94 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     return counts;
   }, [accounts, data.nodes, seat?.boundNodeId]);
 
-  // 导入文本防抖预览（含平台切页竞态保护）
+  const visibleSelectedCount = useMemo(
+    () => accounts.filter(a => selectedAccountIds.has(a.id)).length,
+    [accounts, selectedAccountIds]
+  );
+  const allVisibleSelected = accounts.length > 0 && visibleSelectedCount === accounts.length;
+  const someVisibleSelected = visibleSelectedCount > 0 && visibleSelectedCount < accounts.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected, activePlatform]);
+
+  function handleToggleSelectCard(
+    acctId: string,
+    idx: number,
+    e: React.MouseEvent<HTMLInputElement> | React.ChangeEvent<HTMLInputElement>
+  ) {
+    const shiftKey = 'shiftKey' in e && Boolean(e.shiftKey);
+    const shouldCheck = !selectedAccountIds.has(acctId);
+    setSelectedAccountIds(prev => {
+      const next = new Set(prev);
+      if (shiftKey && lastClickedIdxRef.current !== null && lastClickedIdxRef.current < accounts.length) {
+        const start = Math.min(lastClickedIdxRef.current, idx);
+        const end = Math.max(lastClickedIdxRef.current, idx);
+        for (let i = start; i <= end; i++) {
+          const id = accounts[i]?.id;
+          if (!id) continue;
+          if (shouldCheck) next.add(id);
+          else next.delete(id);
+        }
+      } else {
+        if (shouldCheck) next.add(acctId);
+        else next.delete(acctId);
+      }
+      return next;
+    });
+    lastClickedIdxRef.current = idx;
+  }
+
+  function handleToggleSelectAllVisible() {
+    setSelectedAccountIds(prev => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const a of accounts) next.delete(a.id);
+      } else {
+        for (const a of accounts) next.add(a.id);
+      }
+      return next;
+    });
+  }
+
+  function handleSelectOnlyValidVisible() {
+    setSelectedAccountIds(prev => {
+      const next = new Set(prev);
+      for (const a of accounts) {
+        if (a.status !== 'revoked' && a.status !== 'banned') {
+          next.add(a.id);
+        } else {
+          next.delete(a.id);
+        }
+      }
+      return next;
+    });
+  }
+
+  function handleClearSelection() {
+    setSelectedAccountIds(new Set());
+    lastClickedIdxRef.current = null;
+  }
+
+  function handleReadImportFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = typeof reader.result === 'string' ? reader.result : '';
+      if (content) {
+        setImportText(content);
+        setImportResults(null);
+        onToast(`已载入文件：${file.name}`);
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+    e.target.value = '';
+  }
+
+  // 导入文本防抖预览（含 .aphbak 口令与平台切页竞态保护）
   useEffect(() => {
     if (!importOpen || activePlatform === 'antigravity') return;
     if (!importText.trim()) {
@@ -713,7 +845,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     const targetPlatform = activePlatform;
     const timer = window.setTimeout(async () => {
       try {
-        const res = await api.previewPlatformImport(targetPlatform, importText);
+        const res = await api.previewPlatformImport(targetPlatform, importText, importPassphrase || undefined);
         if (!alive || activePlatformRef.current !== targetPlatform) return;
         setImportPreview(res);
       } catch {
@@ -725,7 +857,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [importOpen, importText, activePlatform]);
+  }, [importOpen, importText, importPassphrase, activePlatform]);
 
   // OAuth / Device Code 状态轮询（防重叠请求 + 终态清理）
   useEffect(() => {
@@ -1099,17 +1231,22 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
         rawText: importText,
         boundNodeId: importNodeId || undefined,
         labelPrefix: importLabelPrefix.trim() || undefined,
-        skipVerify: importSkipVerify
+        skipVerify: importSkipVerify,
+        passphrase: importPassphrase || undefined
       });
       await onReload();
       if (res.failedCount === 0 && res.importedCount > 0) {
         setImportOpen(false);
         setImportText('');
+        setImportPassphrase('');
         setImportPreview(null);
       } else {
         setImportResults(res.results ?? []);
       }
-      onToast(`导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条`);
+      const platHint = res.crossPlatform && (res.importedPlatforms?.length ?? 0) > 1
+        ? `（跨 ${res.importedPlatforms!.length} 个平台自动还原）`
+        : '';
+      onToast(`导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条${platHint}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '批量导入失败');
     } finally {
@@ -1210,11 +1347,14 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
         })()}
       </div>
 
-      {/* Antigravity 直接复用已深度打磨的现有池组件（零回归） */}
+      {/* Antigravity 直接复用已深度打磨的现有池组件（共享跨平台多选集与统一导出弹窗） */}
       {activePlatform === 'antigravity' ? (
         <AntigravityAccountPool
           data={data}
           privacyMode={privacyMode}
+          selectedAccountIds={selectedAccountIds}
+          onChangeSelectedAccountIds={setSelectedAccountIds}
+          onOpenExport={openExportModal}
           onReload={onReload}
           onOpenSettings={onOpenSettings}
           onToast={onToast}
@@ -1313,6 +1453,15 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                 }}
               >
                 ⇣ 导入凭据 / JSON
+              </button>
+              <button
+                type="button"
+                className={`btn-pill ${selectedAccountIds.size > 0 ? 'btn-primary' : 'btn-soft'} btn-sm`}
+                disabled={allExistingAccountIds.size === 0}
+                title="导出已勾选账号、当前平台或全部 20 平台加密备份"
+                onClick={() => openExportModal()}
+              >
+                {selectedAccountIds.size > 0 ? `⇡ 导出已选 (${selectedAccountIds.size})` : '⇡ 导出账号'}
               </button>
               <button
                 type="button"
@@ -1433,6 +1582,61 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
               )}
             </div>
           </div>
+
+          {accounts.length > 0 && (
+            <div className={`agy-bulk-select-bar ${selectedAccountIds.size > 0 ? 'has-selection' : ''}`}>
+              <div className="agy-bulk-left">
+                <label className="agy-bulk-check-label" title="全选或取消全选当前平台全部账号（卡片支持 Shift + 点击区间连选）">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    className="agy-select-check-input"
+                    checked={allVisibleSelected}
+                    onChange={handleToggleSelectAllVisible}
+                  />
+                  <span>全选当前列表 ({accounts.length})</span>
+                </label>
+                <button
+                  type="button"
+                  className="btn-pill btn-soft btn-xs"
+                  onClick={handleSelectOnlyValidVisible}
+                >
+                  仅选有效号
+                </button>
+                {selectedAccountIds.size > 0 && (
+                  <span className="agy-pill indigo mono">
+                    {selectedAccountIds.size > visibleSelectedCount
+                      ? `本页 ${visibleSelectedCount} / 跨平台共选 ${selectedAccountIds.size} 个`
+                      : `已选 ${selectedAccountIds.size} 个`}
+                  </span>
+                )}
+              </div>
+              <div className="agy-bulk-right">
+                {selectedAccountIds.size > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-pill btn-primary btn-xs"
+                      onClick={() => openExportModal()}
+                    >
+                      ⇡ 导出已选 ({selectedAccountIds.size})
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-pill btn-soft btn-xs"
+                      onClick={handleClearSelection}
+                    >
+                      清空选择
+                    </button>
+                  </>
+                ) : (
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    勾选卡片可批量或跨平台导出 · 支持 Shift 连选
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {switchBanner && (
             <div className="agy-switch-banner">
@@ -1563,13 +1767,29 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                   acct.providerMeta?.idc_region ||
                   '';
 
+                const isSelected = selectedAccountIds.has(acct.id);
+
                 return (
                   <div
                     key={acct.id}
-                    className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''} ${isBanned ? 'is-banned' : ''}`}
+                    className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''} ${isBanned ? 'is-banned' : ''} ${isSelected ? 'is-selected' : ''}`}
                   >
                     <div className="agy-card-head">
                       <div className="agy-card-id">
+                        <label
+                          className="agy-select-check-wrap"
+                          title="勾选导出此账号（按住 Shift 点击支持区间连选）"
+                          onClick={e => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            className="agy-select-check-input"
+                            checked={isSelected}
+                            aria-label={`选择导出账号 ${acct.email}`}
+                            onClick={e => handleToggleSelectCard(acct.id, idx, e)}
+                            onChange={() => {}}
+                          />
+                        </label>
                         <div className="agy-avatar" style={{ background: isBanned ? 'linear-gradient(135deg,#E11D48,#9F1239)' : AVATAR_GRADIENTS[idx % AVATAR_GRADIENTS.length] }}>
                           {initial}
                         </div>
@@ -1860,6 +2080,15 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                             ↻
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="btn-pill btn-soft btn-xs"
+                          disabled={isBusy}
+                          title="快捷导出该账号信息或凭据"
+                          onClick={() => openExportModal({ singleAccountId: acct.id })}
+                        >
+                          导出
+                        </button>
                         <button
                           type="button"
                           className="btn-pill btn-soft btn-xs"
@@ -2199,22 +2428,95 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                   </button>
                 </div>
                 <div className="agy-field">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <label className="agy-field-label">粘贴导入内容</label>
-                    {importPreview && (
-                      <span className="agy-pill emerald">
-                        识别 {importPreview.validCount}/{importPreview.total} 条有效
-                      </span>
-                    )}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <label className="agy-field-label">粘贴导入内容（支持 APH 跨平台 JSON 与 .aphbak 加密包）</label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        ref={importFileInputRef}
+                        type="file"
+                        accept=".json,.txt,.aphbak,.csv"
+                        style={{ display: 'none' }}
+                        onChange={handleReadImportFile}
+                      />
+                      <button
+                        type="button"
+                        className="vault-tiny-btn"
+                        onClick={() => importFileInputRef.current?.click()}
+                      >
+                        📂 读取文件
+                      </button>
+                      {importPreview && !importPreview.requiresPassphrase && (
+                        <span className="agy-pill emerald">
+                          识别 {importPreview.validCount}/{importPreview.total} 条有效
+                          {importPreview.isBundle && (importPreview.platforms?.length ?? 0) > 1
+                            ? ` · 跨 ${importPreview.platforms!.length} 平台`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <textarea
                     className="nordic-textarea mono"
                     rows={5}
-                    placeholder={spec.importHint}
+                    placeholder={`${spec.importHint}\n也可直接粘贴或读取 .json / .aphbak 备份文件`}
                     value={importText}
                     onChange={e => setImportText(e.target.value)}
                   />
                 </div>
+                {(importPreview?.requiresPassphrase || importPreview?.encryptedBackup || importText.includes('aph-accounts-encrypted-v1')) && (
+                  <div className="agy-passphrase-box">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <label className="agy-field-label" style={{ color: 'var(--accent-indigo)' }}>
+                        🔐 检测到 .aphbak 口令加密备份包，请输入解密口令
+                      </label>
+                      {importPreview?.encryptedBackup && !importPreview.requiresPassphrase && (
+                        <span className="agy-pill emerald">解密成功 ✓</span>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      className="nordic-input mono"
+                      placeholder="输入导出该 .aphbak 文件时设置的加密口令"
+                      value={importPassphrase}
+                      onChange={e => setImportPassphrase(e.target.value)}
+                    />
+                    {importPreview?.decryptError && (
+                      <div style={{ fontSize: 11.5, color: 'var(--accent-coral-text)' }}>
+                        {importPreview.decryptError}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {importPreview && importPreview.items.length > 0 && (
+                  <div className="agy-parse-preview">
+                    {importPreview.items.slice(0, 5).map(item => (
+                      <div key={item.lineNumber} className="agy-parse-row">
+                        <span className="mono" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          {item.platformName && <span className="agy-pill slate">{item.platformName}</span>}
+                          <span>#{item.lineNumber} {item.email ? maskEmail(item.email, privacyMode) : '(导入识别中)'}</span>
+                        </span>
+                        <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                          {item.hasRefreshToken ? (
+                            <span className="agy-pill emerald">RT ✓</span>
+                          ) : item.hasAccessToken ? (
+                            <span className="agy-pill emerald">Token ✓</span>
+                          ) : item.hasApiKey ? (
+                            <span className="agy-pill indigo">Key ✓</span>
+                          ) : (
+                            <span className="agy-pill coral">缺凭据</span>
+                          )}
+                          {item.hasPassword && <span className="agy-pill indigo">密码 ✓</span>}
+                          {item.hasTotp && <span className="agy-pill emerald">2FA ✓</span>}
+                        </span>
+                      </div>
+                    ))}
+                    {importPreview.items.length > 5 && (
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        ... 另有 {importPreview.items.length - 5} 条待导入
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <div className="agy-field">
                     <label className="agy-field-label">统一绑定出口线路</label>
@@ -2348,6 +2650,22 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
           )}
         </div>
       )}
+
+      {/* 全平台统一账号导出弹窗（支持跨平台多选集、单卡快捷导出与 4 种格式） */}
+      <AccountExportModal
+        open={exportOpen}
+        onClose={() => {
+          setExportOpen(false);
+          setExportSingleId(null);
+        }}
+        data={data}
+        currentPlatform={activePlatform}
+        currentPlatformName={spec.name}
+        initialSelectedIds={exportSingleId ? [exportSingleId] : Array.from(selectedAccountIds)}
+        singleCardMode={Boolean(exportSingleId)}
+        privacyMode={privacyMode}
+        onToast={onToast}
+      />
     </div>
   );
 };

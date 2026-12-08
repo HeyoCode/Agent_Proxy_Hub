@@ -1456,3 +1456,390 @@ async fn rt_anti_expiry_disk_absorption_rotated_writeback_and_per_account_mutex(
 
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn account_export_formats_security_and_encrypted_roundtrip_e2e() {
+    use aph_core::{AccountQuotaBucket, AccountQuotaSnapshot, HubStateStore, ManagedAccount};
+
+    let tmp_hub = tempfile::tempdir().expect("hub dir");
+    let tmp_home = tempfile::tempdir().expect("home dir");
+
+    // 预置全禁用席位状态，确保非只读模式测试绝不绑定 1789x 端口干扰宿主进程
+    let store = HubStateStore::new(Some(tmp_hub.path())).expect("init store");
+    let mut init_doc = store.load_or_create_default().expect("default doc");
+    for s in &mut init_doc.seats {
+        s.enabled = false;
+    }
+
+    let mut agy = ManagedAccount {
+        id: "acct_exp_agy".to_string(),
+        platform: "antigravity".to_string(),
+        email: "alice.export@gmail.com".to_string(),
+        display_name: Some("Alice Export".to_string()),
+        label: Some("主力号".to_string()),
+        source: "oauth".to_string(),
+        auth_mode: "oauth".to_string(),
+        plan_tier: Some("ULTRA".to_string()),
+        refresh_token: Some("1//0g_EXPORT_E2E_AGY_REFRESH_TOKEN".to_string()),
+        access_token: Some("ya29.SHORT_LIVED_AGY_AT".to_string()),
+        id_token: Some("eyJ.agy.idtoken.e2e".to_string()),
+        expiry_timestamp: 1_900_000_000,
+        account_password: Some("ExportPwd#2026".to_string()),
+        recovery_email: Some("recover.alice@outlook.com".to_string()),
+        totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+        status: "valid".to_string(),
+        quota: Some(AccountQuotaSnapshot {
+            plan_tier: Some("ULTRA".to_string()),
+            plan_label: Some("Google AI Ultra".to_string()),
+            buckets: vec![
+                AccountQuotaBucket {
+                    key: "gemini:5h".to_string(),
+                    label: "Gemini 5h".to_string(),
+                    period: Some("5h".to_string()),
+                    remaining_percent: 91,
+                    ..Default::default()
+                },
+                AccountQuotaBucket {
+                    key: "gemini:weekly".to_string(),
+                    label: "Gemini 7d".to_string(),
+                    period: Some("weekly".to_string()),
+                    remaining_percent: 73,
+                    ..Default::default()
+                },
+            ],
+            source: "cloudcode".to_string(),
+            fetched_at: None,
+            error: None,
+        }),
+        ..ManagedAccount::default()
+    };
+    agy.provider_meta
+        .insert("region_edition".to_string(), "intl".to_string());
+
+    let mut cursor = ManagedAccount {
+        id: "acct_exp_cur".to_string(),
+        platform: "cursor".to_string(),
+        email: "=HYPERLINK(\"http://evil\")@bad.test".to_string(),
+        label: Some("+SUM(1,2) 恶意公式测试".to_string()),
+        source: "local".to_string(),
+        auth_mode: "oauth".to_string(),
+        plan_tier: Some("PRO".to_string()),
+        refresh_token: None,
+        access_token: Some("eyJhbGciOiJIUzI1NiJ9.cursor_persistent_token.sig".to_string()),
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    cursor
+        .provider_meta
+        .insert("auth_id".to_string(), "auth0|cursor_e2e".to_string());
+
+    let mut kiro = ManagedAccount {
+        id: "acct_exp_kiro".to_string(),
+        platform: "kiro".to_string(),
+        email: "builder.e2e@aws.dev".to_string(),
+        source: "device_code".to_string(),
+        auth_mode: "device_code".to_string(),
+        refresh_token: Some("aor_kiro_e2e_rt_123456".to_string()),
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    kiro.provider_meta
+        .insert("idc_region".to_string(), "us-east-1".to_string());
+    kiro.set_extra_secret_field("kiro_client_id", Some("kiro_cid_e2e".to_string()));
+    kiro.set_extra_secret_field("kiro_client_secret", Some("kiro_csec_e2e_secret".to_string()));
+
+    let mut deepseek = ManagedAccount {
+        id: "acct_exp_ds".to_string(),
+        platform: "deepseek-harness".to_string(),
+        email: "DeepSeek 专线 Key".to_string(),
+        label: Some("DeepSeek 专线 Key".to_string()),
+        source: "api_key".to_string(),
+        auth_mode: "api_key".to_string(),
+        plan_tier: Some("API KEY".to_string()),
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    deepseek.set_api_key_secret(Some("sk-deepseek-e2e-live-key-9999".to_string()));
+    deepseek.provider_meta.insert(
+        "api_base_url".to_string(),
+        "https://api.deepseek.com/v1".to_string(),
+    );
+
+    init_doc.accounts = vec![agy, cursor, kiro, deepseek];
+    store.save(&init_doc).expect("save seeded doc");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: None,
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+
+    // 1. 安全红线：Sec-Fetch-Site: cross-site 访问导出接口必须返回 403 Forbidden
+    let cross_site_resp = client
+        .post(format!("{base}/api/accounts/export"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&json!({
+            "scope": "all",
+            "format": "json",
+            "secretLevel": "full"
+        }))
+        .send()
+        .await
+        .expect("cross-site export");
+    assert_eq!(cross_site_resp.status().as_u16(), 403);
+
+    // 2. 安全红线：reveal 接口拒绝路径穿越和非法扩展名
+    for bad_name in ["../secret.json", "aph-accounts-all.exe", "C:\\Windows\\win.ini"] {
+        let bad_reveal = client
+            .post(format!("{base}/api/accounts/export/reveal"))
+            .header("Sec-Fetch-Site", "same-origin")
+            .json(&json!({ "fileName": bad_name }))
+            .send()
+            .await
+            .expect("bad reveal");
+        assert_eq!(bad_reveal.status().as_u16(), 400);
+    }
+
+    // 3. 按勾选子集导出（模拟主列表复选框勾选 2 个跨平台账号）
+    let sel_resp = client
+        .post(format!("{base}/api/accounts/export"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({
+            "scope": "selected",
+            "accountIds": ["acct_exp_agy", "acct_exp_ds"],
+            "format": "json",
+            "secretLevel": "full",
+            "saveToDisk": false
+        }))
+        .send()
+        .await
+        .expect("selected export");
+    assert_eq!(sel_resp.status().as_u16(), 200);
+    let cc = sel_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cc.contains("no-store"));
+    let sel_json: Value = sel_resp.json().await.expect("sel json");
+    assert_eq!(sel_json["count"], 2);
+    assert!(sel_json["content"].as_str().unwrap().contains("1//0g_EXPORT_E2E_AGY_REFRESH_TOKEN"));
+    assert!(sel_json["content"].as_str().unwrap().contains("sk-deepseek-e2e-live-key-9999"));
+    assert!(!sel_json["content"].as_str().unwrap().contains("kiro_csec_e2e_secret"));
+    // 遮罩预览绝不可暴露真实明文密钥
+    assert!(!sel_json["maskedPreview"].as_str().unwrap().contains("ExportPwd#2026"));
+    assert!(!sel_json["maskedPreview"].as_str().unwrap().contains("sk-deepseek-e2e-live-key-9999"));
+
+    // 4. CSV 安全脱敏台账 + UTF-8 BOM + 公式注入转义 + 受控隔离下载目录原子落盘
+    let csv_resp: Value = client
+        .post(format!("{base}/api/accounts/export"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({
+            "scope": "all",
+            "format": "csv",
+            "secretLevel": "redacted",
+            "maskEmails": true,
+            "saveToDisk": true
+        }))
+        .send()
+        .await
+        .expect("csv export")
+        .json()
+        .await
+        .expect("csv json");
+    assert_eq!(csv_resp["ok"], true);
+    assert_eq!(csv_resp["count"], 4);
+    let saved_csv_path = std::path::PathBuf::from(csv_resp["savedPath"].as_str().expect("savedPath"));
+    assert!(saved_csv_path.is_file());
+    assert!(saved_csv_path.starts_with(tmp_home.path().join("Downloads")));
+    let disk_csv = std::fs::read_to_string(&saved_csv_path).expect("read saved csv");
+    assert!(disk_csv.starts_with('\u{FEFF}'));
+    assert!(disk_csv.contains("'+SUM(1,2) 恶意公式测试"));
+    assert!(disk_csv.contains("'=H***@bad.test"));
+    assert!(disk_csv.contains("91%"));
+    assert!(disk_csv.contains("73%"));
+    for leak in [
+        "1//0g_EXPORT_E2E_AGY_REFRESH_TOKEN",
+        "ExportPwd#2026",
+        "JBSWY3DPEHPK3PXP",
+        "cursor_persistent_token",
+        "kiro_csec_e2e_secret",
+        "sk-deepseek-e2e-live-key-9999",
+        "alice.export@gmail.com",
+    ] {
+        assert!(!disk_csv.contains(leak), "脱敏 CSV 绝不能泄露 {leak}");
+    }
+
+    // 5. 全平台 .aphbak AES-256-GCM 加密备份包：导出 -> 清空账号池 -> 预览口令提示 -> 解密无损回导
+    let bak_resp: Value = client
+        .post(format!("{base}/api/accounts/export"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({
+            "scope": "all",
+            "format": "aphbak",
+            "secretLevel": "full",
+            "passphrase": "export-e2e-pass-2026",
+            "saveToDisk": true
+        }))
+        .send()
+        .await
+        .expect("aphbak export")
+        .json()
+        .await
+        .expect("aphbak json");
+    assert_eq!(bak_resp["ok"], true);
+    assert_eq!(bak_resp["count"], 4);
+    let bak_content = bak_resp["content"].as_str().expect("aphbak content").to_string();
+    assert!(bak_content.contains("aph-accounts-encrypted-v1"));
+    assert!(!bak_content.contains("ExportPwd#2026"));
+    assert!(!bak_content.contains("sk-deepseek-e2e-live-key-9999"));
+
+    // 清空现有全部账号，模拟新设备恢复
+    {
+        let mut doc = srv.coordinator.doc.lock().unwrap();
+        doc.accounts.clear();
+        let _ = srv.coordinator.store.save(&doc);
+    }
+
+    // 5a. 不带口令预览应提示需要解密口令
+    let prev_need_pass: Value = client
+        .post(format!("{base}/api/accounts/antigravity/import-preview"))
+        .json(&json!({ "rawText": bak_content }))
+        .send()
+        .await
+        .expect("preview need pass")
+        .json()
+        .await
+        .expect("preview json");
+    assert_eq!(prev_need_pass["requiresPassphrase"], true);
+    assert_eq!(prev_need_pass["encryptedBackup"], true);
+
+    // 5b. 错误口令预览应给出明确 decryptError
+    let prev_bad_pass: Value = client
+        .post(format!("{base}/api/accounts/antigravity/import-preview"))
+        .json(&json!({ "rawText": bak_content, "passphrase": "wrong-password" }))
+        .send()
+        .await
+        .expect("preview bad pass")
+        .json()
+        .await
+        .expect("preview bad json");
+    assert_eq!(prev_bad_pass["requiresPassphrase"], true);
+    assert!(prev_bad_pass["decryptError"].as_str().unwrap_or("").contains("口令不正确"));
+
+    // 5c. 正确口令预览应无损识别 4 个跨平台账号
+    let prev_ok: Value = client
+        .post(format!("{base}/api/accounts/antigravity/import-preview"))
+        .json(&json!({ "rawText": bak_content, "passphrase": "export-e2e-pass-2026" }))
+        .send()
+        .await
+        .expect("preview ok")
+        .json()
+        .await
+        .expect("preview ok json");
+    assert_eq!(prev_ok["isBundle"], true);
+    assert_eq!(prev_ok["encryptedBackup"], true);
+    assert_eq!(prev_ok["requiresPassphrase"], false);
+    assert_eq!(prev_ok["validCount"], 4);
+    assert_eq!(prev_ok["platforms"].as_array().unwrap().len(), 4);
+
+    // 5d. 一键解密并跨平台分发还原
+    let restored: Value = client
+        .post(format!("{base}/api/accounts/antigravity/import-rt"))
+        .json(&json!({
+            "rawText": bak_content,
+            "passphrase": "export-e2e-pass-2026",
+            "skipVerify": true
+        }))
+        .send()
+        .await
+        .expect("restore aphbak")
+        .json()
+        .await
+        .expect("restore json");
+    assert_eq!(restored["importedCount"], 4);
+    assert_eq!(restored["failedCount"], 0);
+    assert_eq!(restored["crossPlatform"], true);
+    assert_eq!(restored["encryptedBackup"], true);
+
+    // 校验 4 个平台账号所有字段 100% 还原
+    {
+        let doc = srv.coordinator.doc.lock().unwrap();
+        assert_eq!(doc.accounts.len(), 4);
+        let r_agy = doc.accounts.iter().find(|a| a.platform == "antigravity").expect("restored agy");
+        assert_eq!(r_agy.email, "alice.export@gmail.com");
+        assert_eq!(r_agy.refresh_token.as_deref(), Some("1//0g_EXPORT_E2E_AGY_REFRESH_TOKEN"));
+        assert_eq!(r_agy.id_token.as_deref(), Some("eyJ.agy.idtoken.e2e"));
+        assert_eq!(r_agy.account_password.as_deref(), Some("ExportPwd#2026"));
+        assert_eq!(r_agy.recovery_email.as_deref(), Some("recover.alice@outlook.com"));
+        assert_eq!(r_agy.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert_eq!(r_agy.plan_tier.as_deref(), Some("ULTRA"));
+
+        let r_cur = doc.accounts.iter().find(|a| a.platform == "cursor").expect("restored cursor");
+        assert_eq!(
+            r_cur.access_token.as_deref(),
+            Some("eyJhbGciOiJIUzI1NiJ9.cursor_persistent_token.sig")
+        );
+        assert_eq!(r_cur.provider_meta.get("auth_id").map(String::as_str), Some("auth0|cursor_e2e"));
+
+        let r_kiro = doc.accounts.iter().find(|a| a.platform == "kiro").expect("restored kiro");
+        assert_eq!(r_kiro.refresh_token.as_deref(), Some("aor_kiro_e2e_rt_123456"));
+        assert_eq!(r_kiro.provider_meta.get("idc_region").map(String::as_str), Some("us-east-1"));
+        assert_eq!(r_kiro.extra_secret_field("kiro_client_id").as_deref(), Some("kiro_cid_e2e"));
+        assert_eq!(
+            r_kiro.extra_secret_field("kiro_client_secret").as_deref(),
+            Some("kiro_csec_e2e_secret")
+        );
+
+        let r_ds = doc
+            .accounts
+            .iter()
+            .find(|a| a.platform == "deepseek-harness")
+            .expect("restored deepseek");
+        assert_eq!(r_ds.api_key_secret().as_deref(), Some("sk-deepseek-e2e-live-key-9999"));
+        assert_eq!(
+            r_ds.provider_meta.get("api_base_url").map(String::as_str),
+            Some("https://api.deepseek.com/v1")
+        );
+    }
+
+    srv.shutdown();
+
+    // 6. 验证预览只读模式（verify_port: Some(0)）严禁导出含密凭据，仅放行安全脱敏台账
+    let ro_srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start readonly hub");
+    let ro_base = ro_srv.base_url();
+
+    let ro_full = client
+        .post(format!("{ro_base}/api/accounts/export"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "scope": "all", "format": "json", "secretLevel": "full" }))
+        .send()
+        .await
+        .expect("ro full");
+    assert_eq!(ro_full.status().as_u16(), 403);
+
+    let ro_safe = client
+        .post(format!("{ro_base}/api/accounts/export"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "scope": "all", "format": "csv", "secretLevel": "redacted" }))
+        .send()
+        .await
+        .expect("ro safe");
+    assert_eq!(ro_safe.status().as_u16(), 200);
+
+    ro_srv.shutdown();
+}

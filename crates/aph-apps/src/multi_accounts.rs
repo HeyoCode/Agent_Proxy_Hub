@@ -2156,6 +2156,7 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
         };
 
         let mut email = None;
+        let mut recovery_email = None;
         let mut rt = None;
         let mut api_key = None;
         let mut api_base_url = None;
@@ -2178,6 +2179,8 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 rt = Some((*p).to_string());
             } else if p.contains('@') && p.contains('.') && email.is_none() {
                 email = Some((*p).to_string());
+            } else if p.contains('@') && p.contains('.') && recovery_email.is_none() {
+                recovery_email = Some((*p).to_string());
             } else if totp.is_none() && normalize_totp_secret(p).is_ok() && p.len() >= 16 {
                 totp = normalize_totp_secret(p).ok();
             } else if password.is_none() && email.is_some() {
@@ -2204,7 +2207,7 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 api_key: Some(k),
                 api_base_url,
                 account_password: password,
-                recovery_email: None,
+                recovery_email,
                 totp_secret: totp,
                 label: None,
                 provider_meta: BTreeMap::new(),
@@ -2223,7 +2226,7 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 api_key: None,
                 api_base_url: None,
                 account_password: password,
-                recovery_email: None,
+                recovery_email,
                 totp_secret: totp,
                 label: None,
                 provider_meta: BTreeMap::new(),

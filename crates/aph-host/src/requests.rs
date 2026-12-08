@@ -372,6 +372,9 @@ pub struct OAuthStatusQuery {
 pub struct AccountImportPreviewRequest {
     #[serde(default)]
     pub raw_text: String,
+    /// 可选：当粘贴或上传 `.aphbak` 加密备份包时用于解密预览
+    #[serde(default)]
+    pub passphrase: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,6 +389,54 @@ pub struct AccountImportRtRequest {
     /// 仅当未配置 OAuth Client 或离线测试时允许跳过远端换码验活
     #[serde(default)]
     pub skip_verify: Option<bool>,
+    /// 可选：`.aphbak` 加密备份包解密口令
+    #[serde(default)]
+    pub passphrase: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountExportRequest {
+    /// 导出范围："selected" | "platform" | "all"
+    #[serde(default)]
+    pub scope: String,
+    /// 当 scope == "platform" 时指定的平台 ID
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// 当 scope == "selected" 时指定导出的账号 ID 列表
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    /// 是否仅导出有效账号（排除 revoked / banned）
+    #[serde(default)]
+    pub only_valid: bool,
+    /// 导出格式："json" | "txt" | "txt_tokens" | "csv" | "aphbak"
+    #[serde(default)]
+    pub format: String,
+    /// 凭据敏感度级别："full" | "tokens_only" | "redacted"
+    #[serde(default)]
+    pub secret_level: String,
+    /// TXT 分隔符："----" | "|"
+    #[serde(default)]
+    pub delimiter: Option<String>,
+    /// 对有 RT 平台是否附带短期 Access Token
+    #[serde(default)]
+    pub include_access_token: bool,
+    /// 安全脱敏台账模式下是否打码邮箱
+    #[serde(default)]
+    pub mask_emails: bool,
+    /// `.aphbak` 加密包口令（至少 4 位）
+    #[serde(default)]
+    pub passphrase: Option<String>,
+    /// 为 true 时服务端原子落盘至受控下载目录并返回路径
+    #[serde(default)]
+    pub save_to_disk: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevealExportFileRequest {
+    /// 仅接受服务端生成的受控导出文件名（严禁任意路径）
+    pub file_name: String,
 }
 
 #[derive(Debug, Deserialize, Default)]

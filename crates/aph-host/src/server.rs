@@ -1,5 +1,6 @@
 //! Axum 0.8 本地环回 HTTP + WebSocket 控制面服务（63 条 REST API + `/ws/events`）。
 
+use crate::account_export_api::{api_export_accounts, api_reveal_exported_account_file};
 use crate::accounts_api::{
     api_delete_agy_account, api_import_agy_rt, api_import_local_agy_account, api_list_agy_accounts,
     api_oauth_cancel, api_oauth_manual_callback, api_oauth_start, api_oauth_status,
@@ -140,8 +141,13 @@ pub fn build_router(coord: Arc<HubCoordinator>, wwwroot: Option<PathBuf>) -> Rou
             "/api/accounts/antigravity/{id}/switch",
             post(api_switch_agy_account),
         )
-        // 3.4 统一多应用账号管理（Phase 1：Codex / Claude Code / Gemini CLI + Antigravity 兼容）
+        // 3.4 统一多应用账号管理（Phase 1：Codex / ChatGPT + Claude Code + Gemini CLI + Antigravity 兼容）
         .route("/api/accounts/platforms", get(api_list_platforms))
+        .route("/api/accounts/export", post(api_export_accounts))
+        .route(
+            "/api/accounts/export/reveal",
+            post(api_reveal_exported_account_file),
+        )
         .route("/api/accounts/{platform}", get(api_list_platform_accounts))
         .route(
             "/api/accounts/{platform}/capture-local",

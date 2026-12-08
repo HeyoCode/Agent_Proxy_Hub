@@ -349,6 +349,53 @@ export interface AccountImportPreviewItem {
   hasPassword: boolean;
   hasRecoveryEmail: boolean;
   hasTotp: boolean;
+  platform?: string;
+  platformName?: string;
+  authMode?: string;
+  hasAccessToken?: boolean;
+  hasApiKey?: boolean;
+}
+
+export interface AccountImportPreviewResponse {
+  total: number;
+  validCount: number;
+  credentialCount: number;
+  isBundle?: boolean;
+  encryptedBackup?: boolean;
+  requiresPassphrase?: boolean;
+  decryptError?: string | null;
+  message?: string | null;
+  platforms?: string[];
+  items: AccountImportPreviewItem[];
+}
+
+export type AccountExportFormat = 'json' | 'txt' | 'txt_tokens' | 'csv' | 'aphbak';
+export type AccountExportSecretLevel = 'full' | 'tokens_only' | 'redacted';
+export type AccountExportScope = 'selected' | 'platform' | 'all';
+
+export interface AccountExportRequest {
+  scope: AccountExportScope;
+  platform?: AccountPlatformId;
+  accountIds?: string[];
+  onlyValid?: boolean;
+  format: AccountExportFormat;
+  secretLevel: AccountExportSecretLevel;
+  delimiter?: '----' | '|';
+  includeAccessToken?: boolean;
+  maskEmails?: boolean;
+  passphrase?: string;
+  saveToDisk?: boolean;
+}
+
+export interface AccountExportResponse {
+  ok: boolean;
+  count: number;
+  format: AccountExportFormat;
+  secretLevel: AccountExportSecretLevel;
+  fileName: string;
+  savedPath?: string | null;
+  content: string;
+  maskedPreview: string;
 }
 
 export interface AccountSwitchStep {
@@ -1026,21 +1073,19 @@ export const api = {
       oauthSourceLabel?: string;
       accounts: AccountPublicDto[];
     }>('/api/accounts/antigravity'),
-  previewAgyImport: (rawText: string) =>
-    requestJson<{
-      total: number;
-      validCount: number;
-      credentialCount: number;
-      items: AccountImportPreviewItem[];
-    }>('/api/accounts/antigravity/import-preview', {
+  previewAgyImport: (rawText: string, passphrase?: string) =>
+    requestJson<AccountImportPreviewResponse>('/api/accounts/antigravity/import-preview', {
       method: 'POST',
-      body: JSON.stringify({ rawText })
+      body: JSON.stringify({ rawText, passphrase: passphrase || undefined })
     }),
-  importAgyRt: (body: { rawText: string; boundNodeId?: string; labelPrefix?: string; skipVerify?: boolean }) =>
+  importAgyRt: (body: { rawText: string; boundNodeId?: string; labelPrefix?: string; skipVerify?: boolean; passphrase?: string }) =>
     requestJson<{
       importedCount: number;
       failedCount: number;
-      results: { lineNumber: number; ok: boolean; id?: string; email?: string | null; message: string }[];
+      crossPlatform?: boolean;
+      encryptedBackup?: boolean;
+      importedPlatforms?: string[];
+      results: { lineNumber: number; platform?: string; ok: boolean; id?: string; email?: string | null; message: string }[];
       accounts: AccountPublicDto[];
     }>('/api/accounts/antigravity/import-rt', {
       method: 'POST',
@@ -1145,26 +1190,36 @@ export const api = {
       { method: 'POST', body: JSON.stringify(body) },
       15000
     ),
-  previewPlatformImport: (platform: AccountPlatformId, rawText: string) =>
-    requestJson<{
-      total: number;
-      validCount: number;
-      credentialCount: number;
-      items: Array<AccountImportPreviewItem & { authMode?: string; hasApiKey?: boolean }>;
-    }>(`/api/accounts/${encodeURIComponent(platform)}/import-preview`, {
+  previewPlatformImport: (platform: AccountPlatformId, rawText: string, passphrase?: string) =>
+    requestJson<AccountImportPreviewResponse>(`/api/accounts/${encodeURIComponent(platform)}/import-preview`, {
       method: 'POST',
-      body: JSON.stringify({ rawText })
+      body: JSON.stringify({ rawText, passphrase: passphrase || undefined })
     }),
   importPlatformAccounts: (
     platform: AccountPlatformId,
-    body: { rawText: string; boundNodeId?: string; labelPrefix?: string; skipVerify?: boolean }
+    body: { rawText: string; boundNodeId?: string; labelPrefix?: string; skipVerify?: boolean; passphrase?: string }
   ) =>
     requestJson<{
       importedCount: number;
       failedCount: number;
-      results: Array<{ lineNumber: number; ok: boolean; id?: string; email?: string | null; message: string }>;
+      crossPlatform?: boolean;
+      encryptedBackup?: boolean;
+      importedPlatforms?: string[];
+      results: Array<{ lineNumber: number; platform?: string; ok: boolean; id?: string; email?: string | null; message: string }>;
       accounts: AccountPublicDto[];
     }>(`/api/accounts/${encodeURIComponent(platform)}/import`, { method: 'POST', body: JSON.stringify(body) }, 180000),
+  exportAccounts: (body: AccountExportRequest) =>
+    requestJson<AccountExportResponse>(
+      '/api/accounts/export',
+      { method: 'POST', cache: 'no-store', body: JSON.stringify(body) },
+      25000
+    ),
+  revealExportedAccountFile: (fileName: string) =>
+    requestJson<{ ok: boolean; path: string }>(
+      '/api/accounts/export/reveal',
+      { method: 'POST', body: JSON.stringify({ fileName }) },
+      8000
+    ),
   startPlatformOAuth: (
     platform: AccountPlatformId,
     body: {
