@@ -430,6 +430,9 @@ pub struct AccountExportRequest {
     /// 为 true 时服务端原子落盘至受控下载目录并返回路径
     #[serde(default)]
     pub save_to_disk: bool,
+    /// 为 true 时表示前端弹窗实时预览，不重复写入审计日志（正式复制或保存落盘才记录）
+    #[serde(default)]
+    pub preview_only: bool,
 }
 
 #[derive(Debug, Deserialize)]

@@ -83,11 +83,16 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const selectedIds = controlledSelectedIds ?? localSelectedIds;
   const setSelectedIds = onChangeSelectedAccountIds ?? setLocalSelectedIds;
   const lastClickedIdxRef = useRef<number | null>(null);
+  const shiftKeyDownRef = useRef(false);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   // 独立挂载时的本地导出弹窗状态
   const [localExportOpen, setLocalExportOpen] = useState(false);
   const [localExportSingleId, setLocalExportSingleId] = useState<string | null>(null);
+  const localExportInitialIds = useMemo(
+    () => (localExportSingleId ? [localExportSingleId] : Array.from(selectedIds)),
+    [localExportSingleId, selectedIds]
+  );
 
   function triggerExport(opts?: { singleAccountId?: string }) {
     if (onOpenExport) {
@@ -228,13 +233,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     }
   }, [someVisibleSelected]);
 
-  function handleToggleSelectCard(
-    acctId: string,
-    idx: number,
-    e: React.MouseEvent<HTMLInputElement> | React.ChangeEvent<HTMLInputElement>
-  ) {
-    const shiftKey = 'shiftKey' in e && Boolean(e.shiftKey);
-    const shouldCheck = !selectedIds.has(acctId);
+  function handleToggleSelectCard(acctId: string, idx: number, checked: boolean) {
+    const shiftKey = shiftKeyDownRef.current;
+    shiftKeyDownRef.current = false;
     setSelectedIds(prev => {
       const next = new Set(prev);
       if (shiftKey && lastClickedIdxRef.current !== null && lastClickedIdxRef.current < filteredAccounts.length) {
@@ -243,16 +244,21 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         for (let i = start; i <= end; i++) {
           const id = filteredAccounts[i]?.id;
           if (!id) continue;
-          if (shouldCheck) next.add(id);
+          if (checked) next.add(id);
           else next.delete(id);
         }
       } else {
-        if (shouldCheck) next.add(acctId);
+        if (checked) next.add(acctId);
         else next.delete(acctId);
       }
       return next;
     });
     lastClickedIdxRef.current = idx;
+  }
+
+  function closeRtModal() {
+    setRtOpen(false);
+    setRtPassphrase('');
   }
 
   function handleToggleSelectAllVisible() {
@@ -990,8 +996,10 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                         className="agy-select-check-input"
                         checked={isSelected}
                         aria-label={`选择导出账号 ${acct.email}`}
-                        onClick={e => handleToggleSelectCard(acct.id, idx, e)}
-                        onChange={() => {}}
+                        onClick={e => {
+                          shiftKeyDownRef.current = e.shiftKey;
+                        }}
+                        onChange={e => handleToggleSelectCard(acct.id, idx, e.target.checked)}
                       />
                     </label>
                     <div
@@ -1487,7 +1495,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
       {/* 弹窗 2：批量 / 单条导入 RT + 密码 / 辅邮 / 2FA */}
       {rtOpen && (
-        <div className="agy-modal-backdrop" onClick={() => setRtOpen(false)}>
+        <div className="agy-modal-backdrop" onClick={closeRtModal}>
           <div className="agy-modal-card" onClick={e => e.stopPropagation()}>
             <div className="agy-modal-head">
               <div>
@@ -1496,7 +1504,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   支持纯 RT、<code>email----password----2fa----1//rt</code>、<code>email----password----辅邮----2fa----1//rt</code> 或 Cockpit Tools JSON。
                 </div>
               </div>
-              <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setRtOpen(false)}>
+              <button type="button" className="btn-pill btn-soft btn-xs" onClick={closeRtModal}>
                 关闭
               </button>
             </div>
@@ -1668,7 +1676,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             </div>
 
             <div className="agy-modal-footer">
-              <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setRtOpen(false)}>
+              <button type="button" className="btn-pill btn-soft btn-sm" onClick={closeRtModal}>
                 取消
               </button>
               <button
@@ -1812,7 +1820,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           data={data}
           currentPlatform="antigravity"
           currentPlatformName="Antigravity"
-          initialSelectedIds={localExportSingleId ? [localExportSingleId] : Array.from(selectedIds)}
+          initialSelectedIds={localExportInitialIds}
           singleCardMode={Boolean(localExportSingleId)}
           privacyMode={privacyMode}
           onToast={onToast}

@@ -1586,6 +1586,47 @@ mod tests {
         assert_eq!(re_parsed[0].recovery_email.as_deref(), Some("backup@outlook.com"));
         assert_eq!(re_parsed[0].totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
 
+        // Cursor / Copilot / Windsurf 复合列 TXT 导回必须精确还原 access_token / windsurf_api_key
+        let cur_re = crate::multi_accounts::parse_platform_import_batch(
+            "cursor",
+            "dev@cursor.test----eyJhbGciOiJIUzI1NiJ9.cursor_long_token.sig",
+        );
+        assert_eq!(cur_re.len(), 1);
+        assert!(cur_re[0].valid);
+        assert_eq!(
+            cur_re[0].access_token.as_deref(),
+            Some("eyJhbGciOiJIUzI1NiJ9.cursor_long_token.sig")
+        );
+        assert!(cur_re[0].refresh_token.is_none());
+
+        let cp_re = crate::multi_accounts::parse_platform_import_batch(
+            "copilot",
+            "octocat@github.com----gho_copilot_token_1234567890abcdef",
+        );
+        assert_eq!(cp_re.len(), 1);
+        assert!(cp_re[0].valid);
+        assert_eq!(cp_re[0].auth_mode, "device_code");
+        assert_eq!(
+            cp_re[0].access_token.as_deref(),
+            Some("gho_copilot_token_1234567890abcdef")
+        );
+
+        let ws_re = crate::multi_accounts::parse_platform_import_batch(
+            "windsurf",
+            "ws@windsurf.test----sk-ws-01-windsurf_secret_token_9999",
+        );
+        assert_eq!(ws_re.len(), 1);
+        assert!(ws_re[0].valid);
+        assert_eq!(ws_re[0].auth_mode, "oauth");
+        assert_eq!(
+            ws_re[0].access_token.as_deref(),
+            Some("sk-ws-01-windsurf_secret_token_9999")
+        );
+        assert_eq!(
+            ws_re[0].extra_secrets.get("windsurf_api_key").map(String::as_str),
+            Some("sk-ws-01-windsurf_secret_token_9999")
+        );
+
         // 文件名白名单防护测试
         assert!(is_safe_export_filename("aph-accounts-all-20261208-123000.json"));
         assert!(is_safe_export_filename("aph-accounts-antigravity-20261208-123000.aphbak"));

@@ -154,9 +154,14 @@ fn reveal_file_in_os_shell(path: &Path) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let select_arg = format!("/select,{}", path.display());
+        let path_str = path.to_string_lossy();
+        if path_str.contains('"') || path_str.contains('\r') || path_str.contains('\n') || path_str.contains('\0') {
+            return Err("导出文件路径包含非法字符，已拒绝打开。".to_string());
+        }
+        // Windows explorer.exe 要求 /select,"<path>" 无前导引号包裹 /select,，否则用户名含空格时会退回文档目录
+        let raw_select_arg = format!("/select,\"{path_str}\"");
         std::process::Command::new("explorer.exe")
-            .arg(select_arg)
+            .raw_arg(raw_select_arg)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("打开资源管理器失败: {e}"))?;
@@ -397,20 +402,22 @@ pub async fn api_export_accounts(
         }
     }
 
-    let action_desc = if saved_path.is_some() {
-        "导出并保存至本机"
-    } else {
-        "生成导出内容"
-    };
-    HubEventLogger::default_logger().info(
-        "ACCOUNT",
-        format!(
-            "{action_desc}：范围={scope_label} · 数量={} · 格式={} · 级别={}",
-            rendered.count,
-            rendered.format.as_str(),
-            rendered.secret_level.as_str()
-        ),
-    );
+    if saved_path.is_some() || !req.preview_only {
+        let action_desc = if saved_path.is_some() {
+            "导出并保存至本机"
+        } else {
+            "导出并复制账号内容"
+        };
+        HubEventLogger::default_logger().info(
+            "ACCOUNT",
+            format!(
+                "{action_desc}：范围={scope_label} · 数量={} · 格式={} · 级别={}",
+                rendered.count,
+                rendered.format.as_str(),
+                rendered.secret_level.as_str()
+            ),
+        );
+    }
 
     attach_no_store_headers(
         ok_json(json!({

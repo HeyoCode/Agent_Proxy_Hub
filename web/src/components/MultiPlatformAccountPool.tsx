@@ -615,6 +615,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
   const [exportOpen, setExportOpen] = useState(false);
   const [exportSingleId, setExportSingleId] = useState<string | null>(null);
   const lastClickedIdxRef = useRef<number | null>(null);
+  const shiftKeyDownRef = useRef(false);
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -645,6 +646,11 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
       return next;
     });
   }, [allExistingAccountIds]);
+
+  const exportInitialSelectedIds = useMemo(
+    () => (exportSingleId ? [exportSingleId] : Array.from(selectedAccountIds)),
+    [exportSingleId, selectedAccountIds]
+  );
 
   function openExportModal(opts?: { singleAccountId?: string }) {
     setExportSingleId(opts?.singleAccountId ?? null);
@@ -760,13 +766,9 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     }
   }, [someVisibleSelected, activePlatform]);
 
-  function handleToggleSelectCard(
-    acctId: string,
-    idx: number,
-    e: React.MouseEvent<HTMLInputElement> | React.ChangeEvent<HTMLInputElement>
-  ) {
-    const shiftKey = 'shiftKey' in e && Boolean(e.shiftKey);
-    const shouldCheck = !selectedAccountIds.has(acctId);
+  function handleToggleSelectCard(acctId: string, idx: number, checked: boolean) {
+    const shiftKey = shiftKeyDownRef.current;
+    shiftKeyDownRef.current = false;
     setSelectedAccountIds(prev => {
       const next = new Set(prev);
       if (shiftKey && lastClickedIdxRef.current !== null && lastClickedIdxRef.current < accounts.length) {
@@ -775,16 +777,21 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
         for (let i = start; i <= end; i++) {
           const id = accounts[i]?.id;
           if (!id) continue;
-          if (shouldCheck) next.add(id);
+          if (checked) next.add(id);
           else next.delete(id);
         }
       } else {
-        if (shouldCheck) next.add(acctId);
+        if (checked) next.add(acctId);
         else next.delete(acctId);
       }
       return next;
     });
     lastClickedIdxRef.current = idx;
+  }
+
+  function closeImportModal() {
+    setImportOpen(false);
+    setImportPassphrase('');
   }
 
   function handleToggleSelectAllVisible() {
@@ -1786,8 +1793,10 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                             className="agy-select-check-input"
                             checked={isSelected}
                             aria-label={`选择导出账号 ${acct.email}`}
-                            onClick={e => handleToggleSelectCard(acct.id, idx, e)}
-                            onChange={() => {}}
+                            onClick={e => {
+                              shiftKeyDownRef.current = e.shiftKey;
+                            }}
+                            onChange={e => handleToggleSelectCard(acct.id, idx, e.target.checked)}
                           />
                         </label>
                         <div className="agy-avatar" style={{ background: isBanned ? 'linear-gradient(135deg,#E11D48,#9F1239)' : AVATAR_GRADIENTS[idx % AVATAR_GRADIENTS.length] }}>
@@ -2416,14 +2425,14 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
 
           {/* 弹窗 3：批量导入 JSON / RT / API Key */}
           {importOpen && (
-            <div className="agy-modal-backdrop" onClick={() => setImportOpen(false)}>
+            <div className="agy-modal-backdrop" onClick={closeImportModal}>
               <div className="agy-modal-card" onClick={e => e.stopPropagation()}>
                 <div className="agy-modal-head">
                   <div>
                     <div className="agy-modal-title">导入 {spec.name} 账号凭据 / JSON</div>
                     <div className="agy-modal-sub">{spec.importHint}</div>
                   </div>
-                  <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setImportOpen(false)}>
+                  <button type="button" className="btn-pill btn-soft btn-xs" onClick={closeImportModal}>
                     关闭
                   </button>
                 </div>
@@ -2547,7 +2556,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                   </div>
                 )}
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                  <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setImportOpen(false)}>
+                  <button type="button" className="btn-pill btn-soft btn-sm" onClick={closeImportModal}>
                     取消
                   </button>
                   <button
@@ -2661,7 +2670,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
         data={data}
         currentPlatform={activePlatform}
         currentPlatformName={spec.name}
-        initialSelectedIds={exportSingleId ? [exportSingleId] : Array.from(selectedAccountIds)}
+        initialSelectedIds={exportInitialSelectedIds}
         singleCardMode={Boolean(exportSingleId)}
         privacyMode={privacyMode}
         onToast={onToast}

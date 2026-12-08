@@ -116,10 +116,17 @@ export const AccountExportModal: React.FC<Props> = ({
   const [savingDisk, setSavingDisk] = useState(false);
   const [savedBanner, setSavedBanner] = useState<{ fileName: string; savedPath: string; count: number } | null>(null);
   const reqSeqRef = useRef(0);
+  const wasOpenRef = useRef(false);
 
-  // 打开弹窗时初始化范围与勾选集
+  // 仅在弹窗从关闭 -> 打开的瞬间初始化一次范围与勾选集，避免父组件 WebSocket 实时推送触发重渲染时反复重置状态与闪烁
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     const validAllIds = new Set(allAccounts.map(i => i.account.id));
     const filteredInitial = initialSelectedIds.filter(id => validAllIds.has(id));
     setWorkingSelectedIds(new Set(filteredInitial));
@@ -138,7 +145,7 @@ export const AccountExportModal: React.FC<Props> = ({
     setPreviewResp(null);
     setPassphrase('');
     setConfirmPassphrase('');
-  }, [open, initialSelectedIds, currentPlatform, singleCardMode]);
+  }, [open, initialSelectedIds, allAccounts, currentPlatformAccounts]);
 
   // Esc 快捷键关闭
   useEffect(() => {
@@ -225,12 +232,17 @@ export const AccountExportModal: React.FC<Props> = ({
   }, [format, passphrase, confirmPassphrase]);
 
   const canExport = baseScopeItems.length > 0 && !passphraseValidationError;
+  const selectedIdsKey = useMemo(
+    () => Array.from(workingSelectedIds).sort().join(','),
+    [workingSelectedIds]
+  );
 
-  // 防抖实时生成防窥预览
+  // 防抖实时生成防窥预览（仅在用户修改导出条件或目标账号集合变化时触发，不受后台 WebSocket 推送干扰）
   useEffect(() => {
     if (!open) return;
     setSavedBanner(null);
     if (!canExport) {
+      setPreviewLoading(false);
       setPreviewResp(null);
       setPreviewError(
         baseScopeItems.length === 0
@@ -241,7 +253,8 @@ export const AccountExportModal: React.FC<Props> = ({
     }
 
     const seq = ++reqSeqRef.current;
-    const delay = format === 'aphbak' ? 320 : 160;
+    const delay = format === 'aphbak' ? 320 : 140;
+    const selectedArr = selectedIdsKey ? selectedIdsKey.split(',') : [];
     const timer = window.setTimeout(async () => {
       setPreviewLoading(true);
       setPreviewError(null);
@@ -249,7 +262,7 @@ export const AccountExportModal: React.FC<Props> = ({
         const res = await api.exportAccounts({
           scope,
           platform: scope === 'platform' ? currentPlatform : undefined,
-          accountIds: scope === 'selected' ? Array.from(workingSelectedIds) : undefined,
+          accountIds: scope === 'selected' ? selectedArr : undefined,
           onlyValid,
           format,
           secretLevel,
@@ -257,7 +270,8 @@ export const AccountExportModal: React.FC<Props> = ({
           includeAccessToken,
           maskEmails: secretLevel === 'redacted' ? maskEmails : false,
           passphrase: format === 'aphbak' ? passphrase : undefined,
-          saveToDisk: false
+          saveToDisk: false,
+          previewOnly: true
         });
         if (reqSeqRef.current !== seq) return;
         setPreviewResp(res);
@@ -278,7 +292,7 @@ export const AccountExportModal: React.FC<Props> = ({
     canExport,
     scope,
     currentPlatform,
-    workingSelectedIds,
+    selectedIdsKey,
     onlyValid,
     format,
     secretLevel,
@@ -295,26 +309,23 @@ export const AccountExportModal: React.FC<Props> = ({
   async function handleCopyContent() {
     if (!canExport) return;
     try {
-      let content = previewResp?.content;
-      if (!content) {
-        const fresh = await api.exportAccounts({
-          scope,
-          platform: scope === 'platform' ? currentPlatform : undefined,
-          accountIds: scope === 'selected' ? Array.from(workingSelectedIds) : undefined,
-          onlyValid,
-          format,
-          secretLevel,
-          delimiter: txtDelimiter,
-          includeAccessToken,
-          maskEmails: secretLevel === 'redacted' ? maskEmails : false,
-          passphrase: format === 'aphbak' ? passphrase : undefined,
-          saveToDisk: false
-        });
-        setPreviewResp(fresh);
-        content = fresh.content;
-      }
-      await navigator.clipboard?.writeText(content);
-      onToast(`已复制 ${previewResp?.count ?? baseScopeItems.length} 个账号的导出内容到剪贴板`);
+      const fresh = await api.exportAccounts({
+        scope,
+        platform: scope === 'platform' ? currentPlatform : undefined,
+        accountIds: scope === 'selected' ? Array.from(workingSelectedIds) : undefined,
+        onlyValid,
+        format,
+        secretLevel,
+        delimiter: txtDelimiter,
+        includeAccessToken,
+        maskEmails: secretLevel === 'redacted' ? maskEmails : false,
+        passphrase: format === 'aphbak' ? passphrase : undefined,
+        saveToDisk: false,
+        previewOnly: false
+      });
+      setPreviewResp(fresh);
+      await navigator.clipboard?.writeText(fresh.content);
+      onToast(`已复制 ${fresh.count} 个账号的导出内容到剪贴板`);
     } catch (err) {
       onToast(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '复制导出内容失败');
     }
@@ -375,7 +386,9 @@ export const AccountExportModal: React.FC<Props> = ({
         <div className="agy-modal-head">
           <div>
             <div className="agy-modal-title">
-              {singleCardMode ? '导出单个账号信息' : '导出多平台账号信息与安全备份'}
+              {singleCardMode && scope === 'selected' && baseScopeItems.length <= 1
+                ? '导出单个账号信息'
+                : '导出多平台账号信息与安全备份'}
             </div>
             <div className="agy-modal-sub">
               支持无损 JSON 跨机迁移、TXT 快捷分发、Excel 资产台账与 AES-256-GCM 口令加密包，100% 对称回导。
@@ -642,6 +655,11 @@ export const AccountExportModal: React.FC<Props> = ({
                   共 {previewResp.count} 个账号 · {previewResp.fileName}
                 </span>
               )}
+              {previewLoading && (
+                <span style={{ marginLeft: 8, fontSize: 11, color: 'var(--text-muted)' }}>
+                  更新中...
+                </span>
+              )}
             </label>
             {secretLevel !== 'redacted' && format !== 'aphbak' && !privacyMode && previewResp && (
               <button
@@ -658,9 +676,11 @@ export const AccountExportModal: React.FC<Props> = ({
           </div>
 
           {previewError ? (
-            <div className="agy-err-banner">
-              <span className="agy-err-badge">提示</span>
-              <span>{previewError}</span>
+            <div className="export-preview-empty">
+              <div className="agy-err-banner">
+                <span className="agy-err-badge">提示</span>
+                <span>{previewError}</span>
+              </div>
             </div>
           ) : (
             <pre className="export-preview-box mono">

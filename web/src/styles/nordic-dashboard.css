@@ -4879,10 +4879,27 @@ html[data-theme="dark"] .agy-account-card.is-selected {
   color: var(--text-primary);
   font-size: 11px;
   line-height: 1.55;
+  height: 190px;
+  min-height: 190px;
   max-height: 190px;
+  box-sizing: border-box;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+.export-preview-empty {
+  height: 190px;
+  min-height: 190px;
+  max-height: 190px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px dashed var(--divider);
+  background: var(--bg-subtle);
+  padding: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .export-saved-banner {

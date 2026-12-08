@@ -2158,10 +2158,13 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
         let mut email = None;
         let mut recovery_email = None;
         let mut rt = None;
+        let mut at = None;
         let mut api_key = None;
         let mut api_base_url = None;
         let mut password = None;
         let mut totp = None;
+        let mut extra_secrets = BTreeMap::new();
+        let mut meta = BTreeMap::new();
 
         for p in &parts {
             if p.is_empty() {
@@ -2169,6 +2172,28 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
             }
             if p.starts_with("http://") || p.starts_with("https://") {
                 api_base_url = Some((*p).to_string());
+            } else if norm_p == PLATFORM_WINDSURF && p.starts_with("sk-ws-") {
+                at = Some((*p).to_string());
+                rt = Some((*p).to_string());
+                extra_secrets.insert("windsurf_api_key".to_string(), (*p).to_string());
+            } else if norm_p == PLATFORM_COPILOT
+                && (p.starts_with("gho_") || p.starts_with("ghu_") || p.starts_with("github_pat_"))
+            {
+                at = Some((*p).to_string());
+                rt = Some((*p).to_string());
+            } else if norm_p == PLATFORM_CURSOR && p.starts_with("eyJ") && p.matches('.').count() == 2 {
+                at = Some((*p).to_string());
+                if let Some(claims) = decode_jwt_payload_unverified(p) {
+                    if email.is_none() {
+                        email = claims
+                            .get("email")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                    }
+                    if let Some(sub) = claims.get("sub").and_then(Value::as_str) {
+                        meta.insert("auth_id".to_string(), sub.to_string());
+                    }
+                }
             } else if p.starts_with("sk-") || p.starts_with("AIza") {
                 api_key = Some((*p).to_string());
             } else if p.starts_with("rt_")
@@ -2176,7 +2201,14 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 || p.starts_with("sk-ant-ort")
                 || (p.len() >= 36 && !p.contains('@') && !p.contains(' '))
             {
-                rt = Some((*p).to_string());
+                if matches!(norm_p, PLATFORM_CURSOR | PLATFORM_TRAE) {
+                    at = Some((*p).to_string());
+                } else if matches!(norm_p, PLATFORM_COPILOT | PLATFORM_WINDSURF) {
+                    at = Some((*p).to_string());
+                    rt = Some((*p).to_string());
+                } else {
+                    rt = Some((*p).to_string());
+                }
             } else if p.contains('@') && p.contains('.') && email.is_none() {
                 email = Some((*p).to_string());
             } else if p.contains('@') && p.contains('.') && recovery_email.is_none() {
@@ -2210,18 +2242,29 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 recovery_email,
                 totp_secret: totp,
                 label: None,
-                provider_meta: BTreeMap::new(),
-                extra_secrets: BTreeMap::new(),
+                provider_meta: meta,
+                extra_secrets,
                 valid: true,
                 error: None,
             });
-        } else if let Some(token) = rt {
+        } else if rt.is_some() || at.is_some() {
+            let auth_mode = if norm_p == PLATFORM_COPILOT {
+                "device_code".to_string()
+            } else {
+                "oauth".to_string()
+            };
+            if norm_p == PLATFORM_COPILOT {
+                if let Some(ref em) = email {
+                    meta.entry("github_login".to_string())
+                        .or_insert_with(|| em.trim_end_matches("@github.com").to_string());
+                }
+            }
             out.push(PlatformImportItem {
                 line_number: line_no,
                 email,
-                auth_mode: "oauth".to_string(),
-                refresh_token: Some(token),
-                access_token: None,
+                auth_mode,
+                refresh_token: rt,
+                access_token: at,
                 id_token: None,
                 api_key: None,
                 api_base_url: None,
@@ -2229,8 +2272,8 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 recovery_email,
                 totp_secret: totp,
                 label: None,
-                provider_meta: BTreeMap::new(),
-                extra_secrets: BTreeMap::new(),
+                provider_meta: meta,
+                extra_secrets,
                 valid: true,
                 error: None,
             });

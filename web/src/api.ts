@@ -385,6 +385,7 @@ export interface AccountExportRequest {
   maskEmails?: boolean;
   passphrase?: string;
   saveToDisk?: boolean;
+  previewOnly?: boolean;
 }
 
 export interface AccountExportResponse {
