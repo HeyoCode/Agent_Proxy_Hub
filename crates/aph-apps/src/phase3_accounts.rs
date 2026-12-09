@@ -552,7 +552,10 @@ pub fn read_local_windsurf_credential(
     let plan_name = pick_str(&parsed, &["planName", "plan_name"]);
 
     let mut meta = BTreeMap::new();
-    meta.insert("api_server_url".to_string(), api_server_url);
+    meta.insert("api_server_url".to_string(), api_server_url.clone());
+    if !api_server_url.eq_ignore_ascii_case(WINDSURF_DEFAULT_API_SERVER_URL) {
+        meta.insert("api_base_url".to_string(), api_server_url);
+    }
     if let Some(ref pn) = plan_name {
         meta.insert("plan_name".to_string(), pn.clone());
     }

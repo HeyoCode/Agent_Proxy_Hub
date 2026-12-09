@@ -159,7 +159,7 @@ impl SubscriptionSyncEngine {
 fn flag_drift_on_doc(doc: &mut HubStateDocument, old_node_id: &str) {
     let mut base_seat_ids: Vec<String> = Vec::new();
     for inst in &doc.instances {
-        if inst.bound_node_id == old_node_id {
+        if inst.bound_node_id == old_node_id || inst.relay_node_id.as_deref() == Some(old_node_id) {
             base_seat_ids.push(inst.base_seat_id.clone());
         }
     }
@@ -168,6 +168,7 @@ fn flag_drift_on_doc(doc: &mut HubStateDocument, old_node_id: &str) {
         if seat.bound_node_id.as_deref() == Some(old_node_id)
             || seat.relay_node_id.as_deref() == Some(old_node_id)
             || seat.fallback_node_id.as_deref() == Some(old_node_id)
+            || seat.dev_split_node_id.as_deref() == Some(old_node_id)
             || base_seat_ids
                 .iter()
                 .any(|bs| bs.eq_ignore_ascii_case(&seat.id))

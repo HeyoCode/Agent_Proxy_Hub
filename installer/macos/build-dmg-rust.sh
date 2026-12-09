@@ -3,7 +3,7 @@ set -euo pipefail
 
 # 在 macOS 上构建 Tauri v2 + Rust 原生 Agent Proxy Hub.app 与 .dmg（零 .NET 运行时依赖）
 TARGET="${1:-aarch64-apple-darwin}"
-VERSION="${2:-2.8.1}"
+VERSION="${2:-2.8.2}"
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/AgentProxyHub.app"
@@ -12,8 +12,8 @@ RES_DIR="$APP_DIR/Contents/Resources"
 
 if [ "${SKIP_WEB_BUILD:-0}" = "1" ]; then
   echo "[1/4] 已设置 SKIP_WEB_BUILD=1，复用已编译前端产物..."
-  if [ ! -f "$ROOT_DIR/src/AgentProxyHub.Host/wwwroot/index.html" ]; then
-    echo "错误：未找到已编译前端产物 $ROOT_DIR/src/AgentProxyHub.Host/wwwroot/index.html" >&2
+  if [ ! -f "$ROOT_DIR/web/dist/index.html" ]; then
+    echo "错误：未找到已编译前端产物 $ROOT_DIR/web/dist/index.html" >&2
     exit 1
   fi
 else
@@ -30,7 +30,7 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$ROOT_DIR/target/$TARGET/release/AgentProxyHub" "$MACOS_DIR/AgentProxyHub"
 cp "$ROOT_DIR/target/$TARGET/release/aph" "$MACOS_DIR/aph"
 chmod +x "$MACOS_DIR/AgentProxyHub" "$MACOS_DIR/aph"
-cp -R "$ROOT_DIR/src/AgentProxyHub.Host/wwwroot" "$MACOS_DIR/wwwroot"
+cp -R "$ROOT_DIR/web/dist" "$MACOS_DIR/wwwroot"
 cp "$ROOT_DIR/src-tauri/icons/icon.png" "$RES_DIR/icon.png"
 
 cat > "$APP_DIR/Contents/Info.plist" << EOF

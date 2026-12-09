@@ -6,7 +6,7 @@
 //! - 实时记录上下行字节、每秒速率、并发连接、SNI 还原计数、熔断拦截计数及近期 20 条审计摘要
 
 use aph_core::{
-    AppSeat, HubEventLogger, IsolationSettings, ProxyNode, RecentConnectionEntry,
+    AppSeat, HubEventLogger, IsolationSettings, ProxyNode, ProxyProtocol, RecentConnectionEntry,
     SeatTrafficSnapshot,
 };
 use chrono::Local;
@@ -22,8 +22,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::sidecar::SidecarChainSpec;
 use crate::sni::{is_fake_ip, try_extract_sni};
-use crate::upstream::{BoxedStream, UpstreamConnector};
+use crate::upstream::{BoxedStream, UpstreamConnector, RELAY_HOP_ERR_PREFIX};
 
 struct SeatListenerState {
     seat: RwLock<AppSeat>,
@@ -162,6 +163,18 @@ impl MixedProxyServer {
         nodes: &[ProxyNode],
         isolation: &IsolationSettings,
     ) {
+        if let Err(err) = self.update_topology_checked(seats, nodes, isolation) {
+            HubEventLogger::default_logger().error("ENGINE", err);
+        }
+    }
+
+    /// 同步席位监听与常驻 sing-box 拓扑（含单跳 L2 与原生 detour 双跳链），并返回引擎同步结果供控制面透传提示
+    pub fn update_topology_checked(
+        self: &Arc<Self>,
+        seats: &[AppSeat],
+        nodes: &[ProxyNode],
+        isolation: &IsolationSettings,
+    ) -> Result<(), String> {
         let ipv6_changed = {
             let mut cfg = self.config.write().unwrap();
             let changed = cfg.isolation.enable_ipv6 != isolation.enable_ipv6;
@@ -192,7 +205,19 @@ impl MixedProxyServer {
             let port_changed = *st.bound_config_port.lock().unwrap() != seat.local_port;
             let v6_mismatch = *st.bound_ipv6.lock().unwrap() != isolation.enable_ipv6;
             let is_running = st.cancel_token.lock().unwrap().is_some();
-            *st.seat.write().unwrap() = seat.clone();
+            let route_changed = {
+                let mut prev = st.seat.write().unwrap();
+                let changed = prev.bound_node_id != seat.bound_node_id
+                    || prev.relay_node_id != seat.relay_node_id
+                    || prev.fallback_node_id != seat.fallback_node_id
+                    || prev.dev_split_node_id != seat.dev_split_node_id;
+                *prev = seat.clone();
+                changed
+            };
+            if route_changed {
+                // 路由配置变更时立即清空历史生效名缓存，避免前端将旧双跳名误报为「容灾切换」
+                *st.last_effective_node_name.write().unwrap() = None;
+            }
 
             if !seat.enabled || seat.local_port < 0 {
                 stop_listener(&st);
@@ -201,42 +226,124 @@ impl MixedProxyServer {
                 self.start_listener(&st, seat, isolation.enable_ipv6);
             }
         }
+        drop(map);
 
-        // 懒加载同步 L2 sing-box 扩展引擎
+        // 懒加载同步常驻平面 sing-box 扩展引擎（单跳 L2 节点 + 原生 detour 双跳链全量预热）
         if let Some(sidecar) = self.connector.sidecar() {
-            let mut needed_ids: HashSet<&str> = HashSet::new();
+            let node_by_id: HashMap<&str, &ProxyNode> =
+                nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let mut needed_single_ids: HashSet<String> = HashSet::new();
+            let mut needed_chains: HashMap<String, SidecarChainSpec> = HashMap::new();
+
             for s in seats.iter().filter(|s| s.enabled) {
-                if let Some(id) = s.bound_node_id.as_deref().filter(|x| !x.trim().is_empty()) {
-                    needed_ids.insert(id);
+                let bound = s
+                    .bound_node_id
+                    .as_deref()
+                    .filter(|x| !x.trim().is_empty())
+                    .and_then(|id| node_by_id.get(id).copied())
+                    .filter(|n| n.enabled);
+                let relay = s
+                    .relay_node_id
+                    .as_deref()
+                    .filter(|x| !x.trim().is_empty())
+                    .and_then(|id| node_by_id.get(id).copied())
+                    .filter(|n| n.enabled);
+                let fallback = s
+                    .fallback_node_id
+                    .as_deref()
+                    .filter(|x| !x.trim().is_empty())
+                    .and_then(|id| node_by_id.get(id).copied())
+                    .filter(|n| n.enabled);
+                let dev_split = s
+                    .dev_split_node_id
+                    .as_deref()
+                    .filter(|x| !x.trim().is_empty())
+                    .and_then(|id| node_by_id.get(id).copied())
+                    .filter(|n| n.enabled);
+
+                // 省流分流节点恒走单跳（哪怕与前置中转是同一 L2 节点，也需要单跳入站端口）
+                if let Some(ds) = dev_split {
+                    if ds.requires_sidecar_engine() {
+                        needed_single_ids.insert(ds.id.clone());
+                    }
                 }
-                if let Some(id) = s.relay_node_id.as_deref().filter(|x| !x.trim().is_empty()) {
-                    needed_ids.insert(id);
+
+                // 处理主线、显式备用与同组容灾（含 L1/L2 -> L2 原生 detour 链式预热）
+                let mut route_targets: Vec<&ProxyNode> = Vec::new();
+                if let Some(b) = bound {
+                    route_targets.push(b);
                 }
-                if let Some(id) = s.fallback_node_id.as_deref().filter(|x| !x.trim().is_empty()) {
-                    needed_ids.insert(id);
+                if let Some(fb) = fallback {
+                    route_targets.push(fb);
                 }
-                if let Some(id) = s.dev_split_node_id.as_deref().filter(|x| !x.trim().is_empty()) {
-                    needed_ids.insert(id);
+                if s.allow_same_group_failover {
+                    if let Some(b) = bound {
+                        let mut added_group = 0usize;
+                        for cand in nodes {
+                            if added_group >= 2 {
+                                break;
+                            }
+                            if cand.enabled
+                                && cand.group == b.group
+                                && cand.id != b.id
+                                && cand.status != "offline"
+                                && relay.is_none_or(|r| r.id != cand.id)
+                                && s.expected_country_code
+                                    .as_deref()
+                                    .is_none_or(|cc| node_matches_expected_country(cand, cc))
+                                && !route_targets.iter().any(|x| x.id == cand.id)
+                            {
+                                route_targets.push(cand);
+                                added_group += 1;
+                            }
+                        }
+                    }
+                }
+
+                for target in route_targets {
+                    if let Some(r) = relay {
+                        if r.id != target.id && ProxyNode::validate_chain_pair(r, target).is_ok() {
+                            if target.requires_sidecar_engine() {
+                                let spec = SidecarChainSpec {
+                                    relay: r.clone(),
+                                    landing: target.clone(),
+                                };
+                                needed_chains.entry(spec.key()).or_insert(spec);
+                            } else if r.requires_sidecar_engine() {
+                                needed_single_ids.insert(r.id.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    if target.requires_sidecar_engine() {
+                        needed_single_ids.insert(target.id.clone());
+                    }
                 }
             }
+
             let needed_l2: Vec<ProxyNode> = nodes
                 .iter()
                 .filter(|n| {
                     n.enabled
                         && n.requires_sidecar_engine()
-                        && needed_ids.contains(n.id.as_str())
+                        && needed_single_ids.contains(&n.id)
                 })
                 .cloned()
                 .collect();
+            let chain_list: Vec<SidecarChainSpec> = needed_chains.into_values().collect();
             let bound_nic = self
                 .connector
                 .nic_manager()
                 .get_locked_adapter()
                 .map(|a| a.name);
-            if let Err(err) = sidecar.ensure_nodes_ready(&needed_l2, bound_nic.as_deref(), isolation) {
-                HubEventLogger::default_logger().error("ENGINE", err);
-            }
+            return sidecar.ensure_topology_ready(
+                &needed_l2,
+                &chain_list,
+                bound_nic.as_deref(),
+                isolation,
+            );
         }
+        Ok(())
     }
 
     pub fn get_bound_port(&self, seat_id: &str) -> Option<i32> {
@@ -1147,6 +1254,24 @@ const AI_CORE_LOCKED_SUFFIXES: &[&str] = &[
     "cursor.com",
     "codeium.com",
     "windsurf.com",
+    "githubcopilot.com",
+    "copilot-proxy.githubusercontent.com",
+    "api.github.com",
+    "zed.dev",
+    "kiro.dev",
+    "codewhisperer.us-east-1.amazonaws.com",
+    "q.us-east-1.amazonaws.com",
+    "trae.ai",
+    "marscode.com",
+    "byteoversea.com",
+    "codebuddy.ai",
+    "copilot.tencent.com",
+    "deepseek.com",
+    "moonshot.cn",
+    "minimax.chat",
+    "minimaxi.com",
+    "openrouter.ai",
+    "siliconflow.cn",
     "perplexity.ai",
     "x.ai",
     "grok.com",
@@ -1213,6 +1338,45 @@ pub fn is_dev_split_eligible_domain(host: &str) -> bool {
         .any(|s| host_matches_suffix(&clean, s))
 }
 
+/// 结合席位身份判断是否允许命中「省流智能分流」：
+/// - GitHub Copilot 席位自身额外锁死 `github.com` 鉴权登录主域（纯下载制品域如 `objects.githubusercontent.com` / `codeload.github.com` 仍可省流）
+pub fn is_dev_split_eligible_for_seat(seat_id: &str, host: &str) -> bool {
+    let base_seat = seat_id.split(":inst:").next().unwrap_or(seat_id);
+    if base_seat.eq_ignore_ascii_case("vscode-copilot") || base_seat.eq_ignore_ascii_case("copilot") {
+        let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if clean == "github.com" || clean == "www.github.com" {
+            return false;
+        }
+    }
+    is_dev_split_eligible_domain(host)
+}
+
+/// 校验节点已探测的归属国家/地区码是否与席位国家门禁匹配（供同组自动容灾严守门禁）
+pub fn node_matches_expected_country(node: &ProxyNode, expected_country_code: &str) -> bool {
+    let exp = expected_country_code.trim().to_ascii_uppercase();
+    if exp.is_empty() {
+        return true;
+    }
+    if let Some(ref p) = node.purity {
+        if let Some(ref cc) = p.country_code {
+            let norm = cc.trim().to_ascii_uppercase();
+            if !norm.is_empty() {
+                return norm == exp;
+            }
+        }
+    }
+    for token in node
+        .isp_summary
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() == 2)
+    {
+        if token.eq_ignore_ascii_case(&exp) {
+            return true;
+        }
+    }
+    false
+}
+
 struct DialResult {
     stream: Option<BoxedStream>,
     route_summary: String,
@@ -1237,14 +1401,27 @@ async fn dial_upstream_or_block(
         );
     }
 
-    let (iso, relay_node, dev_split_hit, candidates) = {
+    let (iso, relay_node, relay_unavailable_reason, dev_split_node, candidates) = {
         let cfg = server.config.read().unwrap();
-        let relay = seat
+        let configured_relay_id = seat
             .relay_node_id
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|rid| cfg.nodes.iter().find(|n| n.id == rid && n.enabled))
-            .cloned();
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (relay, relay_unavail) = match configured_relay_id {
+            Some(rid) => match cfg.nodes.iter().find(|n| n.id == rid) {
+                Some(n) if n.enabled => (Some(n.clone()), None),
+                Some(n) => (
+                    None,
+                    Some(format!("前置中转「{}」已被禁用", n.name)),
+                ),
+                None => (
+                    None,
+                    Some(format!("前置中转节点 ({rid}) 不存在或已被移除")),
+                ),
+            },
+            None => (None, None),
+        };
         let primary = seat
             .bound_node_id
             .as_deref()
@@ -1256,7 +1433,7 @@ async fn dial_upstream_or_block(
             .filter(|s| !s.trim().is_empty())
             .and_then(|fid| cfg.nodes.iter().find(|n| n.id == fid && n.enabled))
             .cloned();
-        let dev_split_node = if is_dev_split_eligible_domain(target_host) {
+        let dev_split = if is_dev_split_eligible_for_seat(&seat.id, target_host) {
             seat.dev_split_node_id
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
@@ -1267,14 +1444,8 @@ async fn dial_upstream_or_block(
         };
 
         let mut list: Vec<ProxyNode> = Vec::new();
-        let split_active = dev_split_node.is_some();
-        if let Some(ds) = dev_split_node {
-            list.push(ds);
-        }
         if let Some(ref p) = primary {
-            if !list.iter().any(|x| x.id == p.id) {
-                list.push(p.clone());
-            }
+            list.push(p.clone());
         }
         if let Some(fb) = explicit_fb {
             if !list.iter().any(|x| x.id == fb.id) {
@@ -1283,21 +1454,122 @@ async fn dial_upstream_or_block(
         }
         if seat.allow_same_group_failover {
             if let Some(ref p) = primary {
+                let exp_cc = seat
+                    .expected_country_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 for n in &cfg.nodes {
-                    if n.enabled
-                        && n.group == p.group
-                        && n.status != "offline"
-                        && !list.iter().any(|x| x.id == n.id)
+                    if !n.enabled
+                        || n.group != p.group
+                        || n.status == "offline"
+                        || list.iter().any(|x| x.id == n.id)
                     {
-                        list.push(n.clone());
+                        continue;
                     }
+                    // 同组自动容灾排除前置中转自身，防止将非目标地区的跳板节点顶替为落地出口
+                    if relay.as_ref().is_some_and(|r| r.id == n.id) {
+                        continue;
+                    }
+                    // 若开启前置中转，跳过与中转协议物理不兼容的候选节点
+                    if let Some(ref r) = relay {
+                        if ProxyNode::validate_chain_pair(r, n).is_err() {
+                            continue;
+                        }
+                    }
+                    // 若开启国家门禁，同组自动容灾严守预期国家码，绝不盲抓异国节点穿透门禁
+                    if let Some(cc) = exp_cc {
+                        if !node_matches_expected_country(n, cc) {
+                            continue;
+                        }
+                    }
+                    list.push(n.clone());
                 }
             }
         }
-        (cfg.isolation.clone(), relay, split_active, list)
+        (cfg.isolation.clone(), relay, relay_unavail, dev_split, list)
     };
 
     let kill_switch = seat.kill_switch_enabled || iso.global_kill_switch;
+
+    // 1. 省流智能分流优先（独立 5s 快速单跳尝试，不挤占主/备容灾 3 槽位；失败自动告警并回退主线路）
+    if let Some(ref ds_node) = dev_split_node {
+        if ds_node.allow_insecure && !ds_node.insecure_approved {
+            HubEventLogger::default_logger().warn(
+                "PROXY",
+                format!(
+                    "{} 省流分流节点「{}」跳过证书校验尚未批准，已跳过并回退主线路：{target_host}:{target_port}",
+                    seat.name, ds_node.name
+                ),
+            );
+        } else {
+            let ds_timeout = Duration::from_secs(if candidates.is_empty() { 10 } else { 5 });
+            match tokio::time::timeout(
+                ds_timeout,
+                server
+                    .connector
+                    .connect_via_node(ds_node, target_host, target_port, &iso),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => {
+                    let mut route_name = format!("[省流分流] {}", ds_node.name);
+                    if is_stun_port {
+                        route_name.push_str(" · STUN 探测");
+                    }
+                    return DialResult {
+                        stream: Some(stream),
+                        route_summary: route_name,
+                        outcome: "OK",
+                    };
+                }
+                Ok(Err(e)) => {
+                    HubEventLogger::default_logger().warn(
+                        "PROXY",
+                        format!(
+                            "{} 省流分流节点「{}」拨号失败（{e}），已自动回退主线路：{target_host}:{target_port}",
+                            seat.name, ds_node.name
+                        ),
+                    );
+                }
+                Err(_) => {
+                    HubEventLogger::default_logger().warn(
+                        "PROXY",
+                        format!(
+                            "{} 省流分流节点「{}」连接超时，已自动回退主线路：{target_host}:{target_port}",
+                            seat.name, ds_node.name
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. 已配置前置中转但中转节点已被禁用或丢失：严禁静默降级为物理网卡裸连落地
+    if let Some(ref reason) = relay_unavailable_reason {
+        if kill_switch {
+            st.kill_switch_blocked_count.fetch_add(1, Ordering::Relaxed);
+            HubEventLogger::default_logger().warn(
+                "PROXY",
+                format!(
+                    "{} {reason}，已执行 Fail-Close 熔断（严禁静默降级直连）：{target_host}:{target_port}",
+                    seat.name
+                ),
+            );
+            return DialResult {
+                stream: None,
+                route_summary: format!("熔断拦截 ({reason})"),
+                outcome: "KILLSWITCH",
+            };
+        }
+        HubEventLogger::default_logger().warn(
+            "PROXY",
+            format!(
+                "{} {reason}（已关闭熔断锁，临时降级直连落地）：{target_host}:{target_port}",
+                seat.name
+            ),
+        );
+    }
 
     if candidates.is_empty() {
         if kill_switch {
@@ -1343,24 +1615,36 @@ async fn dial_upstream_or_block(
     let bounded: Vec<ProxyNode> = candidates.into_iter().take(3).collect();
     let has_backup = bounded.len() > 1;
 
-    for (idx, node) in bounded.iter().enumerate() {
-        let is_this_dev_split = dev_split_hit && idx == 0;
+    for node in &bounded {
         if node.allow_insecure && !node.insecure_approved {
             saw_unapproved_tls = true;
             continue;
         }
-        let use_relay = !is_this_dev_split && relay_node.as_ref().is_some_and(|r| r.id != node.id);
+        let use_relay = relay_node
+            .as_ref()
+            .is_some_and(|r| r.id != node.id && node.protocol != ProxyProtocol::DIRECT_PHYSICAL);
         if use_relay {
             if let Some(ref r) = relay_node {
                 if r.allow_insecure && !r.insecure_approved {
                     saw_unapproved_tls = true;
                     last_err = Some(format!("前置中转「{}」跳过 TLS 证书校验尚未批准", r.name));
+                    break;
+                }
+                if let Err(compat_err) = ProxyNode::validate_chain_pair(r, node) {
+                    last_err = Some(compat_err);
                     continue;
                 }
             }
         }
 
-        let timeout_dur = Duration::from_secs(if use_relay { 10 } else if has_backup { 6 } else { 12 });
+        // 双跳单次拨号预算 17s（高于内层两跳 8s+8s 及 sing-box detour 14s，避免腰斩分跳错误）
+        let timeout_dur = Duration::from_secs(if use_relay {
+            17
+        } else if has_backup {
+            6
+        } else {
+            12
+        });
         let dial_fut = async {
             if use_relay {
                 server
@@ -1377,27 +1661,39 @@ async fn dial_upstream_or_block(
 
         match tokio::time::timeout(timeout_dur, dial_fut).await {
             Ok(Ok(stream)) => {
-                let mut route_name = if is_this_dev_split {
-                    format!("[省流分流] {}", node.name)
-                } else if use_relay {
+                let effective_name = if use_relay {
                     format!("{} → {}", relay_node.as_ref().unwrap().name, node.name)
                 } else {
                     node.name.clone()
                 };
-                if is_stun_port {
-                    route_name.push_str(" · STUN 探测");
-                }
-                if !is_this_dev_split {
-                    *st.last_effective_node_name.write().unwrap() = Some(route_name.clone());
-                }
+                *st.last_effective_node_name.write().unwrap() = Some(effective_name.clone());
+                let route_summary = if is_stun_port {
+                    format!("{effective_name} · STUN 探测")
+                } else {
+                    effective_name
+                };
                 return DialResult {
                     stream: Some(stream),
-                    route_summary: route_name,
+                    route_summary,
                     outcome: "OK",
                 };
             }
-            Ok(Err(e)) => last_err = Some(e.to_string()),
-            Err(_) => last_err = Some("连接超时".to_string()),
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                let is_relay_hop_failure = use_relay && msg.starts_with(RELAY_HOP_ERR_PREFIX);
+                last_err = Some(msg);
+                // 第一跳前置中转自身不可达时，立即短路，不再拿同一故障中转重复试后续备用节点空耗 30s
+                if is_relay_hop_failure {
+                    break;
+                }
+            }
+            Err(_) => {
+                last_err = Some(if use_relay {
+                    "双跳链式连接超时".to_string()
+                } else {
+                    "连接超时".to_string()
+                });
+            }
         }
     }
 

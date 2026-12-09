@@ -1,13 +1,14 @@
 //! L2 现代高抗干扰协议懒加载扩展引擎管理器 (sing-box)：
-//! - 承载 VLESS (Reality/WS/gRPC/HTTPUpgrade/H2)、Hysteria2、TUIC、WireGuard
+//! - 承载 VLESS (Reality/WS/gRPC/HTTPUpgrade/H2)、Hysteria2、TUIC、WireGuard 及原生 detour 双跳链
 //! - 支持 1.12+ 现代配置规范与 1.11 旧版兼容
-//! - 引用计数临时验真节点扩容，不中断常驻席位连接
+//! - 双平面物理隔离：常驻拓扑平面 (18020-18499) 与临时巡检/验真平面 (18500-18999) 独立双进程，巡检绝不中断活跃中转长连接
+//! - 启动前 `sing-box check` 预校验 + 常驻平面失败自动回滚上一版健康配置；临时批量平面坏节点自动隔离剔除
 //! - Windows 绑定 Job Object (`KILL_ON_JOB_CLOSE`)，主进程退出或崩溃时内核自动清理
 //! - 纯 Rust `zip` 与 `flate2 + tar` 严格反 Zip/Tar-Slip 解压 + SHA-256 校验
 
 use aph_core::{
-    default_hub_home_dir, IsolationSettings, ProjectMetadata, ProxyNode, ProxyProtocol,
-    SidecarEngineStatus,
+    default_hub_home_dir, HubEventLogger, IsolationSettings, ProjectMetadata, ProxyNode,
+    ProxyProtocol, SidecarEngineStatus,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use flate2::read::GzDecoder;
@@ -28,36 +29,142 @@ use tar::Archive;
 use url::Url;
 use zip::ZipArchive;
 
+/// 常驻拓扑 sing-box 桥接起始端口（18020..=18499）
 pub const BRIDGE_PORT_BASE: i32 = 18020;
+pub const BRIDGE_PORT_MAX: i32 = 18499;
+/// 临时巡检/验真 sing-box 桥接起始端口（18500..=18999，与常驻平面物理隔离）
+pub const EPHEMERAL_BRIDGE_PORT_BASE: i32 = 18500;
+pub const EPHEMERAL_BRIDGE_PORT_MAX: i32 = 18999;
 
-struct EphemeralEntry {
+/// sing-box 原生 `detour` 双跳链描述（第一跳前置中转 -> 第二跳落地 L2 节点）
+#[derive(Debug, Clone)]
+pub struct SidecarChainSpec {
+    pub relay: ProxyNode,
+    pub landing: ProxyNode,
+}
+
+impl SidecarChainSpec {
+    pub fn key(&self) -> String {
+        chain_bridge_key(&self.relay.id, &self.landing.id)
+    }
+}
+
+/// 生成双跳链在端口映射表中的唯一键
+pub fn chain_bridge_key(relay_id: &str, landing_id: &str) -> String {
+    format!("chain:{relay_id}->{landing_id}")
+}
+
+struct EphemeralNodeEntry {
     node: ProxyNode,
     expires_at: DateTime<Utc>,
     ref_count: usize,
 }
 
-struct SidecarInner {
+struct EphemeralChainEntry {
+    chain: SidecarChainSpec,
+    expires_at: DateTime<Utc>,
+    ref_count: usize,
+}
+
+/// 临时平面 RAII 租约：持有期间保活临时单跳节点或双跳链，Drop 时自动释放引用计数
+pub struct SidecarEphemeralLease {
+    sidecar: Arc<SingBoxSidecarManager>,
+    node_ids: Vec<String>,
+    chain_keys: Vec<String>,
+}
+
+impl Drop for SidecarEphemeralLease {
+    fn drop(&mut self) {
+        if !self.node_ids.is_empty() {
+            self.sidecar.release_ephemeral_nodes(Some(&self.node_ids));
+        }
+        if !self.chain_keys.is_empty() {
+            self.sidecar.release_ephemeral_chains(Some(&self.chain_keys));
+        }
+    }
+}
+
+struct SidecarMeta {
     custom_binary_path: Option<PathBuf>,
-    node_bridge_ports: HashMap<String, i32>,
-    topology_nodes: HashMap<String, ProxyNode>,
-    ephemeral_nodes: HashMap<String, EphemeralEntry>,
+    cached_version: Option<String>,
+    cached_sha256: Option<String>,
+    bound_interface_name: Option<String>,
+    last_isolation: IsolationSettings,
+}
+
+struct SidecarPlane {
+    label: &'static str,
+    config_path: PathBuf,
+    staging_config_path: PathBuf,
+    port_base: i32,
+    port_max: i32,
+    port_map: HashMap<String, i32>,
     recent_logs: Arc<Mutex<VecDeque<String>>>,
     process: Option<Child>,
     #[cfg(windows)]
     win_job_handle: isize,
     last_config_hash: Option<String>,
-    cached_version: Option<String>,
-    cached_sha256: Option<String>,
-    bound_interface_name: Option<String>,
-    last_isolation: IsolationSettings,
+    last_good_config_json: Option<String>,
+    last_good_port_map: HashMap<String, i32>,
     last_error: Option<String>,
+}
+
+impl SidecarPlane {
+    fn new(
+        label: &'static str,
+        config_path: PathBuf,
+        staging_config_path: PathBuf,
+        port_base: i32,
+        port_max: i32,
+    ) -> Self {
+        Self {
+            label,
+            config_path,
+            staging_config_path,
+            port_base,
+            port_max,
+            port_map: HashMap::new(),
+            recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(24))),
+            process: None,
+            #[cfg(windows)]
+            win_job_handle: 0,
+            last_config_hash: None,
+            last_good_config_json: None,
+            last_good_port_map: HashMap::new(),
+            last_error: None,
+        }
+    }
+
+    fn stop_process(&mut self, delete_config: bool) {
+        if let Some(mut child) = self.process.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if delete_config {
+            let _ = fs::remove_file(&self.config_path);
+            let _ = fs::remove_file(&self.staging_config_path);
+        }
+    }
+}
+
+struct PrimaryPlaneState {
+    topology_nodes: HashMap<String, ProxyNode>,
+    topology_chains: HashMap<String, SidecarChainSpec>,
+    plane: SidecarPlane,
+}
+
+struct EphemeralPlaneState {
+    ephemeral_nodes: HashMap<String, EphemeralNodeEntry>,
+    ephemeral_chains: HashMap<String, EphemeralChainEntry>,
+    plane: SidecarPlane,
 }
 
 pub struct SingBoxSidecarManager {
     bin_dir: PathBuf,
     runtime_dir: PathBuf,
-    config_path: PathBuf,
-    inner: Mutex<SidecarInner>,
+    meta: Mutex<SidecarMeta>,
+    primary: Mutex<PrimaryPlaneState>,
+    ephemeral: Mutex<EphemeralPlaneState>,
 }
 
 impl SingBoxSidecarManager {
@@ -68,48 +175,59 @@ impl SingBoxSidecarManager {
         };
         let bin_dir = hub_dir.join("bin");
         let runtime_dir = hub_dir.join("runtime");
-        let config_path = runtime_dir.join("singbox-bridge.json");
 
         Self {
             bin_dir,
-            runtime_dir,
-            config_path,
-            inner: Mutex::new(SidecarInner {
+            runtime_dir: runtime_dir.clone(),
+            meta: Mutex::new(SidecarMeta {
                 custom_binary_path: None,
-                node_bridge_ports: HashMap::new(),
-                topology_nodes: HashMap::new(),
-                ephemeral_nodes: HashMap::new(),
-                recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(24))),
-                process: None,
-                #[cfg(windows)]
-                win_job_handle: 0,
-                last_config_hash: None,
                 cached_version: None,
                 cached_sha256: None,
                 bound_interface_name: None,
                 last_isolation: IsolationSettings::default(),
-                last_error: None,
+            }),
+            primary: Mutex::new(PrimaryPlaneState {
+                topology_nodes: HashMap::new(),
+                topology_chains: HashMap::new(),
+                plane: SidecarPlane::new(
+                    "常驻拓扑",
+                    runtime_dir.join("singbox-bridge.json"),
+                    runtime_dir.join("singbox-bridge.staging.json"),
+                    BRIDGE_PORT_BASE,
+                    BRIDGE_PORT_MAX,
+                ),
+            }),
+            ephemeral: Mutex::new(EphemeralPlaneState {
+                ephemeral_nodes: HashMap::new(),
+                ephemeral_chains: HashMap::new(),
+                plane: SidecarPlane::new(
+                    "临时探测",
+                    runtime_dir.join("singbox-ephemeral.json"),
+                    runtime_dir.join("singbox-ephemeral.staging.json"),
+                    EPHEMERAL_BRIDGE_PORT_BASE,
+                    EPHEMERAL_BRIDGE_PORT_MAX,
+                ),
             }),
         }
     }
 
     pub fn set_custom_binary_path(&self, path: Option<&str>) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.custom_binary_path = path
+        if let Ok(mut m) = self.meta.lock() {
+            m.custom_binary_path = path
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
-            g.cached_version = None;
-            g.cached_sha256 = None;
+            m.cached_version = None;
+            m.cached_sha256 = None;
         }
     }
 
     pub fn resolve_binary_path(&self) -> Option<PathBuf> {
         let custom = self
-            .inner
+            .meta
             .lock()
             .ok()
-            .and_then(|g| g.custom_binary_path.clone());
+            .and_then(|m| m.custom_binary_path.clone());
         self.resolve_binary_path_with_custom(custom.as_deref())
     }
 
@@ -139,65 +257,182 @@ impl SingBoxSidecarManager {
         None
     }
 
-    pub fn get_status(&self) -> SidecarEngineStatus {
-        let Ok(mut g) = self.inner.lock() else {
-            return SidecarEngineStatus::default();
+    fn resolve_bin_and_schema(&self) -> Result<(PathBuf, bool), String> {
+        let mut m = self
+            .meta
+            .lock()
+            .map_err(|_| "sing-box 元信息锁中毒".to_string())?;
+        let Some(bin) = self.resolve_binary_path_with_custom(m.custom_binary_path.as_deref()) else {
+            return Err(
+                "未安装 sing-box 扩展内核，请在「网卡隔离」页点击一键安装后启用 VLESS / Hysteria2 / TUIC / WireGuard 节点或原生双跳。".to_string(),
+            );
         };
-        let bin = self.resolve_binary_path_with_custom(g.custom_binary_path.as_deref());
-        let installed = bin.is_some();
-        if let Some(ref b) = bin {
-            if g.cached_version.is_none() {
-                g.cached_version = read_singbox_version(b);
-            }
-            if g.cached_sha256.is_none() {
-                g.cached_sha256 = compute_file_sha256(b);
-            }
+        if m.cached_version.is_none() {
+            m.cached_version = read_singbox_version(&bin);
         }
-        let running = is_child_alive(&mut g.process);
+        let modern_schema = is_modern_singbox_version(m.cached_version.as_deref());
+        Ok((bin, modern_schema))
+    }
+
+    pub fn get_status(&self) -> SidecarEngineStatus {
+        let (installed, bin_path, version, sha256, bound_iface) = {
+            let Ok(mut m) = self.meta.lock() else {
+                return SidecarEngineStatus::default();
+            };
+            let bin = self.resolve_binary_path_with_custom(m.custom_binary_path.as_deref());
+            let installed = bin.is_some();
+            if let Some(ref b) = bin {
+                if m.cached_version.is_none() {
+                    m.cached_version = read_singbox_version(b);
+                }
+                if m.cached_sha256.is_none() {
+                    m.cached_sha256 = compute_file_sha256(b);
+                }
+            }
+            (
+                installed,
+                bin.map(|p| p.to_string_lossy().to_string()),
+                m.cached_version.clone(),
+                m.cached_sha256.clone(),
+                m.bound_interface_name.clone(),
+            )
+        };
+
+        let (primary_running, primary_count, primary_err) = self
+            .primary
+            .lock()
+            .map(|mut p| {
+                let alive = is_child_alive(&mut p.plane.process);
+                (
+                    alive,
+                    if alive { p.plane.port_map.len() } else { 0 },
+                    p.plane.last_error.clone(),
+                )
+            })
+            .unwrap_or((false, 0, None));
+
+        let (eph_running, eph_count, eph_err) = self
+            .ephemeral
+            .lock()
+            .map(|mut e| {
+                let alive = is_child_alive(&mut e.plane.process);
+                (
+                    alive,
+                    if alive { e.plane.port_map.len() } else { 0 },
+                    e.plane.last_error.clone(),
+                )
+            })
+            .unwrap_or((false, 0, None));
+
         SidecarEngineStatus {
             installed,
-            running,
-            binary_path: bin.map(|p| p.to_string_lossy().to_string()),
-            version: g.cached_version.clone(),
-            binary_sha256: g.cached_sha256.clone(),
-            active_l2_node_count: g.node_bridge_ports.len() as i32,
-            bound_interface: g.bound_interface_name.clone(),
-            last_error: g.last_error.clone(),
+            running: primary_running || eph_running,
+            binary_path: bin_path,
+            version,
+            binary_sha256: sha256,
+            active_l2_node_count: (primary_count + eph_count) as i32,
+            bound_interface: bound_iface,
+            last_error: primary_err.or(eph_err),
         }
     }
 
+    /// 优先从常驻平面查找单跳 L2 节点桥接端口，未命中时再查临时探测平面
     pub fn get_bridge_port(&self, node_id: &str) -> Option<i32> {
-        let mut g = self.inner.lock().ok()?;
-        if !is_child_alive(&mut g.process) {
-            return None;
+        if let Ok(mut p) = self.primary.lock() {
+            if is_child_alive(&mut p.plane.process) {
+                if let Some(&port) = p.plane.port_map.get(node_id) {
+                    return Some(port);
+                }
+            }
         }
-        g.node_bridge_ports.get(node_id).copied()
+        if let Ok(mut e) = self.ephemeral.lock() {
+            if is_child_alive(&mut e.plane.process) {
+                if let Some(&port) = e.plane.port_map.get(node_id) {
+                    return Some(port);
+                }
+            }
+        }
+        None
     }
 
-    /// 同步常驻拓扑所需的活跃 L2 节点
+    /// 优先从常驻平面查找原生 `detour` 双跳链的本地桥接端口，未命中时再查临时探测平面
+    pub fn get_chain_bridge_port(&self, relay_id: &str, landing_id: &str) -> Option<i32> {
+        let key = chain_bridge_key(relay_id, landing_id);
+        if let Ok(mut p) = self.primary.lock() {
+            if is_child_alive(&mut p.plane.process) {
+                if let Some(&port) = p.plane.port_map.get(&key) {
+                    return Some(port);
+                }
+            }
+        }
+        if let Ok(mut e) = self.ephemeral.lock() {
+            if is_child_alive(&mut e.plane.process) {
+                if let Some(&port) = e.plane.port_map.get(&key) {
+                    return Some(port);
+                }
+            }
+        }
+        None
+    }
+
+    /// 同步常驻拓扑所需的活跃 L2 单跳节点（向后兼容包装）
     pub fn ensure_nodes_ready(
         &self,
         l2_nodes: &[ProxyNode],
         bound_interface_name: Option<&str>,
         iso: &IsolationSettings,
     ) -> Result<(), String> {
-        let mut g = self
-            .inner
+        self.ensure_topology_ready(l2_nodes, &[], bound_interface_name, iso)
+    }
+
+    /// 同步常驻业务拓扑所需的活跃 L2 单跳节点与原生 `detour` 双跳链（完全独立于临时巡检平面）
+    pub fn ensure_topology_ready(
+        &self,
+        l2_nodes: &[ProxyNode],
+        chains: &[SidecarChainSpec],
+        bound_interface_name: Option<&str>,
+        iso: &IsolationSettings,
+    ) -> Result<(), String> {
+        if let Ok(mut m) = self.meta.lock() {
+            m.bound_interface_name = bound_interface_name.map(str::to_string);
+            m.last_isolation = iso.clone();
+        }
+        let mut p = self
+            .primary
             .lock()
-            .map_err(|_| "sing-box 状态锁中毒".to_string())?;
-        g.topology_nodes.clear();
+            .map_err(|_| "sing-box 常驻平面锁中毒".to_string())?;
+        p.topology_nodes.clear();
         for n in l2_nodes
             .iter()
             .filter(|x| x.requires_sidecar_engine() && x.enabled)
         {
-            g.topology_nodes.insert(n.id.clone(), n.clone());
+            p.topology_nodes.insert(n.id.clone(), n.clone());
         }
-        g.bound_interface_name = bound_interface_name.map(str::to_string);
-        g.last_isolation = iso.clone();
-        self.reconcile_locked(&mut g)
+        p.topology_chains.clear();
+        for c in chains {
+            if c.landing.requires_sidecar_engine()
+                && ProxyNode::validate_chain_pair(&c.relay, &c.landing).is_ok()
+            {
+                p.topology_chains.insert(c.key(), c.clone());
+            }
+        }
+
+        let mut single_nodes: Vec<ProxyNode> = p.topology_nodes.values().cloned().collect();
+        single_nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut chain_list: Vec<SidecarChainSpec> = p.topology_chains.values().cloned().collect();
+        chain_list.sort_by(|a, b| a.key().cmp(&b.key()));
+
+        self.reconcile_plane(
+            &mut p.plane,
+            &single_nodes,
+            &chain_list,
+            bound_interface_name,
+            iso,
+            true,
+        )
     }
 
-    /// 为单节点或全量节点验真临时扩容 L2 桥接端口（引用计数保护并发验真与活跃席位）
+    /// 为单节点或全量节点验真/巡检在独立「临时探测平面」按需扩容 L2 桥接端口（绝不干扰常驻席位进程）
     pub fn ensure_ephemeral_nodes_ready(
         &self,
         verify_l2_nodes: &[ProxyNode],
@@ -205,17 +440,46 @@ impl SingBoxSidecarManager {
         iso: &IsolationSettings,
         ttl: Option<Duration>,
     ) -> Result<(), String> {
-        let mut g = self
-            .inner
+        if let Ok(mut m) = self.meta.lock() {
+            if bound_interface_name.is_some() {
+                m.bound_interface_name = bound_interface_name.map(str::to_string);
+            }
+            m.last_isolation = iso.clone();
+        }
+
+        // 已在常驻平面健康运行的节点无需重复灌入临时平面，避免无谓重启临时进程
+        let primary_alive_ids: HashSet<String> = self
+            .primary
             .lock()
-            .map_err(|_| "sing-box 状态锁中毒".to_string())?;
+            .map(|mut p| {
+                if is_child_alive(&mut p.plane.process) {
+                    p.plane.port_map.keys().cloned().collect()
+                } else {
+                    HashSet::new()
+                }
+            })
+            .unwrap_or_default();
+
+        let incoming: Vec<ProxyNode> = verify_l2_nodes
+            .iter()
+            .filter(|x| x.requires_sidecar_engine() && !primary_alive_ids.contains(&x.id))
+            .cloned()
+            .collect();
+        if incoming.is_empty() {
+            return Ok(());
+        }
+
+        let mut e = self
+            .ephemeral
+            .lock()
+            .map_err(|_| "sing-box 临时平面锁中毒".to_string())?;
         let ttl_secs = ttl.map(|d| d.as_secs() as i64).unwrap_or(90);
         let exp = Utc::now() + ChronoDuration::seconds(ttl_secs);
-        for n in verify_l2_nodes.iter().filter(|x| x.requires_sidecar_engine()) {
-            let entry = g
+        for n in &incoming {
+            let entry = e
                 .ephemeral_nodes
                 .entry(n.id.clone())
-                .or_insert_with(|| EphemeralEntry {
+                .or_insert_with(|| EphemeralNodeEntry {
                     node: n.clone(),
                     expires_at: exp,
                     ref_count: 0,
@@ -226,21 +490,149 @@ impl SingBoxSidecarManager {
                 entry.expires_at = exp;
             }
         }
-        g.bound_interface_name = bound_interface_name.map(str::to_string);
-        g.last_isolation = iso.clone();
-        self.reconcile_locked(&mut g)
+
+        let res = self.reconcile_ephemeral_locked(&mut e, bound_interface_name, iso);
+        if res.is_err() && incoming.len() > 1 {
+            // 批量巡检/验真遇坏订阅节点导致 check 失败时，自动隔离剔除畸形节点，保活其余正常节点
+            if let Ok((bin, modern_schema)) = self.resolve_bin_and_schema() {
+                let mut bad_ids = Vec::new();
+                for n in &incoming {
+                    if !self.check_single_ephemeral_candidate(
+                        &bin,
+                        modern_schema,
+                        std::slice::from_ref(n),
+                        &[],
+                        bound_interface_name,
+                        iso,
+                    ) {
+                        bad_ids.push(n.id.clone());
+                    }
+                }
+                if !bad_ids.is_empty() {
+                    HubEventLogger::default_logger().warn(
+                        "ENGINE",
+                        format!(
+                            "临时探测平面自动隔离 {} 个不合法 L2 订阅节点配置，不影响常驻双跳连接",
+                            bad_ids.len()
+                        ),
+                    );
+                    for id in bad_ids {
+                        e.ephemeral_nodes.remove(&id);
+                    }
+                    return self.reconcile_ephemeral_locked(&mut e, bound_interface_name, iso);
+                }
+            }
+        }
+        res
     }
 
-    /// 验真结束后释放临时节点引用；无活跃 L2 节点时自动停机
+    /// 为单次临时连接申请单跳 L2 节点并绑定 RAII 租约（若已在常驻平面存活则返回 None 零开销直用）
+    pub fn acquire_ephemeral_node_lease(
+        self: &Arc<Self>,
+        node: &ProxyNode,
+        bound_interface_name: Option<&str>,
+        iso: &IsolationSettings,
+    ) -> Result<(i32, Option<SidecarEphemeralLease>), String> {
+        if let Some(p) = self.get_bridge_port(&node.id) {
+            // 优先复用常驻平面；若已在临时平面存活仍增加一次引用计数，避免中途被其他巡检释放
+            let in_primary = self
+                .primary
+                .lock()
+                .map(|mut pr| is_child_alive(&mut pr.plane.process) && pr.plane.port_map.contains_key(&node.id))
+                .unwrap_or(false);
+            if in_primary {
+                return Ok((p, None));
+            }
+        }
+        self.ensure_ephemeral_nodes_ready(
+            std::slice::from_ref(node),
+            bound_interface_name,
+            iso,
+            Some(Duration::from_secs(120)),
+        )?;
+        let port = self
+            .get_bridge_port(&node.id)
+            .ok_or_else(|| "sing-box 本地桥接端口尚未就绪".to_string())?;
+        Ok((
+            port,
+            Some(SidecarEphemeralLease {
+                sidecar: Arc::clone(self),
+                node_ids: vec![node.id.clone()],
+                chain_keys: Vec::new(),
+            }),
+        ))
+    }
+
+    /// 为单次临时连接申请原生 `detour` 双跳链并绑定 RAII 租约（若已在常驻平面存活则返回 None 零开销直用）
+    pub fn acquire_ephemeral_chain_lease(
+        self: &Arc<Self>,
+        relay: &ProxyNode,
+        landing: &ProxyNode,
+        bound_interface_name: Option<&str>,
+        iso: &IsolationSettings,
+    ) -> Result<(i32, Option<SidecarEphemeralLease>), String> {
+        ProxyNode::validate_chain_pair(relay, landing)?;
+        let key = chain_bridge_key(&relay.id, &landing.id);
+        if let Some(port) = self.get_chain_bridge_port(&relay.id, &landing.id) {
+            let in_primary = self
+                .primary
+                .lock()
+                .map(|mut pr| is_child_alive(&mut pr.plane.process) && pr.plane.port_map.contains_key(&key))
+                .unwrap_or(false);
+            if in_primary {
+                return Ok((port, None));
+            }
+        }
+
+        let spec = SidecarChainSpec {
+            relay: relay.clone(),
+            landing: landing.clone(),
+        };
+        {
+            let mut e = self
+                .ephemeral
+                .lock()
+                .map_err(|_| "sing-box 临时平面锁中毒".to_string())?;
+            let exp = Utc::now() + ChronoDuration::seconds(120);
+            let entry = e
+                .ephemeral_chains
+                .entry(key.clone())
+                .or_insert_with(|| EphemeralChainEntry {
+                    chain: spec.clone(),
+                    expires_at: exp,
+                    ref_count: 0,
+                });
+            entry.chain = spec;
+            entry.ref_count += 1;
+            if exp > entry.expires_at {
+                entry.expires_at = exp;
+            }
+            self.reconcile_ephemeral_locked(&mut e, bound_interface_name, iso)?;
+        }
+
+        let port = self
+            .get_chain_bridge_port(&relay.id, &landing.id)
+            .ok_or_else(|| "sing-box 双跳链式桥接端口尚未就绪".to_string())?;
+        Ok((
+            port,
+            Some(SidecarEphemeralLease {
+                sidecar: Arc::clone(self),
+                node_ids: Vec::new(),
+                chain_keys: vec![key],
+            }),
+        ))
+    }
+
+    /// 验真结束后释放临时单跳节点引用；临时平面为空时仅停临时进程，绝不触碰常驻平面
     pub fn release_ephemeral_nodes(&self, node_ids: Option<&[String]>) {
-        let Ok(mut g) = self.inner.lock() else {
+        let Ok(mut e) = self.ephemeral.lock() else {
             return;
         };
         match node_ids {
-            None => g.ephemeral_nodes.clear(),
+            None => e.ephemeral_nodes.clear(),
             Some(ids) => {
                 for id in ids {
-                    let remove = if let Some(entry) = g.ephemeral_nodes.get_mut(id) {
+                    let remove = if let Some(entry) = e.ephemeral_nodes.get_mut(id) {
                         if entry.ref_count <= 1 {
                             true
                         } else {
@@ -251,166 +643,247 @@ impl SingBoxSidecarManager {
                         false
                     };
                     if remove {
-                        g.ephemeral_nodes.remove(id);
+                        e.ephemeral_nodes.remove(id);
                     }
                 }
             }
         }
-        if g.topology_nodes.is_empty() && g.ephemeral_nodes.is_empty() {
-            self.stop_process_locked(&mut g, true);
-            g.node_bridge_ports.clear();
-            g.last_config_hash = None;
+        let now = Utc::now();
+        e.ephemeral_nodes.retain(|_, v| v.expires_at > now);
+        e.ephemeral_chains.retain(|_, v| v.expires_at > now);
+        if e.ephemeral_nodes.is_empty() && e.ephemeral_chains.is_empty() {
+            e.plane.stop_process(true);
+            e.plane.port_map.clear();
+            e.plane.last_config_hash = None;
+        }
+    }
+
+    /// 释放临时双跳链引用；临时平面为空时仅停临时进程
+    pub fn release_ephemeral_chains(&self, chain_keys: Option<&[String]>) {
+        let Ok(mut e) = self.ephemeral.lock() else {
+            return;
+        };
+        match chain_keys {
+            None => e.ephemeral_chains.clear(),
+            Some(keys) => {
+                for key in keys {
+                    let remove = if let Some(entry) = e.ephemeral_chains.get_mut(key) {
+                        if entry.ref_count <= 1 {
+                            true
+                        } else {
+                            entry.ref_count -= 1;
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if remove {
+                        e.ephemeral_chains.remove(key);
+                    }
+                }
+            }
+        }
+        let now = Utc::now();
+        e.ephemeral_nodes.retain(|_, v| v.expires_at > now);
+        e.ephemeral_chains.retain(|_, v| v.expires_at > now);
+        if e.ephemeral_nodes.is_empty() && e.ephemeral_chains.is_empty() {
+            e.plane.stop_process(true);
+            e.plane.port_map.clear();
+            e.plane.last_config_hash = None;
         }
     }
 
     pub fn stop(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            self.stop_process_locked(&mut g, true);
-            g.topology_nodes.clear();
-            g.ephemeral_nodes.clear();
-            g.node_bridge_ports.clear();
-            g.last_config_hash = None;
+        if let Ok(mut p) = self.primary.lock() {
+            p.plane.stop_process(true);
+            p.topology_nodes.clear();
+            p.topology_chains.clear();
+            p.plane.port_map.clear();
+            p.plane.last_config_hash = None;
+        }
+        if let Ok(mut e) = self.ephemeral.lock() {
+            e.plane.stop_process(true);
+            e.ephemeral_nodes.clear();
+            e.ephemeral_chains.clear();
+            e.plane.port_map.clear();
+            e.plane.last_config_hash = None;
         }
     }
 
-    fn reconcile_locked(&self, g: &mut SidecarInner) -> Result<(), String> {
+    fn reconcile_ephemeral_locked(
+        &self,
+        e: &mut EphemeralPlaneState,
+        bound_interface_name: Option<&str>,
+        iso: &IsolationSettings,
+    ) -> Result<(), String> {
         let now = Utc::now();
-        g.ephemeral_nodes.retain(|_, v| v.expires_at > now);
+        e.ephemeral_nodes.retain(|_, v| v.expires_at > now);
+        e.ephemeral_chains.retain(|_, v| v.expires_at > now);
 
-        let mut merged: HashMap<String, ProxyNode> = HashMap::new();
-        for (k, v) in &g.topology_nodes {
-            merged.insert(k.clone(), v.clone());
-        }
-        for (k, v) in &g.ephemeral_nodes {
-            merged.entry(k.clone()).or_insert_with(|| v.node.clone());
-        }
+        let mut single_nodes: Vec<ProxyNode> = e
+            .ephemeral_nodes
+            .values()
+            .map(|v| v.node.clone())
+            .collect();
+        single_nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut chain_list: Vec<SidecarChainSpec> = e
+            .ephemeral_chains
+            .values()
+            .map(|v| v.chain.clone())
+            .collect();
+        chain_list.sort_by(|a, b| a.key().cmp(&b.key()));
 
-        if merged.is_empty() {
-            self.stop_process_locked(g, true);
-            g.node_bridge_ports.clear();
-            g.last_config_hash = None;
-            g.last_error = None;
+        let eff_nic = bound_interface_name.map(str::to_string).or_else(|| {
+            self.meta
+                .lock()
+                .ok()
+                .and_then(|m| m.bound_interface_name.clone())
+        });
+
+        self.reconcile_plane(
+            &mut e.plane,
+            &single_nodes,
+            &chain_list,
+            eff_nic.as_deref(),
+            iso,
+            false,
+        )
+    }
+
+    fn check_single_ephemeral_candidate(
+        &self,
+        bin: &Path,
+        modern_schema: bool,
+        nodes: &[ProxyNode],
+        chains: &[SidecarChainSpec],
+        bound_interface_name: Option<&str>,
+        iso: &IsolationSettings,
+    ) -> bool {
+        let Ok((cfg_json, _)) = build_bridge_config_json_with_chains(
+            nodes,
+            chains,
+            bound_interface_name,
+            iso,
+            EPHEMERAL_BRIDGE_PORT_BASE,
+            EPHEMERAL_BRIDGE_PORT_MAX,
+            None,
+            false,
+            modern_schema,
+        ) else {
+            return false;
+        };
+        let _ = fs::create_dir_all(&self.runtime_dir);
+        let probe_path = self.runtime_dir.join("singbox-candidate-check.json");
+        if write_private_text(&probe_path, &cfg_json).is_err() {
+            return false;
+        }
+        let ok = run_singbox_check(bin, &probe_path).is_ok();
+        let _ = fs::remove_file(&probe_path);
+        ok
+    }
+
+    fn reconcile_plane(
+        &self,
+        plane: &mut SidecarPlane,
+        single_nodes: &[ProxyNode],
+        chains: &[SidecarChainSpec],
+        bound_interface_name: Option<&str>,
+        iso: &IsolationSettings,
+        enable_rollback: bool,
+    ) -> Result<(), String> {
+        if single_nodes.is_empty() && chains.is_empty() {
+            plane.stop_process(true);
+            plane.port_map.clear();
+            plane.last_config_hash = None;
+            plane.last_error = None;
             return Ok(());
         }
 
-        let Some(bin) = self.resolve_binary_path_with_custom(g.custom_binary_path.as_deref()) else {
-            let msg = "未安装 sing-box 扩展内核，请在「网卡隔离」页点击一键安装后启用 VLESS / Hysteria2 / TUIC / WireGuard 节点。".to_string();
-            g.last_error = Some(msg.clone());
-            return Err(msg);
+        let (bin, modern_schema) = match self.resolve_bin_and_schema() {
+            Ok(v) => v,
+            Err(msg) => {
+                plane.last_error = Some(msg.clone());
+                return Err(msg);
+            }
         };
 
-        let mut distinct_nodes: Vec<ProxyNode> = merged.into_values().collect();
-        distinct_nodes.sort_by(|a, b| a.id.cmp(&b.id));
-
-        let process_alive = is_child_alive(&mut g.process);
+        let process_alive = is_child_alive(&mut plane.process);
         let reusable_ports: HashMap<String, i32> = if process_alive {
-            g.node_bridge_ports.clone()
+            plane.port_map.clone()
         } else {
-            g.node_bridge_ports
+            plane
+                .port_map
                 .iter()
                 .filter(|(_, p)| is_loopback_port_available(**p))
                 .map(|(k, v)| (k.clone(), *v))
                 .collect()
         };
 
-        if g.cached_version.is_none() {
-            g.cached_version = read_singbox_version(&bin);
-        }
-        let modern_schema = is_modern_singbox_version(g.cached_version.as_deref());
-
-        let (config_json, port_map) = build_bridge_config_json(
-            &distinct_nodes,
-            g.bound_interface_name.as_deref(),
-            &g.last_isolation,
-            BRIDGE_PORT_BASE,
+        let (config_json, port_map) = build_bridge_config_json_with_chains(
+            single_nodes,
+            chains,
+            bound_interface_name,
+            iso,
+            plane.port_base,
+            plane.port_max,
             Some(&reusable_ports),
             true,
             modern_schema,
         )?;
         let hash = hex::encode(Sha256::digest(config_json.as_bytes()));
 
-        if process_alive && g.last_config_hash.as_deref() == Some(hash.as_str()) {
+        if process_alive && plane.last_config_hash.as_deref() == Some(hash.as_str()) {
             return Ok(());
         }
 
         fs::create_dir_all(&self.runtime_dir).map_err(|e| format!("创建 runtime 目录失败: {e}"))?;
-        write_private_text(&self.config_path, &config_json)
-            .map_err(|e| format!("写入 sing-box 桥接配置失败: {e}"))?;
-
-        self.stop_process_locked(g, false);
-        g.node_bridge_ports = port_map;
-        if let Ok(mut logs) = g.recent_logs.lock() {
-            logs.clear();
-        }
-
-        let mut cmd = Command::new(&bin);
-        cmd.arg("run")
-            .arg("-c")
-            .arg(&self.config_path)
-            .current_dir(&self.runtime_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = fs::remove_file(&self.config_path);
-                let msg = format!("启动 sing-box 异常：{e}");
-                g.last_error = Some(msg.clone());
-                return Err(msg);
-            }
-        };
-
-        // 后台线程异步排空 stdout / stderr，杜绝管道满阻塞子进程
-        if let Some(stdout) = child.stdout.take() {
-            spawn_pipe_drainer(stdout, Arc::clone(&g.recent_logs));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_pipe_drainer(stderr, Arc::clone(&g.recent_logs));
-        }
-
-        #[cfg(windows)]
-        attach_to_kill_on_close_job(&mut g.win_job_handle, &child);
-
-        // 等待 350ms 观察是否因配置或端口问题闪退
-        std::thread::sleep(Duration::from_millis(350));
-        let exited = matches!(child.try_wait(), Ok(Some(_)));
-        if exited {
-            let _ = fs::remove_file(&self.config_path);
-            let err_text = get_recent_logs_text(&g.recent_logs);
-            let msg = format!(
-                "sing-box 启动失败：{}",
-                if err_text.is_empty() {
-                    "配置或端口异常"
-                } else {
-                    &err_text
-                }
-            );
-            g.last_error = Some(msg.clone());
+        // 1. 先落盘暂存配置并运行 `sing-box check` 预校验；校验失败绝不杀死当前正在运行的旧进程
+        write_private_text(&plane.staging_config_path, &config_json)
+            .map_err(|e| format!("写入 sing-box 预检配置失败: {e}"))?;
+        if let Err(check_err) = run_singbox_check(&bin, &plane.staging_config_path) {
+            let _ = fs::remove_file(&plane.staging_config_path);
+            let msg = format!("sing-box ({}) 配置预校验未通过：{check_err}", plane.label);
+            plane.last_error = Some(msg.clone());
             return Err(msg);
         }
 
-        g.process = Some(child);
-        g.last_config_hash = Some(hash);
-        g.last_error = None;
-        Ok(())
-    }
+        // 2. 预校验通过后再落正式配置并重启当前平面进程
+        write_private_text(&plane.config_path, &config_json)
+            .map_err(|e| format!("写入 sing-box 桥接配置失败: {e}"))?;
+        let _ = fs::remove_file(&plane.staging_config_path);
 
-    fn stop_process_locked(&self, g: &mut SidecarInner, delete_config: bool) {
-        if let Some(mut child) = g.process.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if delete_config {
-            let _ = fs::remove_file(&self.config_path);
+        plane.stop_process(false);
+        let spawn_res = spawn_singbox_process(&bin, &self.runtime_dir, plane);
+        match spawn_res {
+            Ok(child) => {
+                plane.process = Some(child);
+                plane.port_map = port_map.clone();
+                plane.last_config_hash = Some(hash);
+                plane.last_good_config_json = Some(config_json);
+                plane.last_good_port_map = port_map;
+                plane.last_error = None;
+                Ok(())
+            }
+            Err(err_msg) => {
+                plane.last_error = Some(err_msg.clone());
+                // 常驻平面若新进程闪退，自动回滚到上一版已知健康配置，保护活跃双跳业务不断档
+                if enable_rollback {
+                    if let Some(prev_json) = plane.last_good_config_json.clone() {
+                        if write_private_text(&plane.config_path, &prev_json).is_ok() {
+                            if let Ok(restored) = spawn_singbox_process(&bin, &self.runtime_dir, plane) {
+                                plane.process = Some(restored);
+                                plane.port_map = plane.last_good_port_map.clone();
+                                plane.last_config_hash = Some(hex::encode(Sha256::digest(prev_json.as_bytes())));
+                                HubEventLogger::default_logger().warn(
+                                    "ENGINE",
+                                    format!("sing-box ({}) 新配置启动异常，已自动回滚至上一版健康配置：{err_msg}", plane.label),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err_msg)
+            }
         }
     }
 
@@ -447,10 +920,15 @@ impl SingBoxSidecarManager {
             set_executable_permission(&target_bin);
         }
 
-        if let Ok(mut g) = self.inner.lock() {
-            g.cached_version = None;
-            g.cached_sha256 = None;
-            g.last_error = None;
+        if let Ok(mut m) = self.meta.lock() {
+            m.cached_version = None;
+            m.cached_sha256 = None;
+        }
+        if let Ok(mut p) = self.primary.lock() {
+            p.plane.last_error = None;
+        }
+        if let Ok(mut e) = self.ephemeral.lock() {
+            e.plane.last_error = None;
         }
         let status = self.get_status();
         Ok((
@@ -550,21 +1028,112 @@ impl Drop for SingBoxSidecarManager {
     fn drop(&mut self) {
         self.stop();
         #[cfg(windows)]
-        if let Ok(mut g) = self.inner.lock() {
-            if g.win_job_handle != 0 {
-                unsafe {
-                    windows_sys::Win32::Foundation::CloseHandle(g.win_job_handle as _);
+        {
+            if let Ok(mut p) = self.primary.lock() {
+                if p.plane.win_job_handle != 0 {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(p.plane.win_job_handle as _);
+                    }
+                    p.plane.win_job_handle = 0;
                 }
-                g.win_job_handle = 0;
+            }
+            if let Ok(mut e) = self.ephemeral.lock() {
+                if e.plane.win_job_handle != 0 {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(e.plane.win_job_handle as _);
+                    }
+                    e.plane.win_job_handle = 0;
+                }
             }
         }
     }
 }
 
-// 修正上面 reconcile_locked 的 child 存活检测（无 move 冲突）
-impl SingBoxSidecarManager {
-    #[allow(dead_code)]
-    fn _ensure_reconcile_clean(&self) {}
+fn run_singbox_check(bin: &Path, config_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("check")
+        .arg("-c")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("无法执行 sing-box check: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("退出码 {:?}", output.status.code())
+    };
+    Err(detail)
+}
+
+fn spawn_singbox_process(
+    bin: &Path,
+    runtime_dir: &Path,
+    plane: &mut SidecarPlane,
+) -> Result<Child, String> {
+    if let Ok(mut logs) = plane.recent_logs.lock() {
+        logs.clear();
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg("run")
+        .arg("-c")
+        .arg(&plane.config_path)
+        .current_dir(runtime_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 sing-box ({}) 异常：{e}", plane.label))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        spawn_pipe_drainer(stdout, Arc::clone(&plane.recent_logs));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_pipe_drainer(stderr, Arc::clone(&plane.recent_logs));
+    }
+
+    #[cfg(windows)]
+    attach_to_kill_on_close_job(&mut plane.win_job_handle, &child);
+
+    // 等待 350ms 观察是否因运行时端口或网卡绑定问题闪退
+    std::thread::sleep(Duration::from_millis(350));
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        let err_text = get_recent_logs_text(&plane.recent_logs);
+        return Err(format!(
+            "sing-box ({}) 启动失败：{}",
+            plane.label,
+            if err_text.is_empty() {
+                "配置或端口异常"
+            } else {
+                &err_text
+            }
+        ));
+    }
+    Ok(child)
 }
 
 fn spawn_pipe_drainer<R: std::io::Read + Send + 'static>(
@@ -880,12 +1449,56 @@ pub fn is_modern_singbox_version(version_text: Option<&str>) -> bool {
     true
 }
 
-/// 生成 sing-box 隔离桥接配置 JSON（每个 L2 节点映射唯一本地环回端口，并绑定物理硬件网卡绕过 Clash）
+/// 生成 sing-box 隔离桥接配置 JSON（向后兼容单跳 L2 包装）
 pub fn build_bridge_config_json(
     l2_nodes: &[ProxyNode],
     bound_interface_name: Option<&str>,
     iso: &IsolationSettings,
     base_port: i32,
+    previous_ports: Option<&HashMap<String, i32>>,
+    probe_system_port: bool,
+    modern_schema: bool,
+) -> Result<(String, HashMap<String, i32>), String> {
+    build_bridge_config_json_with_chains(
+        l2_nodes,
+        &[],
+        bound_interface_name,
+        iso,
+        base_port,
+        65535,
+        previous_ports,
+        probe_system_port,
+        modern_schema,
+    )
+}
+
+fn sanitize_singbox_tag_part(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "node".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// 生成 sing-box 隔离桥接配置 JSON（支持单跳 L2 与 `detour` 原生双跳链，第一跳按节点 ID 自动去重共享）
+#[allow(clippy::too_many_arguments)]
+pub fn build_bridge_config_json_with_chains(
+    l2_nodes: &[ProxyNode],
+    chains: &[SidecarChainSpec],
+    bound_interface_name: Option<&str>,
+    iso: &IsolationSettings,
+    base_port: i32,
+    max_port: i32,
     previous_ports: Option<&HashMap<String, i32>>,
     probe_system_port: bool,
     modern_schema: bool,
@@ -896,6 +1509,8 @@ pub fn build_bridge_config_json(
     let mut outbounds: Vec<Value> = Vec::new();
     let mut endpoints: Vec<Value> = Vec::new();
     let mut rules: Vec<Value> = Vec::new();
+    // 记录已创建的直连物理网卡出站 tag（node_id -> outbound/endpoint tag），供同节点单跳与 detour 第一跳共享去重
+    let mut hop1_tags: HashMap<String, String> = HashMap::new();
 
     let clean_dns_ip = if iso.doh_server_ip.trim().is_empty() {
         "223.5.5.5"
@@ -908,38 +1523,54 @@ pub fn build_bridge_config_json(
         "ipv4_only"
     };
 
-    for node in l2_nodes {
+    // 1. 优先复用已有端口映射（单跳与链式一并复用，降低重启时端口漂移）
+    let mut all_keys: Vec<String> = l2_nodes.iter().map(|n| n.id.clone()).collect();
+    for c in chains {
+        all_keys.push(c.key());
+    }
+    for key in &all_keys {
         if let Some(prev) = previous_ports {
-            if let Some(&existing_port) = prev.get(&node.id) {
-                if used_ports.insert(existing_port) {
-                    port_map.insert(node.id.clone(), existing_port);
+            if let Some(&existing_port) = prev.get(key) {
+                if existing_port >= base_port
+                    && existing_port <= max_port
+                    && used_ports.insert(existing_port)
+                {
+                    port_map.insert(key.clone(), existing_port);
                 }
             }
         }
     }
 
     let mut next_candidate = base_port;
-    for node in l2_nodes {
-        let port = if let Some(&p) = port_map.get(&node.id) {
-            p
-        } else {
-            while used_ports.contains(&next_candidate)
-                || (probe_system_port && !is_loopback_port_available(next_candidate))
-            {
-                next_candidate += 1;
-                if next_candidate > 65535 {
-                    return Err("本地无可用回环桥接端口".to_string());
-                }
-            }
-            let p = next_candidate;
+    let mut alloc_port = |key: &str| -> Result<i32, String> {
+        if let Some(&p) = port_map.get(key) {
+            return Ok(p);
+        }
+        while used_ports.contains(&next_candidate)
+            || (probe_system_port && !is_loopback_port_available(next_candidate))
+        {
             next_candidate += 1;
-            used_ports.insert(p);
-            port_map.insert(node.id.clone(), p);
-            p
-        };
+            if next_candidate > max_port || next_candidate > 65535 {
+                return Err("本地无可用回环桥接端口".to_string());
+            }
+        }
+        let p = next_candidate;
+        next_candidate += 1;
+        used_ports.insert(p);
+        port_map.insert(key.to_string(), p);
+        Ok(p)
+    };
 
-        let in_tag = format!("in-{}", node.id);
-        let out_tag = format!("out-{}", node.id);
+    // 2. 生成全部单跳 L2 桥接（同时登记为 hop1_tags，使同一节点兼任省流单跳与前置中转时共享同一出站 tag）
+    let mut seen_single_ids: HashSet<String> = HashSet::new();
+    for node in l2_nodes {
+        if !seen_single_ids.insert(node.id.clone()) {
+            continue;
+        }
+        let port = alloc_port(&node.id)?;
+        let safe_id = sanitize_singbox_tag_part(&node.id);
+        let in_tag = format!("in-{safe_id}");
+        let out_tag = format!("out-{safe_id}");
 
         inbounds.push(json!({
             "type": "socks",
@@ -954,6 +1585,7 @@ pub fn build_bridge_config_json(
                 &out_tag,
                 bound_interface_name,
                 domain_strategy,
+                None,
             ));
         } else {
             outbounds.push(build_singbox_outbound(
@@ -962,6 +1594,86 @@ pub fn build_bridge_config_json(
                 bound_interface_name,
                 domain_strategy,
                 modern_schema,
+                None,
+            ));
+        }
+        hop1_tags.insert(node.id.clone(), out_tag.clone());
+
+        rules.push(json!({
+            "inbound": [in_tag],
+            "outbound": out_tag
+        }));
+    }
+
+    // 3. 生成原生 `detour` 双跳链（支持任意兼容 L1/L2 前置中转 -> L2 落地节点）
+    let mut seen_chain_keys: HashSet<String> = HashSet::new();
+    for chain in chains {
+        let ckey = chain.key();
+        if !seen_chain_keys.insert(ckey.clone()) {
+            continue;
+        }
+        if ProxyNode::validate_chain_pair(&chain.relay, &chain.landing).is_err() {
+            continue;
+        }
+
+        // 确保第一跳出站已创建（已作为单跳存在时直接复用其 tag，不重复创建）
+        let hop1_tag = if let Some(existing_tag) = hop1_tags.get(&chain.relay.id) {
+            existing_tag.clone()
+        } else {
+            let safe_r = sanitize_singbox_tag_part(&chain.relay.id);
+            let r_tag = format!("out-hop1-{safe_r}");
+            if modern_schema && chain.relay.protocol == ProxyProtocol::WIREGUARD {
+                endpoints.push(build_wireguard_endpoint(
+                    &chain.relay,
+                    &r_tag,
+                    bound_interface_name,
+                    domain_strategy,
+                    None,
+                ));
+            } else {
+                outbounds.push(build_singbox_outbound(
+                    &chain.relay,
+                    &r_tag,
+                    bound_interface_name,
+                    domain_strategy,
+                    modern_schema,
+                    None,
+                ));
+            }
+            hop1_tags.insert(chain.relay.id.clone(), r_tag.clone());
+            r_tag
+        };
+
+        let port = alloc_port(&ckey)?;
+        let safe_r = sanitize_singbox_tag_part(&chain.relay.id);
+        let safe_l = sanitize_singbox_tag_part(&chain.landing.id);
+        let in_tag = format!("in-chain-{safe_r}--{safe_l}");
+        let out_tag = format!("out-chain-{safe_r}--{safe_l}");
+
+        inbounds.push(json!({
+            "type": "socks",
+            "tag": in_tag,
+            "listen": "127.0.0.1",
+            "listen_port": port
+        }));
+
+        // 第二跳链式出站：设置 detour 指向第一跳，严格省去 bind_interface 与本地 domain_resolver（远端解析防污染）
+        if modern_schema && chain.landing.protocol == ProxyProtocol::WIREGUARD {
+            endpoints.push(build_wireguard_endpoint(
+                &chain.landing,
+                &out_tag,
+                None,
+                domain_strategy,
+                Some(&hop1_tag),
+            ));
+        } else {
+            outbounds.push(build_singbox_outbound(
+                &chain.landing,
+                &out_tag,
+                None,
+                domain_strategy,
+                modern_schema,
+                Some(&hop1_tag),
             ));
         }
 
@@ -1100,6 +1812,7 @@ fn build_wireguard_endpoint(
     tag: &str,
     bound_interface_name: Option<&str>,
     domain_strategy: &str,
+    detour_tag: Option<&str>,
 ) -> Value {
     let empty = HashMap::new();
     let extra = node.extra.as_ref().unwrap_or(&empty);
@@ -1127,12 +1840,17 @@ fn build_wireguard_endpoint(
         json!(node.password.as_deref().unwrap_or("")),
     );
     ep.insert("peers".to_string(), json!([Value::Object(peer)]));
-    ep.insert(
-        "domain_resolver".to_string(),
-        json!({ "server": "clean-dns", "strategy": domain_strategy }),
-    );
-    if let Some(nic) = bound_interface_name.filter(|s| !s.trim().is_empty()) {
-        ep.insert("bind_interface".to_string(), json!(nic));
+    if let Some(detour) = detour_tag.filter(|s| !s.trim().is_empty()) {
+        // 链式第二跳通过 detour 走前置中转，绝不设置 bind_interface，避免与底层拨号器冲突
+        ep.insert("detour".to_string(), json!(detour));
+    } else {
+        ep.insert(
+            "domain_resolver".to_string(),
+            json!({ "server": "clean-dns", "strategy": domain_strategy }),
+        );
+        if let Some(nic) = bound_interface_name.filter(|s| !s.trim().is_empty()) {
+            ep.insert("bind_interface".to_string(), json!(nic));
+        }
     }
     if let Some(mtu) = get_extra_ci(extra, &["mtu"]).and_then(|s| s.parse::<i32>().ok()) {
         if mtu >= 1200 {
@@ -1148,6 +1866,7 @@ fn build_singbox_outbound(
     bound_interface_name: Option<&str>,
     domain_strategy: &str,
     modern_schema: bool,
+    detour_tag: Option<&str>,
 ) -> Value {
     let empty = HashMap::new();
     let extra = node.extra.as_ref().unwrap_or(&empty);
@@ -1155,16 +1874,21 @@ fn build_singbox_outbound(
     obj.insert("tag".to_string(), json!(tag));
     obj.insert("server".to_string(), json!(node.host));
     obj.insert("server_port".to_string(), json!(node.port));
-    if let Some(nic) = bound_interface_name.filter(|s| !s.trim().is_empty()) {
-        obj.insert("bind_interface".to_string(), json!(nic));
-    }
-    if modern_schema {
-        obj.insert(
-            "domain_resolver".to_string(),
-            json!({ "server": "clean-dns", "strategy": domain_strategy }),
-        );
+    if let Some(detour) = detour_tag.filter(|s| !s.trim().is_empty()) {
+        // 链式第二跳使用 detour 走前置中转：不设 bind_interface（防冲突），不设本地 domain_resolver（将落地域名交由第一跳海外远端解析防 DNS 污染）
+        obj.insert("detour".to_string(), json!(detour));
     } else {
-        obj.insert("domain_strategy".to_string(), json!(domain_strategy));
+        if let Some(nic) = bound_interface_name.filter(|s| !s.trim().is_empty()) {
+            obj.insert("bind_interface".to_string(), json!(nic));
+        }
+        if modern_schema {
+            obj.insert(
+                "domain_resolver".to_string(),
+                json!({ "server": "clean-dns", "strategy": domain_strategy }),
+            );
+        } else {
+            obj.insert("domain_strategy".to_string(), json!(domain_strategy));
+        }
     }
 
     match node.protocol {
@@ -1424,6 +2148,42 @@ fn build_singbox_outbound(
             obj.insert("tls".to_string(), Value::Object(tls));
             if let Some(mux) = build_multiplex_value(extra) {
                 obj.insert("multiplex".to_string(), mux);
+            }
+        }
+        ProxyProtocol::SOCKS5 => {
+            obj.insert("type".to_string(), json!("socks"));
+            obj.insert("version".to_string(), json!("5"));
+            if let Some(u) = node.username.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("username".to_string(), json!(u));
+                if let Some(p) = node.password.as_deref() {
+                    obj.insert("password".to_string(), json!(p));
+                }
+            }
+        }
+        ProxyProtocol::SOCKS4 => {
+            obj.insert("type".to_string(), json!("socks"));
+            obj.insert("version".to_string(), json!("4a"));
+        }
+        ProxyProtocol::HTTP | ProxyProtocol::HTTPS => {
+            obj.insert("type".to_string(), json!("http"));
+            if let Some(u) = node.username.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert("username".to_string(), json!(u));
+                if let Some(p) = node.password.as_deref() {
+                    obj.insert("password".to_string(), json!(p));
+                }
+            }
+            if node.protocol == ProxyProtocol::HTTPS {
+                let mut tls = Map::new();
+                tls.insert("enabled".to_string(), json!(true));
+                tls.insert(
+                    "server_name".to_string(),
+                    json!(node.sni.as_deref().unwrap_or(&node.host)),
+                );
+                tls.insert(
+                    "insecure".to_string(),
+                    json!(node.allow_insecure && node.insecure_approved),
+                );
+                obj.insert("tls".to_string(), Value::Object(tls));
             }
         }
         _ => {}

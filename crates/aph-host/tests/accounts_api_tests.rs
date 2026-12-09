@@ -2316,3 +2316,394 @@ async fn ephemeral_verify_proxy_forwards_via_node_enforces_fail_close_and_blocks
     echo_handle.abort();
     upstream_handle.abort();
 }
+
+#[tokio::test]
+async fn seat_relay_validation_and_main_switch_auto_conflict_resolution() {
+    use aph_core::{ProxyNode, ProxyProtocol};
+    let tmp_hub = tempfile::tempdir().expect("tmp hub");
+    let tmp_home = tempfile::tempdir().expect("tmp home");
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+
+    // 注入测试节点：SOCKS5-A、SOCKS5-B、HTTP-R、Hysteria2-L
+    {
+        let mut d = srv.coordinator.doc.lock().unwrap();
+        d.nodes.push(ProxyNode {
+            id: "n_s5_a".to_string(),
+            name: "日本家宽 SOCKS5".to_string(),
+            protocol: ProxyProtocol::SOCKS5,
+            host: "127.0.0.1".to_string(),
+            port: 10801,
+            enabled: true,
+            ..ProxyNode::default()
+        });
+        d.nodes.push(ProxyNode {
+            id: "n_s5_b".to_string(),
+            name: "日本高速 SOCKS5 中转".to_string(),
+            protocol: ProxyProtocol::SOCKS5,
+            host: "127.0.0.1".to_string(),
+            port: 10802,
+            enabled: true,
+            ..ProxyNode::default()
+        });
+        d.nodes.push(ProxyNode {
+            id: "n_http_r".to_string(),
+            name: "纯 TCP HTTP 中转".to_string(),
+            protocol: ProxyProtocol::HTTP,
+            host: "127.0.0.1".to_string(),
+            port: 10803,
+            enabled: true,
+            ..ProxyNode::default()
+        });
+        d.nodes.push(ProxyNode {
+            id: "n_hy2_l".to_string(),
+            name: "Hysteria2 落地".to_string(),
+            protocol: ProxyProtocol::HYSTERIA2,
+            host: "hy2.example.com".to_string(),
+            port: 8443,
+            password: Some("pw".to_string()),
+            enabled: true,
+            ..ProxyNode::default()
+        });
+        let _ = srv.coordinator.store.save(&d);
+    }
+
+    let client = reqwest::Client::new();
+
+    // 1. 绑定合法组合：SOCKS5-B 中转 -> SOCKS5-A 落地，应返回 200 并写入 relayNodeSnapshotHash
+    let ok_resp = client
+        .put(format!("{base}/api/seats/claude"))
+        .json(&json!({ "boundNodeId": "n_s5_a", "relayNodeId": "n_s5_b" }))
+        .send()
+        .await
+        .expect("bind valid relay");
+    assert_eq!(ok_resp.status().as_u16(), 200);
+    let seat_json: serde_json::Value = ok_resp.json().await.unwrap();
+    assert_eq!(seat_json["relayNodeId"].as_str(), Some("n_s5_b"));
+    assert!(seat_json["relayNodeSnapshotHash"].as_str().is_some());
+
+    // 2. 显式绑定不兼容组合：纯 TCP HTTP 中转 -> UDP/QUIC Hysteria2 落地，应精准返回 400
+    let bad_udp = client
+        .put(format!("{base}/api/seats/claude"))
+        .json(&json!({ "boundNodeId": "n_hy2_l", "relayNodeId": "n_http_r" }))
+        .send()
+        .await
+        .expect("bind bad udp combo");
+    assert_eq!(bad_udp.status().as_u16(), 400);
+    let bad_body = bad_udp.text().await.unwrap();
+    assert!(bad_body.contains("UDP/QUIC"), "unexpected err: {bad_body}");
+
+    // 3. 显式绑定自环：中转 == 落地，应返回 400
+    let bad_self = client
+        .put(format!("{base}/api/seats/claude"))
+        .json(&json!({ "boundNodeId": "n_s5_a", "relayNodeId": "n_s5_a" }))
+        .send()
+        .await
+        .expect("bind self loop");
+    assert_eq!(bad_self.status().as_u16(), 400);
+
+    // 4. 仅切换主线到「原前置中转自身 (n_s5_b)」：应自动解绑冲突的 relayNodeId 而非 400 死锁
+    let switch_to_relay = client
+        .put(format!("{base}/api/seats/claude"))
+        .json(&json!({ "boundNodeId": "n_s5_b" }))
+        .send()
+        .await
+        .expect("switch bound to relay");
+    assert_eq!(switch_to_relay.status().as_u16(), 200);
+    let s2: serde_json::Value = switch_to_relay.json().await.unwrap();
+    assert_eq!(s2["boundNodeId"].as_str(), Some("n_s5_b"));
+    assert!(s2["relayNodeId"].is_null());
+
+    // 5. 重新配好中转后，仅将主线切回「物理网卡直出 (direct-phy)」：同样自动清空冲突中转不卡死
+    let _ = client
+        .put(format!("{base}/api/seats/claude"))
+        .json(&json!({ "boundNodeId": "n_s5_a", "relayNodeId": "n_s5_b" }))
+        .send()
+        .await
+        .unwrap();
+    let switch_phy = client
+        .put(format!("{base}/api/seats/claude"))
+        .json(&json!({ "boundNodeId": "direct-phy" }))
+        .send()
+        .await
+        .expect("switch to direct-phy");
+    assert_eq!(switch_phy.status().as_u16(), 200);
+    let s3: serde_json::Value = switch_phy.json().await.unwrap();
+    assert_eq!(s3["boundNodeId"].as_str(), Some("direct-phy"));
+    assert!(s3["relayNodeId"].is_null());
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn api_key_custom_relay_full_lifecycle_codex_gemini_claude_and_live_probe() {
+    use aph_core::ManagedAccount;
+    use std::sync::{Arc, Mutex};
+
+    let tmp_hub = tempfile::tempdir().expect("tmp hub");
+    let tmp_home = tempfile::tempdir().expect("tmp home");
+
+    // 预置一份用户已有的 ~/.codex/config.toml（含 [mcp_servers.demo]），验证受管中转块绝不破坏原有配置
+    let codex_dir = tmp_home.path().join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        "approval_policy = \"on-request\"\n\n[mcp_servers.demo]\ncommand = \"npx\"\n",
+    )
+    .unwrap();
+
+    // 启动可编程本地 Mock 自定义中转 API 网关（200 / 401 / 502）
+    let probe_mode = Arc::new(Mutex::new("ok".to_string()));
+    let mode_models = Arc::clone(&probe_mode);
+    let relay_app = Router::new().route(
+        "/v1/models",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let mode = mode_models.lock().unwrap().clone();
+            async move {
+                let has_auth = headers.contains_key("authorization") || headers.contains_key("x-api-key");
+                if !has_auth || mode == "revoked" {
+                    return (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({ "error": { "message": "invalid api key" } })),
+                    );
+                }
+                if mode == "down" {
+                    return (
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": { "message": "upstream dead" } })),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({ "data": [{ "id": "gpt-5.4" }, { "id": "claude-sonnet-4-5" }] })),
+                )
+            }
+        }),
+    );
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_port = relay_listener.local_addr().unwrap().port();
+    let relay_handle = tokio::spawn(async move {
+        let _ = axum::serve(relay_listener, relay_app).await;
+    });
+    let mock_relay_url = format!("http://127.0.0.1:{relay_port}/v1");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+    let client = reqwest::Client::new();
+
+    // 1. Codex 自定义中转添加 -> 真实 /refresh 检活 200 -> 切号验证 config.toml 与终端环境变量注入 -> 切回 OAuth 干净剥离
+    let add_codex = client
+        .post(format!("{base}/api/accounts/codex/add-api-key"))
+        .json(&json!({
+            "name": "Codex 本地测试中转",
+            "apiKey": "sk-codex-relay-test-9988",
+            "apiBaseUrl": mock_relay_url,
+            "modelOverride": "gpt-5.4"
+        }))
+        .send()
+        .await
+        .expect("add codex relay");
+    assert_eq!(add_codex.status().as_u16(), 200);
+    let codex_id = add_codex.json::<serde_json::Value>().await.unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1a. 编辑接口传入非法 URL 必须被 400 拦截
+    let bad_url_edit = client
+        .patch(format!("{base}/api/accounts/codex/{codex_id}"))
+        .json(&json!({ "apiBaseUrl": "ftp://invalid.relay.test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_url_edit.status().as_u16(), 400);
+
+    // 1b. 真实连通性检活（200 OK，识别 2 个模型）
+    let ref_ok = client
+        .post(format!("{base}/api/accounts/codex/{codex_id}/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ref_ok.status().as_u16(), 200);
+    let ref_ok_json: serde_json::Value = ref_ok.json().await.unwrap();
+    assert_eq!(ref_ok_json["modelCount"].as_u64(), Some(2));
+
+    // 1c. 切号写入 ~/.codex/auth.json 与 ~/.codex/config.toml 受管块，完整保留 [mcp_servers.demo]
+    let sw_codex = client
+        .post(format!("{base}/api/accounts/codex/{codex_id}/switch"))
+        .json(&json!({ "syncSeatNode": false, "launchTerminal": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw_codex.status().as_u16(), 200);
+    let toml_after = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(toml_after.contains("model_provider = \"aph_relay\""));
+    assert!(toml_after.contains("model = \"gpt-5.4\""));
+    assert!(toml_after.contains(&mock_relay_url));
+    assert!(toml_after.contains("[mcp_servers.demo]"));
+    // 验证 resolve_active_cli_profile_env 也同步返回 OPENAI_BASE_URL
+    let (codex_env, _) = srv
+        .coordinator
+        .resolve_active_cli_profile_env("chatgpt")
+        .expect("codex relay env");
+    assert_eq!(
+        codex_env.get("OPENAI_BASE_URL").map(String::as_str),
+        Some(mock_relay_url.as_str())
+    );
+
+    // 1d. 切回 OAuth 账号时，受管中转块被干净剥离且原有配置完整保留
+    let codex_oauth = ManagedAccount {
+        id: "acct_codex_oauth".to_string(),
+        platform: "codex".to_string(),
+        email: "oauth@codex.test".to_string(),
+        auth_mode: "oauth".to_string(),
+        access_token: Some("at_codex_oauth_123".to_string()),
+        ..ManagedAccount::default()
+    };
+    aph_apps::write_local_codex_credential(&codex_oauth, Some(tmp_home.path())).unwrap();
+    let toml_restored = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(!toml_restored.contains("aph_relay"));
+    assert!(!toml_restored.contains(&mock_relay_url));
+    assert!(toml_restored.contains("[mcp_servers.demo]"));
+
+    // 1e. 真实检活 401 -> 标为 revoked；502 -> 返回 502 且保留 lastError
+    *probe_mode.lock().unwrap() = "revoked".to_string();
+    let ref_401 = client
+        .post(format!("{base}/api/accounts/codex/{codex_id}/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ref_401.status().as_u16(), 401);
+    {
+        let d = srv.coordinator.doc.lock().unwrap();
+        let a = d.accounts.iter().find(|x| x.id == codex_id).unwrap();
+        assert_eq!(a.status, "revoked");
+    }
+
+    *probe_mode.lock().unwrap() = "down".to_string();
+    let ref_502 = client
+        .post(format!("{base}/api/accounts/codex/{codex_id}/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ref_502.status().as_u16(), 502);
+
+    // 2. Claude Code：ANTHROPIC_AUTH_TOKEN 中转模式 + 切换无模型档案自动清理旧 ANTHROPIC_MODEL
+    let add_claude_bearer = client
+        .post(format!("{base}/api/accounts/claude/add-api-key"))
+        .json(&json!({
+            "name": "Claude Bearer 中转",
+            "apiKey": "sk-crs-token-1122",
+            "apiBaseUrl": mock_relay_url,
+            "modelOverride": "claude-sonnet-4-5",
+            "claudeAuthEnv": "ANTHROPIC_AUTH_TOKEN"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_claude_bearer.status().as_u16(), 200);
+    let cl_id_1 = add_claude_bearer.json::<serde_json::Value>().await.unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = client
+        .post(format!("{base}/api/accounts/claude/{cl_id_1}/switch"))
+        .json(&json!({ "syncSeatNode": false }))
+        .send()
+        .await
+        .unwrap();
+    let cl_settings_1: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp_home.path().join(".claude").join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cl_settings_1["env"]["ANTHROPIC_AUTH_TOKEN"].as_str(), Some("sk-crs-token-1122"));
+    assert!(cl_settings_1["env"].get("ANTHROPIC_API_KEY").is_none());
+    assert_eq!(cl_settings_1["env"]["ANTHROPIC_MODEL"].as_str(), Some("claude-sonnet-4-5"));
+
+    let add_claude_std = client
+        .post(format!("{base}/api/accounts/claude/add-api-key"))
+        .json(&json!({
+            "name": "Claude 官方 Key",
+            "apiKey": "sk-ant-official-3344"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cl_id_2 = add_claude_std.json::<serde_json::Value>().await.unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = client
+        .post(format!("{base}/api/accounts/claude/{cl_id_2}/switch"))
+        .json(&json!({ "syncSeatNode": false }))
+        .send()
+        .await
+        .unwrap();
+    let cl_settings_2: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp_home.path().join(".claude").join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cl_settings_2["env"]["ANTHROPIC_API_KEY"].as_str(), Some("sk-ant-official-3344"));
+    assert!(cl_settings_2["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+    assert!(cl_settings_2["env"].get("ANTHROPIC_BASE_URL").is_none());
+    assert!(cl_settings_2["env"].get("ANTHROPIC_MODEL").is_none());
+
+    // 3. Gemini CLI：自定义中转写入 GOOGLE_GEMINI_BASE_URL + GEMINI_MODEL，切回 OAuth 自动清理 .env 冲突变量
+    let add_gm = client
+        .post(format!("{base}/api/accounts/gemini-cli/add-api-key"))
+        .json(&json!({
+            "name": "Gemini 中转",
+            "apiKey": "AIzaSy-test-relay-5566",
+            "apiBaseUrl": "https://gemini-relay.example.com",
+            "modelOverride": "gemini-2.5-pro"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_gm.status().as_u16(), 200);
+    let gm_id = add_gm.json::<serde_json::Value>().await.unwrap()["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = client
+        .post(format!("{base}/api/accounts/gemini-cli/{gm_id}/switch"))
+        .json(&json!({ "syncSeatNode": false, "isolatedHome": false }))
+        .send()
+        .await
+        .unwrap();
+    let gm_env = std::fs::read_to_string(tmp_home.path().join(".gemini").join(".env")).unwrap();
+    assert!(gm_env.contains("GEMINI_API_KEY=AIzaSy-test-relay-5566"));
+    assert!(gm_env.contains("GOOGLE_GEMINI_BASE_URL=https://gemini-relay.example.com"));
+    assert!(gm_env.contains("GEMINI_MODEL=gemini-2.5-pro"));
+
+    let gm_oauth = ManagedAccount {
+        id: "acct_gm_oauth".to_string(),
+        platform: "gemini-cli".to_string(),
+        email: "user@gmail.com".to_string(),
+        auth_mode: "oauth".to_string(),
+        access_token: Some("ya29.test_oauth_token".to_string()),
+        ..ManagedAccount::default()
+    };
+    aph_apps::write_local_gemini_cli_credential(&gm_oauth, Some(tmp_home.path())).unwrap();
+    assert!(tmp_home.path().join(".gemini").join("oauth_creds.json").is_file());
+    assert!(!tmp_home.path().join(".gemini").join(".env").is_file());
+
+    relay_handle.abort();
+    srv.shutdown();
+}

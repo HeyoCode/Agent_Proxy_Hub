@@ -111,9 +111,21 @@ export const RightInspector: React.FC<Props> = ({
   const seat: AppSeat | undefined = seats.find(s => s.id === selectedSeatId) ?? seats[0];
   const bound: ProxyNode | undefined = nodes.find(n => n.id === seat?.boundNodeId) ?? nodes[0];
   const relay: ProxyNode | undefined = seat?.relayNodeId ? nodes.find(n => n.id === seat.relayNodeId) : undefined;
+  const relayMissingOrDisabled = Boolean(seat?.relayNodeId && (!relay || !relay.enabled));
+  const isDirectPhysicalBound = bound?.protocol === 'DIRECT_PHYSICAL';
+  const isUdpOnlyL2Bound = bound?.protocol === 'HYSTERIA2' || bound?.protocol === 'TUIC' || bound?.protocol === 'WIREGUARD';
   const snap = overview?.trafficSnapshots.find(t => t.seatId === seat?.id);
   const takeover = overview?.seatTakeovers?.find(t => t.seatId === seat?.id);
-  const isDoubleHopRoute = Boolean(relay && bound && snap?.effectiveNodeName === `${relay.name} → ${bound.name}`);
+  const expectedRouteLabel = relay && relay.enabled && bound && !isDirectPhysicalBound
+    ? `${relay.name} → ${bound.name}`
+    : (bound?.name ?? '');
+  const isDoubleHopConfigured = Boolean(relay && relay.enabled && bound && !isDirectPhysicalBound);
+  const isDoubleHopRoute = Boolean(isDoubleHopConfigured && snap?.effectiveNodeName === expectedRouteLabel);
+  const isFailoverRoute = Boolean(
+    snap?.effectiveNodeName &&
+    expectedRouteLabel &&
+    snap.effectiveNodeName !== expectedRouteLabel
+  );
 
   useEffect(() => {
     setRiskReport(null);
@@ -155,18 +167,30 @@ export const RightInspector: React.FC<Props> = ({
         dotColor: '#64748B'
       }
     ];
+    if (isDirectPhysicalBound) return base;
     for (const n of selectableNodes) {
       if (n.protocol === 'DIRECT_PHYSICAL' || n.id === seat?.boundNodeId) continue;
+      const isCurrentSelected = n.id === seat?.relayNodeId;
+      // 隐藏已禁用节点（除非当前席位正绑定该禁用节点，保留以便显式提示并允许解绑）
+      if (!n.enabled && !isCurrentSelected) continue;
+      // 当落地节点为 QUIC/UDP 系 L2 协议时，自动过滤物理不兼容的纯 TCP 代理（HTTP / HTTPS / SOCKS4）
+      const isTcpOnlyRelay = n.protocol === 'HTTP' || n.protocol === 'HTTPS' || n.protocol === 'SOCKS4';
+      if (isUdpOnlyL2Bound && isTcpOnlyRelay && !isCurrentSelected) continue;
+      const protoTag = n.requiresSidecarEngine
+        ? (bound?.requiresSidecarEngine ? 'L2·detour' : 'L2')
+        : 'L1';
       base.push({
         value: n.id,
-        label: n.name,
-        sublabel: `${n.protocol} · ${maskEndpoint(n.host, n.port, privacyMode)}`,
-        tag: n.requiresSidecarEngine ? 'L2' : 'L1',
-        dotColor: n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8')
+        label: n.enabled ? n.name : `${n.name}（已禁用）`,
+        sublabel: !n.enabled
+          ? '该中转节点已被禁用，请切换可用节点或恢复直连'
+          : `${n.protocol} · ${maskEndpoint(n.host, n.port, privacyMode)}`,
+        tag: protoTag,
+        dotColor: !n.enabled ? '#EF4444' : (n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8'))
       });
     }
     return base;
-  }, [selectableNodes, seat?.boundNodeId, privacyMode]);
+  }, [selectableNodes, seat?.boundNodeId, seat?.relayNodeId, isDirectPhysicalBound, isUdpOnlyL2Bound, bound?.requiresSidecarEngine, privacyMode]);
 
   async function handleBindRelay(relayNodeId: string) {
     if (!seat) return;
@@ -177,7 +201,8 @@ export const RightInspector: React.FC<Props> = ({
         onToast(`${seat.name} 已恢复直连落地（取消前置中转）`);
       } else {
         const target = nodes.find(n => n.id === relayNodeId);
-        onToast(`${seat.name} 已开启双跳链式加速：${target?.name ?? relayNodeId} → 落地线路`);
+        const hopHint = bound?.requiresSidecarEngine ? '（sing-box 原生 detour 双跳）' : '';
+        onToast(`${seat.name} 已开启双跳链式加速${hopHint}：${target?.name ?? relayNodeId} → ${bound?.name ?? '落地线路'}`);
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : '设置前置中转失败');
@@ -293,11 +318,17 @@ export const RightInspector: React.FC<Props> = ({
 
   async function handleBindNode(nodeId: string) {
     if (!seat) return;
+    const hadRelay = Boolean(seat.relayNodeId);
     try {
-      await api.updateSeat(seat.id, { boundNodeId: nodeId });
+      const updated = await api.updateSeat(seat.id, { boundNodeId: nodeId });
       await onReload();
       const target = nodes.find(n => n.id === nodeId);
-      onToast(`${seat.name} 已切换出口：${target?.name ?? nodeId}`);
+      const relayAutoCleared = hadRelay && !updated.relayNodeId;
+      onToast(
+        relayAutoCleared
+          ? `${seat.name} 已切换出口：${target?.name ?? nodeId}（已自动关闭冲突的前置中转）`
+          : `${seat.name} 已切换出口：${target?.name ?? nodeId}`
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : '绑定失败');
     }
@@ -1106,15 +1137,21 @@ export const RightInspector: React.FC<Props> = ({
 
               <div className="spec-row">
                 <span className="spec-key">前置中转</span>
-                <CustomSelect
-                  variant="light"
-                  size="sm"
-                  minMenuWidth={252}
-                  value={seat.relayNodeId ?? ''}
-                  options={relayOptions}
-                  onChange={handleBindRelay}
-                  ariaLabel="为当前席位选择可选前置高速中转节点"
-                />
+                {isDirectPhysicalBound ? (
+                  <span className="spec-val" style={{ color: '#94A3B8', fontSize: 12 }}>
+                    物理直出无需前置中转
+                  </span>
+                ) : (
+                  <CustomSelect
+                    variant="light"
+                    size="sm"
+                    minMenuWidth={252}
+                    value={seat.relayNodeId ?? ''}
+                    options={relayOptions}
+                    onChange={handleBindRelay}
+                    ariaLabel="为当前席位选择可选前置高速中转节点"
+                  />
+                )}
               </div>
 
               <div className="spec-row">
@@ -1145,15 +1182,39 @@ export const RightInspector: React.FC<Props> = ({
                 />
               </div>
 
-              {snap?.effectiveNodeName && bound && snap.effectiveNodeName !== bound.name && (
+              {relayMissingOrDisabled && (
                 <div
-                  className={isDoubleHopRoute ? 'insp-route-banner' : 'insp-drift-banner'}
+                  className="insp-drift-banner"
+                  style={{ padding: '5px 9px' }}
+                  title="所选前置中转节点已禁用或不存在；熔断锁开启时将拒绝回退直连"
+                >
+                  <span className="cell-ellipsis" style={{ maxWidth: '100%' }}>
+                    中转不可用：<strong>前置中转已禁用或缺失（熔断保护中）</strong>
+                  </span>
+                </div>
+              )}
+
+              {!relayMissingOrDisabled && isDoubleHopConfigured && !isFailoverRoute && (
+                <div
+                  className="insp-route-banner"
+                  style={{ padding: '5px 9px' }}
+                  title={expectedRouteLabel}
+                >
+                  <span className="cell-ellipsis" style={{ maxWidth: '100%' }}>
+                    {isDoubleHopRoute ? '双跳生效：' : (bound?.requiresSidecarEngine ? '原生双跳就绪：' : '双跳已配置：')}
+                    <strong className="mono">{expectedRouteLabel}</strong>
+                  </span>
+                </div>
+              )}
+
+              {!relayMissingOrDisabled && isFailoverRoute && snap?.effectiveNodeName && (
+                <div
+                  className="insp-drift-banner"
                   style={{ padding: '5px 9px' }}
                   title={snap.effectiveNodeName}
                 >
                   <span className="cell-ellipsis" style={{ maxWidth: '100%' }}>
-                    {isDoubleHopRoute ? '双跳加速：' : '容灾切换：'}
-                    <strong className="mono">{snap.effectiveNodeName}</strong>
+                    容灾切换：<strong className="mono">{snap.effectiveNodeName}</strong>
                   </span>
                 </div>
               )}

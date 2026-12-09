@@ -116,6 +116,7 @@ export interface AppSeat {
   customNoProxy?: string | null;
   customExecutablePath?: string | null;
   boundNodeSnapshotHash?: string | null;
+  relayNodeSnapshotHash?: string | null;
   hasNodeDrift?: boolean;
   sortOrder?: number;
   isHidden?: boolean;
@@ -129,6 +130,7 @@ export interface ManagedAppInstance {
   profileDir: string;
   localPort: number;
   boundNodeId: string;
+  relayNodeId?: string | null;
   killSwitchEnabled: boolean;
   enabled: boolean;
   extraArgs?: string | null;
@@ -1264,6 +1266,7 @@ export const api = {
       apiKey: string;
       apiBaseUrl?: string;
       modelOverride?: string;
+      claudeAuthEnv?: string;
       boundNodeId?: string;
       label?: string;
     }
@@ -1372,6 +1375,7 @@ export const api = {
       apiBaseUrl?: string;
       clearApiBaseUrl?: boolean;
       modelOverride?: string;
+      claudeAuthEnv?: string;
     }
   ) =>
     requestJson<AccountPublicDto>(
@@ -1384,7 +1388,14 @@ export const api = {
       { method: 'DELETE' }
     ),
   refreshPlatformAccount: (platform: AccountPlatformId, id: string) =>
-    requestJson<{ ok: boolean; nodeName: string; account: AccountPublicDto }>(
+    requestJson<{
+      ok: boolean;
+      nodeName: string;
+      message?: string;
+      latencyMs?: number;
+      modelCount?: number;
+      account: AccountPublicDto;
+    }>(
       `/api/accounts/${encodeURIComponent(platform)}/${encodeURIComponent(id)}/refresh`,
       { method: 'POST' },
       35000

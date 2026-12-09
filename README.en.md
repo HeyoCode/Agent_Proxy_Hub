@@ -386,7 +386,7 @@ Agent_Proxy_Hub/
 ### Build, Test & Run
 
 ```powershell
-# 1. Build frontend assets (outputs to src/AgentProxyHub.Host/wwwroot)
+# 1. Build frontend assets (outputs to web/dist)
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
 

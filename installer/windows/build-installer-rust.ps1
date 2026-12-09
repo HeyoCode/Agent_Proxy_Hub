@@ -1,5 +1,5 @@
 ﻿param(
-  [string]$Version = "2.8.1",
+  [string]$Version = "2.8.2",
   [switch]$SkipWebBuild,
   [switch]$SkipInstaller
 )
@@ -9,15 +9,15 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 $WebDir = Join-Path $RepoRoot "web"
-$HostWwwRoot = Join-Path $RepoRoot "src\AgentProxyHub.Host\wwwroot"
+$WebDistDir = Join-Path $RepoRoot "web\dist"
 $DistDir = Join-Path $RepoRoot "dist"
 $PublishDir = Join-Path $DistDir "publish-rust-win-x64"
 $IssPath = Join-Path $PSScriptRoot "AgentProxyHub.rust.iss"
 
 if ($SkipWebBuild) {
-  Write-Host "[1/5] 已指定 -SkipWebBuild，复用已编译前端产物 $HostWwwRoot" -ForegroundColor Yellow
-  if (-not (Test-Path (Join-Path $HostWwwRoot "index.html"))) {
-    throw "未找到已编译前端产物: $HostWwwRoot\index.html"
+  Write-Host "[1/5] 已指定 -SkipWebBuild，复用已编译前端产物 $WebDistDir" -ForegroundColor Yellow
+  if (-not (Test-Path (Join-Path $WebDistDir "index.html"))) {
+    throw "未找到已编译前端产物: $WebDistDir\index.html"
   }
 } else {
   Write-Host "[1/5] 编译 React 前端静态资源..." -ForegroundColor Cyan
@@ -40,7 +40,7 @@ New-Item -ItemType Directory -Force -Path $PublishDir | Out-Null
 $ReleaseDir = Join-Path $RepoRoot "target\release"
 Copy-Item -Path (Join-Path $ReleaseDir "AgentProxyHub.exe") -Destination $PublishDir -Force
 Copy-Item -Path (Join-Path $ReleaseDir "aph.exe") -Destination $PublishDir -Force
-Copy-Item -Path $HostWwwRoot -Destination (Join-Path $PublishDir "wwwroot") -Recurse -Force
+Copy-Item -Path $WebDistDir -Destination (Join-Path $PublishDir "wwwroot") -Recurse -Force
 
 $AppMb = [Math]::Round((Get-Item (Join-Path $PublishDir "AgentProxyHub.exe")).Length / 1MB, 2)
 $CliMb = [Math]::Round((Get-Item (Join-Path $PublishDir "aph.exe")).Length / 1MB, 2)

@@ -9,22 +9,63 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::crypto::{build_trojan_connect_header, encode_socks_address, ShadowsocksAeadStream};
 use crate::dns::CleanDnsResolver;
 use crate::nic::PhysicalNicManager;
-use crate::sidecar::SingBoxSidecarManager;
+use crate::sidecar::{SidecarEphemeralLease, SingBoxSidecarManager};
 use crate::sni::is_valid_hostname;
+
+/// 双跳第一跳（前置中转）失败的错误前缀，供上层容灾逻辑精准短路
+pub const RELAY_HOP_ERR_PREFIX: &str = "[第一跳前置中转失败] ";
+/// 双跳第二跳（二级落地）失败的错误前缀
+pub const LANDING_HOP_ERR_PREFIX: &str = "[第二跳落地握手失败] ";
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
 pub type BoxedStream = Box<dyn AsyncStream>;
+
+/// 绑定临时 sing-box 租约的 TCP 流：流存活期间保活临时端口，流关闭释放时自动归还引用计数
+struct LeaseBoundStream {
+    inner: TcpStream,
+    _lease: SidecarEphemeralLease,
+}
+
+impl AsyncRead for LeaseBoundStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for LeaseBoundStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 pub struct UpstreamConnector {
     nic_manager: Arc<PhysicalNicManager>,
@@ -78,7 +119,9 @@ impl UpstreamConnector {
         matches!(clean.parse::<IpAddr>(), Ok(IpAddr::V6(_)))
     }
 
-    /// 双跳链式代理拨号：前置加速中转节点 (L1/L2) -> 落地干净代理节点 (L1) -> 目标 AI 服务器
+    /// 双跳链式代理拨号：
+    /// - 第二跳为 L2（VLESS/Hysteria2/TUIC/WireGuard 等）：走 sing-box 原生 `detour` 双跳桥接（支持 L1/L2 → L2）
+    /// - 第二跳为 L1（SOCKS5/SOCKS4/HTTP/HTTPS/Trojan/SS）：第一跳走物理网卡/sing-box，第二跳走 Rust 原生握手
     pub async fn connect_chain(
         &self,
         relay_node: Option<&ProxyNode>,
@@ -92,31 +135,81 @@ impl UpstreamConnector {
                 .connect_via_node(landing_node, target_host, target_port, settings)
                 .await;
         };
-        if relay.id == landing_node.id
-            || relay.protocol == ProxyProtocol::DIRECT_PHYSICAL
-            || landing_node.protocol == ProxyProtocol::DIRECT_PHYSICAL
-        {
-            return self
-                .connect_via_node(landing_node, target_host, target_port, settings)
-                .await;
-        }
-        if landing_node.requires_sidecar_engine() {
+        if !settings.enable_ipv6 && Self::is_ipv6_literal(target_host) {
             return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "VLESS / Hysteria2 / TUIC / WireGuard 请作为「前置中转」或直连出口使用，二级落地请搭配 SOCKS5 / HTTP / Trojan / Shadowsocks",
+                io::ErrorKind::PermissionDenied,
+                "IPv6 开关已关闭，已阻断 IPv6 目标连接",
             ));
         }
+        if let Err(reason) = ProxyNode::validate_chain_pair(relay, landing_node) {
+            let kind = if reason.contains("尚未批准") {
+                io::ErrorKind::PermissionDenied
+            } else if reason.contains("UDP/QUIC") {
+                io::ErrorKind::Unsupported
+            } else {
+                io::ErrorKind::InvalidInput
+            };
+            return Err(io::Error::new(kind, reason));
+        }
 
-        let relay_stream = self
-            .connect_via_node(relay, &landing_node.host, landing_node.port as u16, settings)
-            .await?;
+        // 第二跳为 L2 协议（或需 sing-box 内核的 SS-2022/plugin/mux）：走 sing-box 原生 `detour` 链式桥接
+        if landing_node.requires_sidecar_engine() {
+            return self
+                .connect_via_sidecar_chain_bridge(
+                    relay,
+                    landing_node,
+                    target_host,
+                    target_port,
+                    settings,
+                )
+                .await;
+        }
 
-        tokio::time::timeout(
-            Duration::from_secs(10),
+        // 第一跳（前置中转 -> 二级落地节点，超时 8s）
+        let relay_stream = match tokio::time::timeout(
+            Duration::from_secs(8),
+            self.connect_via_node(relay, &landing_node.host, landing_node.port as u16, settings),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{RELAY_HOP_ERR_PREFIX}前置中转「{}」连接异常：{e}", relay.name),
+                ));
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{RELAY_HOP_ERR_PREFIX}前置中转「{}」连接超时", relay.name),
+                ));
+            }
+        };
+
+        // 第二跳（经前置隧道与二级落地节点握手 -> 目标服务器，超时 8s）
+        match tokio::time::timeout(
+            Duration::from_secs(8),
             self.handshake_over_transport(relay_stream, landing_node, target_host, target_port),
         )
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "链式代理二级落地握手超时"))?
+        {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(e)) => Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "{LANDING_HOP_ERR_PREFIX}落地节点「{}」握手失败：{e}",
+                    landing_node.name
+                ),
+            )),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{LANDING_HOP_ERR_PREFIX}落地节点「{}」二级握手超时",
+                    landing_node.name
+                ),
+            )),
+        }
     }
 
     /// 通过物理网卡连接指定代理节点，并让该节点代为连向 target_host:target_port
@@ -188,25 +281,22 @@ impl UpstreamConnector {
         target_port: u16,
         settings: &IsolationSettings,
     ) -> io::Result<BoxedStream> {
-        let Some(sidecar) = self.sidecar.as_ref() else {
+        let Some(sidecar) = self.sidecar.as_ref().cloned() else {
             return Err(io::Error::other("sing-box 扩展引擎未初始化"));
         };
 
-        let bridge_port = match sidecar.get_bridge_port(&node.id) {
-            Some(p) => p,
+        let (bridge_port, lease) = match sidecar.get_bridge_port(&node.id) {
+            Some(p) => (p, None),
             None => {
                 let bound_nic = self.nic_manager.get_locked_adapter().map(|a| a.name);
-                sidecar
-                    .ensure_ephemeral_nodes_ready(
-                        std::slice::from_ref(node),
-                        bound_nic.as_deref(),
-                        settings,
-                        None,
-                    )
-                    .map_err(io::Error::other)?;
-                sidecar
-                    .get_bridge_port(&node.id)
-                    .ok_or_else(|| io::Error::other("sing-box 本地桥接端口尚未就绪"))?
+                let node_c = node.clone();
+                let settings_c = settings.clone();
+                tokio::task::spawn_blocking(move || {
+                    sidecar.acquire_ephemeral_node_lease(&node_c, bound_nic.as_deref(), &settings_c)
+                })
+                .await
+                .map_err(|e| io::Error::other(format!("sing-box 桥接调度异常: {e}")))?
+                .map_err(io::Error::other)?
             }
         };
 
@@ -221,10 +311,92 @@ impl UpstreamConnector {
                 ..ProxyNode::default()
             };
             handshake_socks5(&mut tcp, &bridge_node, target_host, target_port).await?;
-            Ok(Box::new(tcp) as BoxedStream)
+            let stream: BoxedStream = match lease {
+                Some(l) => Box::new(LeaseBoundStream {
+                    inner: tcp,
+                    _lease: l,
+                }),
+                None => Box::new(tcp),
+            };
+            Ok(stream)
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sing-box 本地桥接握手超时"))?
+    }
+
+    async fn connect_via_sidecar_chain_bridge(
+        &self,
+        relay: &ProxyNode,
+        landing: &ProxyNode,
+        target_host: &str,
+        target_port: u16,
+        settings: &IsolationSettings,
+    ) -> io::Result<BoxedStream> {
+        let Some(sidecar) = self.sidecar.as_ref().cloned() else {
+            return Err(io::Error::other("sing-box 扩展引擎未初始化"));
+        };
+
+        let (bridge_port, lease) = match sidecar.get_chain_bridge_port(&relay.id, &landing.id) {
+            Some(p) => (p, None),
+            None => {
+                let bound_nic = self.nic_manager.get_locked_adapter().map(|a| a.name);
+                let relay_c = relay.clone();
+                let landing_c = landing.clone();
+                let settings_c = settings.clone();
+                tokio::task::spawn_blocking(move || {
+                    sidecar.acquire_ephemeral_chain_lease(
+                        &relay_c,
+                        &landing_c,
+                        bound_nic.as_deref(),
+                        &settings_c,
+                    )
+                })
+                .await
+                .map_err(|e| io::Error::other(format!("sing-box 双跳桥接调度异常: {e}")))?
+                .map_err(io::Error::other)?
+            }
+        };
+
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, bridge_port as u16));
+        tokio::time::timeout(Duration::from_secs(14), async {
+            let mut tcp = TcpStream::connect(addr).await?;
+            let _ = tcp.set_nodelay(true);
+            let bridge_node = ProxyNode {
+                protocol: ProxyProtocol::SOCKS5,
+                host: "127.0.0.1".to_string(),
+                port: bridge_port,
+                ..ProxyNode::default()
+            };
+            handshake_socks5(&mut tcp, &bridge_node, target_host, target_port)
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "sing-box 原生双跳（{} → {}）建连失败：{e}",
+                            relay.name, landing.name
+                        ),
+                    )
+                })?;
+            let stream: BoxedStream = match lease {
+                Some(l) => Box::new(LeaseBoundStream {
+                    inner: tcp,
+                    _lease: l,
+                }),
+                None => Box::new(tcp),
+            };
+            Ok(stream)
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "sing-box 原生双跳（{} → {}）握手超时",
+                    relay.name, landing.name
+                ),
+            )
+        })?
     }
 
     async fn handshake_over_transport(

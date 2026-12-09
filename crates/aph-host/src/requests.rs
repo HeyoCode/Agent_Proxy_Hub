@@ -477,6 +477,9 @@ pub struct AccountUpdateRequest {
     pub clear_api_base_url: Option<bool>,
     #[serde(default)]
     pub model_override: Option<String>,
+    /// Claude Code API Key 中转鉴权变量名："ANTHROPIC_API_KEY"（默认）或 "ANTHROPIC_AUTH_TOKEN"（Bearer 中转兼容）
+    #[serde(default)]
+    pub claude_auth_env: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -537,6 +540,9 @@ pub struct AccountAddApiKeyRequest {
     pub bound_node_id: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
+    /// Claude Code API Key 中转鉴权变量名："ANTHROPIC_API_KEY"（默认）或 "ANTHROPIC_AUTH_TOKEN"
+    #[serde(default)]
+    pub claude_auth_env: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

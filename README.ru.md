@@ -386,7 +386,7 @@ Agent_Proxy_Hub/
 ### Компиляция, тесты и запуск
 
 ```powershell
-# 1. Сборка фронтенда (вывод в src/AgentProxyHub.Host/wwwroot)
+# 1. Сборка фронтенда (вывод в web/dist)
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
 

@@ -439,12 +439,25 @@ impl HubCoordinator {
                         && coord.manual_verify_running.load(Ordering::SeqCst) == 0
                         && due
                     {
-                        let targets = {
+                        let (targets, relay_by_landing) = {
                             let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                            let eff_seats = build_effective_seats(&d);
                             let mut priority_ids = std::collections::HashSet::new();
-                            for s in d.seats.iter().filter(|s| s.enabled) {
+                            let mut relay_map: HashMap<String, aph_core::ProxyNode> = HashMap::new();
+                            for s in eff_seats.iter().filter(|s| s.enabled) {
                                 if let Some(ref id) = s.bound_node_id {
                                     priority_ids.insert(id.clone());
+                                    if let Some(ref rid) = s.relay_node_id {
+                                        if let Some(rn) = d
+                                            .nodes
+                                            .iter()
+                                            .find(|n| &n.id == rid && n.enabled)
+                                        {
+                                            relay_map
+                                                .entry(id.clone())
+                                                .or_insert_with(|| rn.clone());
+                                        }
+                                    }
                                 }
                                 if let Some(ref id) = s.fallback_node_id {
                                     priority_ids.insert(id.clone());
@@ -452,9 +465,9 @@ impl HubCoordinator {
                                 if let Some(ref id) = s.relay_node_id {
                                     priority_ids.insert(id.clone());
                                 }
-                            }
-                            for i in d.instances.iter().filter(|i| i.enabled) {
-                                priority_ids.insert(i.bound_node_id.clone());
+                                if let Some(ref id) = s.dev_split_node_id {
+                                    priority_ids.insert(id.clone());
+                                }
                             }
                             let mut prio: Vec<_> = d
                                 .nodes
@@ -481,7 +494,7 @@ impl HubCoordinator {
                             fill.sort_by_key(|n| n.last_checked_at);
                             prio.extend(fill.into_iter().take(16usize.saturating_sub(prio.len())));
                             prio.truncate(16);
-                            prio
+                            (prio, relay_map)
                         };
 
                         let locked_nic_name = coord.nic_manager.get_locked_adapter().map(|a| a.name);
@@ -490,7 +503,12 @@ impl HubCoordinator {
                         if !targets.is_empty() {
                             let (summary, updated) = coord
                                 .health_checker
-                                .run_silent_patrol(targets, &iso, locked_nic_name.as_deref())
+                                .run_silent_patrol_with_relays(
+                                    targets,
+                                    &relay_by_landing,
+                                    &iso,
+                                    locked_nic_name.as_deref(),
+                                )
                                 .await;
                             if summary.checked_count > 0 {
                                 {
@@ -727,32 +745,81 @@ impl HubCoordinator {
         }
     }
 
-    /// 查找指定 CLI 席位当前激活的 Phase 4 API Key 档案并构造安全终端注入环境变量 + 脱敏横幅
+    /// 查找指定 CLI 席位当前激活的 API Key / 自定义中转档案并构造安全终端注入环境变量 + 脱敏横幅
+    /// - 覆盖 Phase 4 全部 9 款通用 CLI，以及 Codex / Gemini CLI 处于 API Key 自定义中转模式时的 Base URL 注入
     pub fn resolve_active_cli_profile_env(
         &self,
         seat_id: &str,
     ) -> Option<(std::collections::BTreeMap<String, String>, String)> {
         let base_seat = seat_id.split(":inst:").next().unwrap_or(seat_id);
         let platform = aph_apps::normalize_platform_id(base_seat)?;
-        if !aph_apps::is_generic_cli_api_key_platform(platform) {
-            return None;
+        if aph_apps::is_generic_cli_api_key_platform(platform) {
+            let d = self.doc.lock().unwrap_or_else(|e| e.into_inner());
+            let active = d
+                .accounts
+                .iter()
+                .find(|a| {
+                    aph_apps::normalize_platform_id(&a.platform) == Some(platform)
+                        && a.provider_meta
+                            .get("active_profile")
+                            .is_some_and(|v| v == "true")
+                })
+                .or_else(|| {
+                    d.accounts
+                        .iter()
+                        .find(|a| aph_apps::normalize_platform_id(&a.platform) == Some(platform))
+                })?;
+            return aph_apps::build_cli_profile_env_vars(platform, active);
         }
-        let d = self.doc.lock().unwrap_or_else(|e| e.into_inner());
-        let active = d
-            .accounts
-            .iter()
-            .find(|a| {
-                aph_apps::normalize_platform_id(&a.platform) == Some(platform)
-                    && a.provider_meta
-                        .get("active_profile")
-                        .is_some_and(|v| v == "true")
-            })
-            .or_else(|| {
-                d.accounts
-                    .iter()
-                    .find(|a| aph_apps::normalize_platform_id(&a.platform) == Some(platform))
-            })?;
-        aph_apps::build_cli_profile_env_vars(platform, active)
+
+        // Codex / Gemini CLI：若当前本机已切入 API Key 自定义中转档案，启动专线终端时一并注入 Base URL（与配置文件双保险，且自动触发内网 NO_PROXY 穿透）
+        if platform == aph_apps::PLATFORM_CODEX || platform == aph_apps::PLATFORM_GEMINI_CLI {
+            let local_cred = match platform {
+                aph_apps::PLATFORM_CODEX => {
+                    aph_apps::read_local_codex_credential(self.custom_user_home.as_deref())
+                        .ok()
+                        .flatten()
+                }
+                aph_apps::PLATFORM_GEMINI_CLI => {
+                    aph_apps::read_local_gemini_cli_credential(self.custom_user_home.as_deref())
+                        .ok()
+                        .flatten()
+                }
+                _ => None,
+            }?;
+            if !local_cred.auth_mode.eq_ignore_ascii_case("api_key") {
+                return None;
+            }
+            let base_url = local_cred
+                .provider_meta
+                .get("api_base_url")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let mut env = std::collections::BTreeMap::new();
+            if platform == aph_apps::PLATFORM_CODEX {
+                env.insert("OPENAI_BASE_URL".to_string(), base_url.to_string());
+            } else {
+                env.insert("GOOGLE_GEMINI_BASE_URL".to_string(), base_url.to_string());
+                if let Some(m) = local_cred
+                    .provider_meta
+                    .get("model_override")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    env.insert("GEMINI_MODEL".to_string(), m.to_string());
+                }
+            }
+            let banner = format!(
+                "已挂载 {} 自定义中转端点 -> {}",
+                aph_apps::platform_display_name(platform),
+                base_url
+            );
+            return Some((env, banner));
+        }
+
+        None
     }
 
     pub fn build_all_platform_pools(&self, d: &HubStateDocument) -> Vec<PlatformPoolSummaryDto> {

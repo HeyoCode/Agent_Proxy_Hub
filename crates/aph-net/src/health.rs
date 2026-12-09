@@ -170,7 +170,7 @@ impl NodeHealthChecker {
 
         if seat.enabled && seat.local_port > 0 {
             if let Ok(http) = build_local_seat_client(seat.local_port, has_relay) {
-                let (ip, loc, lat) = probe_exit_ip_via_local_proxy(&http).await;
+                let (ip, loc, lat) = probe_exit_ip_via_local_proxy(&http, has_relay).await;
                 exit_ip = ip;
                 observed_loc = loc;
                 latency_ms = lat;
@@ -375,10 +375,137 @@ impl NodeHealthChecker {
         node.clone()
     }
 
-    /// 后台静默低并发巡检（并发上限 3）
+    /// 双跳链式节点验真（12s 硬超时，并发经由前置中转 -> 二级落地探测真实出口 IP 与三大 AI TLS 端点）
+    pub async fn verify_node_via_chain(
+        &self,
+        relay: &ProxyNode,
+        landing: &mut ProxyNode,
+        settings: &IsolationSettings,
+    ) -> ProxyNode {
+        if let Err(reason) = ProxyNode::validate_chain_pair(relay, landing) {
+            landing.status = "offline".to_string();
+            landing.isp_summary = reason;
+            landing.ai_reachability = vec!["双跳组合不合法".to_string()];
+            landing.last_checked_at = Some(utc_now_fixed());
+            return landing.clone();
+        }
+        if ProxyNode::chain_requires_sidecar(relay, landing) {
+            if let Some(sidecar) = self.connector.sidecar() {
+                if !sidecar.get_status().installed {
+                    landing.status = "offline".to_string();
+                    landing.isp_summary = "需先在「网卡隔离」页一键安装 sing-box 扩展内核".to_string();
+                    landing.ai_reachability = vec!["缺少扩展内核".to_string()];
+                    landing.last_checked_at = Some(utc_now_fixed());
+                    return landing.clone();
+                }
+            }
+        }
+
+        let probe_fut = async {
+            let (exit_res, claude_res, gpt_res, agy_res) = tokio::join!(
+                self.probe_exit_ip_via_chain(relay, landing, settings),
+                self.probe_tls_endpoint_via_chain(relay, landing, "api.anthropic.com", 443, settings),
+                self.probe_tls_endpoint_via_chain(relay, landing, "chatgpt.com", 443, settings),
+                self.probe_tls_endpoint_via_chain(
+                    relay,
+                    landing,
+                    "generativelanguage.googleapis.com",
+                    443,
+                    settings
+                ),
+            );
+            (exit_res, claude_res, gpt_res, agy_res)
+        };
+
+        match tokio::time::timeout(Duration::from_secs(12), probe_fut).await {
+            Ok((exit_res, claude_res, gpt_res, agy_res)) => {
+                let ai_checks = vec![
+                    if claude_res.0 {
+                        format!("Claude {}ms", claude_res.1)
+                    } else {
+                        "Claude ✕".to_string()
+                    },
+                    if gpt_res.0 {
+                        format!("ChatGPT {}ms", gpt_res.1)
+                    } else {
+                        "ChatGPT ✕".to_string()
+                    },
+                    if agy_res.0 {
+                        format!("AGY {}ms", agy_res.1)
+                    } else {
+                        "AGY ✕".to_string()
+                    },
+                ];
+                let mut latencies = Vec::new();
+                if claude_res.0 {
+                    latencies.push(claude_res.1);
+                }
+                if gpt_res.0 {
+                    latencies.push(gpt_res.1);
+                }
+                if agy_res.0 {
+                    latencies.push(agy_res.1);
+                }
+                if exit_res.ok && exit_res.elapsed_ms > 0 {
+                    latencies.push(exit_res.elapsed_ms);
+                }
+                let any_ok = claude_res.0 || gpt_res.0 || agy_res.0 || exit_res.ip.is_some();
+                landing.status = if any_ok { "online" } else { "offline" }.to_string();
+                let best_lat = latencies.into_iter().min().map(|m| m.max(1));
+                if any_ok && landing.latency_ms.is_none() {
+                    landing.latency_ms = best_lat;
+                }
+                if let Some(ip) = exit_res.ip {
+                    landing.exit_ip = ip;
+                } else if any_ok && (landing.exit_ip.is_empty() || landing.exit_ip == "—") {
+                    landing.exit_ip = landing.host.clone();
+                }
+                landing.isp_summary = if any_ok {
+                    format!(
+                        "{} · 经中转可达",
+                        build_summary(true, exit_res.loc.as_deref(), Some(landing))
+                    )
+                } else {
+                    format!("双跳不可达（{} → {}）", relay.name, landing.name)
+                };
+                landing.ai_reachability = if any_ok {
+                    ai_checks
+                } else {
+                    vec!["双跳连接超时".to_string()]
+                };
+                landing.last_checked_at = Some(utc_now_fixed());
+            }
+            Err(_) => {
+                landing.status = "offline".to_string();
+                landing.isp_summary = format!("双跳验真超时（{} → {}）", relay.name, landing.name);
+                landing.ai_reachability = vec!["双跳连接超时".to_string()];
+                landing.last_checked_at = Some(utc_now_fixed());
+            }
+        }
+        landing.clone()
+    }
+
+    /// 后台静默低并发巡检（向后兼容包装）
     pub async fn run_silent_patrol(
         self: &Arc<Self>,
         target_nodes: Vec<ProxyNode>,
+        settings: &IsolationSettings,
+        locked_nic_name: Option<&str>,
+    ) -> (SilentPatrolSummary, Vec<ProxyNode>) {
+        self.run_silent_patrol_with_relays(
+            target_nodes,
+            &HashMap::new(),
+            settings,
+            locked_nic_name,
+        )
+        .await
+    }
+
+    /// 后台静默低并发巡检（并发上限 3；对绑定了前置中转的落地家宽节点在直连失败时自动双跳复核保活，绝不误标 offline）
+    pub async fn run_silent_patrol_with_relays(
+        self: &Arc<Self>,
+        target_nodes: Vec<ProxyNode>,
+        relay_by_landing_id: &HashMap<String, ProxyNode>,
         settings: &IsolationSettings,
         locked_nic_name: Option<&str>,
     ) -> (SilentPatrolSummary, Vec<ProxyNode>) {
@@ -424,9 +551,24 @@ impl NodeHealthChecker {
             let checker = Arc::clone(self);
             let sem = Arc::clone(&gate);
             let iso = settings.clone();
+            let linked_relay = relay_by_landing_id.get(&node.id).cloned();
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await.ok()?;
-                Some(checker.verify_node(&mut node, &iso).await)
+                let original_snapshot = node.clone();
+                let direct_res = checker.verify_node(&mut node, &iso).await;
+                if direct_res.status != "online" {
+                    if let Some(ref relay) = linked_relay {
+                        // 落地节点直连不通但被活跃双跳席位绑定：走前置中转二次复核，保活家宽在线态与出口 IP
+                        let mut chain_target = original_snapshot;
+                        let chain_res = checker
+                            .verify_node_via_chain(relay, &mut chain_target, &iso)
+                            .await;
+                        if chain_res.status == "online" {
+                            return Some(chain_res);
+                        }
+                    }
+                }
+                Some(direct_res)
             }));
         }
 
@@ -501,7 +643,7 @@ impl NodeHealthChecker {
             }
         };
 
-        let total_timeout = Duration::from_millis(if has_relay { 10500 } else { 7500 });
+        let total_timeout = Duration::from_millis(if has_relay { 15500 } else { 7500 });
         let mut exit_ip: Option<String> = None;
         let mut loc: Option<String> = None;
         let mut exit_latency: Option<i32> = None;
@@ -534,13 +676,14 @@ impl NodeHealthChecker {
                 }
             } else {
                 let (exit_res, claude_res, gpt_res, agy_res) = tokio::join!(
-                    probe_exit_ip_via_local_proxy(&http),
-                    probe_http_head_via_local_proxy(&http, "Claude", "https://api.anthropic.com/"),
-                    probe_http_head_via_local_proxy(&http, "ChatGPT", "https://chatgpt.com/"),
+                    probe_exit_ip_via_local_proxy(&http, has_relay),
+                    probe_http_head_via_local_proxy(&http, "Claude", "https://api.anthropic.com/", has_relay),
+                    probe_http_head_via_local_proxy(&http, "ChatGPT", "https://chatgpt.com/", has_relay),
                     probe_http_head_via_local_proxy(
                         &http,
                         "AGY",
-                        "https://generativelanguage.googleapis.com/"
+                        "https://generativelanguage.googleapis.com/",
+                        has_relay
                     ),
                 );
                 exit_ip = exit_res.0;
@@ -582,11 +725,24 @@ impl NodeHealthChecker {
         if let Some(ref mut bn) = bound_node {
             if !has_relay || any_ok {
                 bn.status = if any_ok { "online" } else { "offline" }.to_string();
-                bn.latency_ms = best_ms;
-                record_stability_sample(bn, best_ms, any_ok);
+                if !has_relay {
+                    // 单跳验真更新单节点直连延迟与稳定性样本
+                    bn.latency_ms = best_ms;
+                    record_stability_sample(bn, best_ms, any_ok);
+                } else if bn.latency_ms.is_none() {
+                    // 双跳总延迟不覆盖原有单节点直连延迟，仅在暂无延迟记录时兜底填充
+                    bn.latency_ms = best_ms;
+                }
                 if bn.protocol != ProxyProtocol::DIRECT_PHYSICAL {
                     bn.exit_ip = final_exit_ip.clone();
-                    bn.isp_summary = build_summary(any_ok, loc.as_deref(), Some(bn));
+                    bn.isp_summary = if has_relay && any_ok {
+                        format!(
+                            "{} · 经中转可达",
+                            build_summary(true, loc.as_deref(), Some(bn))
+                        )
+                    } else {
+                        build_summary(any_ok, loc.as_deref(), Some(bn))
+                    };
                 } else if let Some(ref ip) = exit_ip {
                     bn.exit_ip = ip.clone();
                     bn.isp_summary = match loc.as_deref() {
@@ -672,14 +828,14 @@ impl NodeHealthChecker {
         }
     }
 
-    async fn probe_exit_ip_via_chain(
+    pub async fn probe_exit_ip_via_chain(
         &self,
         relay: &ProxyNode,
         landing: &ProxyNode,
         settings: &IsolationSettings,
     ) -> ExitProbeResult {
         let sw = Instant::now();
-        let res = tokio::time::timeout(Duration::from_millis(8500), async {
+        let cf = tokio::time::timeout(Duration::from_secs(9), async {
             let stream = self
                 .connector
                 .connect_chain(Some(relay), landing, "1.1.1.1", 443, settings)
@@ -687,13 +843,81 @@ impl NodeHealthChecker {
                 .ok()?;
             self.fetch_cf_trace_over_stream(stream, sw).await
         })
-        .await;
-        res.ok().flatten().unwrap_or(ExitProbeResult {
+        .await
+        .ok()
+        .flatten();
+        if let Some(res) = cf {
+            if res.ip.is_some() {
+                return res;
+            }
+        }
+
+        let sw2 = Instant::now();
+        let ipify = tokio::time::timeout(Duration::from_secs(8), async {
+            let stream = self
+                .connector
+                .connect_chain(Some(relay), landing, "api.ipify.org", 443, settings)
+                .await
+                .ok()?;
+            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+            let server_name = ServerName::try_from("api.ipify.org".to_string()).ok()?;
+            let mut tls = connector.connect(server_name, stream).await.ok()?;
+            let req = format!(
+                "GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\nUser-Agent: AgentProxyHub/{}\r\n\r\n",
+                ProjectMetadata::VERSION
+            );
+            tls.write_all(req.as_bytes()).await.ok()?;
+            tls.flush().await.ok()?;
+            let raw = read_bounded_text(&mut tls, 8192).await;
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+            let valid = body.parse::<IpAddr>().ok().map(|a| a.to_string());
+            let ms = sw2.elapsed().as_millis().max(1) as i32;
+            Some(ExitProbeResult {
+                ok: valid.is_some(),
+                ip: valid,
+                loc: None,
+                elapsed_ms: ms,
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(res) = ipify {
+            if res.ip.is_some() {
+                return res;
+            }
+        }
+
+        ExitProbeResult {
             ok: false,
             ip: None,
             loc: None,
             elapsed_ms: 0,
+        }
+    }
+
+    async fn probe_tls_endpoint_via_chain(
+        &self,
+        relay: &ProxyNode,
+        landing: &ProxyNode,
+        host: &str,
+        port: u16,
+        settings: &IsolationSettings,
+    ) -> (bool, i32) {
+        let sw = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(9), async {
+            let stream = self
+                .connector
+                .connect_chain(Some(relay), landing, host, port, settings)
+                .await
+                .ok()?;
+            let connector = TlsConnector::from(Arc::clone(&self.tls_config));
+            let server_name = ServerName::try_from(host.to_string()).ok()?;
+            let _tls = connector.connect(server_name, stream).await.ok()?;
+            Some((true, sw.elapsed().as_millis().max(1) as i32))
         })
+        .await;
+        res.ok().flatten().unwrap_or((false, 0))
     }
 
     async fn probe_cloudflare_trace(
@@ -816,8 +1040,8 @@ fn build_local_seat_client(local_port: i32, has_relay: bool) -> Result<Client, S
         .map_err(|e| format!("代理 URL 无效: {e}"))?;
     Client::builder()
         .proxy(proxy)
-        .connect_timeout(Duration::from_secs(if has_relay { 8 } else { 5 }))
-        .timeout(Duration::from_secs(if has_relay { 11 } else { 8 }))
+        .connect_timeout(Duration::from_secs(if has_relay { 10 } else { 5 }))
+        .timeout(Duration::from_secs(if has_relay { 14 } else { 8 }))
         .pool_max_idle_per_host(0)
         .default_headers({
             let mut h = reqwest::header::HeaderMap::new();
@@ -833,10 +1057,16 @@ fn build_local_seat_client(local_port: i32, has_relay: bool) -> Result<Client, S
         .map_err(|e| e.to_string())
 }
 
-async fn probe_exit_ip_via_local_proxy(http: &Client) -> (Option<String>, Option<String>, Option<i32>) {
+async fn probe_exit_ip_via_local_proxy(
+    http: &Client,
+    has_relay: bool,
+) -> (Option<String>, Option<String>, Option<i32>) {
+    let cf_timeout = Duration::from_millis(if has_relay { 7000 } else { 3200 });
+    let ipify_timeout = Duration::from_millis(if has_relay { 6000 } else { 2800 });
+
     let sw = Instant::now();
     if let Ok(Ok(resp)) = tokio::time::timeout(
-        Duration::from_millis(3200),
+        cf_timeout,
         http.get("https://cloudflare.com/cdn-cgi/trace").send(),
     )
     .await
@@ -851,7 +1081,7 @@ async fn probe_exit_ip_via_local_proxy(http: &Client) -> (Option<String>, Option
 
     let sw2 = Instant::now();
     if let Ok(Ok(resp)) = tokio::time::timeout(
-        Duration::from_millis(2800),
+        ipify_timeout,
         http.get("https://api.ipify.org").send(),
     )
     .await
@@ -871,9 +1101,11 @@ async fn probe_http_head_via_local_proxy(
     http: &Client,
     label: &str,
     url: &str,
+    has_relay: bool,
 ) -> (String, bool, i32, bool) {
     let sw = Instant::now();
-    let res = tokio::time::timeout(Duration::from_secs(4), http.head(url).send()).await;
+    let head_timeout = Duration::from_millis(if has_relay { 7500 } else { 4000 });
+    let res = tokio::time::timeout(head_timeout, http.head(url).send()).await;
     match res {
         Ok(Ok(resp)) => {
             let ms = sw.elapsed().as_millis().max(1) as i32;
@@ -950,8 +1182,11 @@ pub struct SeatAuditProbeReport {
 }
 
 impl NodeHealthChecker {
-    /// 经席位本地独立代理执行 AI 端点 + ChatGPT Trace + 远端递归 DNS 出口防泄露实测
-    pub async fn probe_seat_dns_and_ai_audit(local_port: u16) -> SeatAuditProbeReport {
+    /// 经席位本地独立代理执行 AI 端点 + ChatGPT Trace + 远端递归 DNS 出口防泄露实测（按双跳状态自动放宽超时预算）
+    pub async fn probe_seat_dns_and_ai_audit(
+        local_port: u16,
+        has_relay: bool,
+    ) -> SeatAuditProbeReport {
         let mut report = SeatAuditProbeReport::default();
         let proxy_url = format!("http://127.0.0.1:{local_port}");
         let Ok(proxy) = reqwest::Proxy::all(&proxy_url) else {
@@ -959,18 +1194,19 @@ impl NodeHealthChecker {
         };
         let Ok(http) = reqwest::Client::builder()
             .proxy(proxy)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(7))
+            .connect_timeout(Duration::from_secs(if has_relay { 9 } else { 5 }))
+            .timeout(Duration::from_secs(if has_relay { 12 } else { 7 }))
             .user_agent(format!("AgentProxyHub/{}", ProjectMetadata::VERSION))
             .build()
         else {
             return report;
         };
 
+        let single_req_timeout = Duration::from_secs(if has_relay { 8 } else { 5 });
         let (trace_res, edns_res, claude_res, gpt_res, agy_res) = tokio::join!(
             async {
                 match tokio::time::timeout(
-                    Duration::from_secs(5),
+                    single_req_timeout,
                     http.get("https://chatgpt.com/cdn-cgi/trace").send(),
                 )
                 .await
@@ -981,7 +1217,7 @@ impl NodeHealthChecker {
             },
             async {
                 match tokio::time::timeout(
-                    Duration::from_secs(5),
+                    single_req_timeout,
                     http.get("https://edns.ip-api.com/json").send(),
                 )
                 .await
@@ -992,12 +1228,13 @@ impl NodeHealthChecker {
                     _ => None,
                 }
             },
-            probe_http_head_via_local_proxy(&http, "Claude", "https://api.anthropic.com/"),
-            probe_http_head_via_local_proxy(&http, "ChatGPT", "https://chatgpt.com/"),
+            probe_http_head_via_local_proxy(&http, "Claude", "https://api.anthropic.com/", has_relay),
+            probe_http_head_via_local_proxy(&http, "ChatGPT", "https://chatgpt.com/", has_relay),
             probe_http_head_via_local_proxy(
                 &http,
                 "AGY",
-                "https://generativelanguage.googleapis.com/"
+                "https://generativelanguage.googleapis.com/",
+                has_relay
             ),
         );
 

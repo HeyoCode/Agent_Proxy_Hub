@@ -1653,6 +1653,141 @@ async fn http_json_over_node_with_options(
     .map_err(|_| OAuthError::Network("经独立节点请求 Google OAuth 超时 (15s)".to_string()))?
 }
 
+/// 面向自定义 API Key / 中转站端点的轻量 HTTP(S) 探针：
+/// - 目标为本机回环或局域网私有地址时直接本机建连（避免把内网中转误发往海外节点）
+/// - 公网地址严格经由 `connector.connect_chain(relay, landing, ...)` 出站，绝不泄露宿主机 IP
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn http_probe_custom_relay_endpoint(
+    connector: &UpstreamConnector,
+    relay_node: Option<&ProxyNode>,
+    landing_node: &ProxyNode,
+    settings: &IsolationSettings,
+    url_str: &str,
+    extra_headers: &[(&str, &str)],
+    timeout_secs: u64,
+    is_local_private: bool,
+) -> Result<(u16, String), OAuthError> {
+    let parsed = Url::parse(url_str).map_err(|e| OAuthError::Protocol(format!("无效 URL: {e}")))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(OAuthError::Protocol("仅支持 http:// 或 https:// 协议".to_string()));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| OAuthError::Protocol("URL 缺少主机名".to_string()))?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| OAuthError::Protocol("URL 缺少端口".to_string()))?;
+    let mut path_and_query = parsed.path().to_string();
+    if path_and_query.is_empty() {
+        path_and_query.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+    if contains_crlf_or_nul(&path_and_query) || contains_crlf_or_nul(&host) {
+        return Err(OAuthError::Protocol(
+            "安全拦截：请求路径或主机名包含非法控制字符".to_string(),
+        ));
+    }
+
+    let host_header = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut req_buf = String::with_capacity(512);
+    req_buf.push_str(&format!("GET {path_and_query} HTTP/1.1\r\n"));
+    req_buf.push_str(&format!("Host: {host_header}\r\n"));
+    req_buf.push_str("User-Agent: AgentProxyHub-RelayProbe/2.8\r\n");
+    req_buf.push_str("Accept: application/json\r\n");
+    req_buf.push_str("Accept-Encoding: identity\r\n");
+    req_buf.push_str("Connection: close\r\n");
+    for (k, v) in extra_headers {
+        if !is_valid_http_header_name(k) || contains_crlf_or_nul(v) {
+            return Err(OAuthError::Protocol(
+                "安全拦截：请求头包含非法名称或控制字符".to_string(),
+            ));
+        }
+        req_buf.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req_buf.push_str("\r\n");
+
+    tokio::time::timeout(Duration::from_secs(timeout_secs.max(4)), async {
+        let mut raw_stream: aph_net::BoxedStream = if is_local_private {
+            let clean = host.trim_matches(|c| c == '[' || c == ']');
+            let tcp = TcpStream::connect((clean, port))
+                .await
+                .map_err(|e| OAuthError::Network(format!("连接本地/内网中转端点 {host}:{port} 失败: {e}")))?;
+            Box::new(tcp)
+        } else {
+            connector
+                .connect_chain(relay_node, landing_node, &host, port, settings)
+                .await
+                .map_err(|e| {
+                    OAuthError::Network(format!(
+                        "经由节点「{}」拨通中转端点 {host}:{port} 失败: {e}",
+                        landing_node.name
+                    ))
+                })?
+        };
+
+        let resp_bytes = if scheme == "https" {
+            let clean = host.trim_matches(|c| c == '[' || c == ']').to_string();
+            let server_name = ServerName::try_from(clean)
+                .map_err(|e| OAuthError::Protocol(format!("无效 TLS 主机名 {host}: {e}")))?;
+            let tls_connector = TlsConnector::from(build_strict_tls_config());
+            let mut tls = tls_connector
+                .connect(server_name, raw_stream)
+                .await
+                .map_err(|e| OAuthError::Network(format!("与中转端点 {host} 建立 TLS 失败: {e}")))?;
+            tls.write_all(req_buf.as_bytes())
+                .await
+                .map_err(|e| OAuthError::Network(e.to_string()))?;
+            tls.flush()
+                .await
+                .map_err(|e| OAuthError::Network(e.to_string()))?;
+            read_http_response_bounded(&mut tls).await?
+        } else {
+            raw_stream
+                .write_all(req_buf.as_bytes())
+                .await
+                .map_err(|e| OAuthError::Network(e.to_string()))?;
+            raw_stream
+                .flush()
+                .await
+                .map_err(|e| OAuthError::Network(e.to_string()))?;
+            read_http_response_bounded(&mut raw_stream).await?
+        };
+
+        let Some(sep) = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err(OAuthError::Protocol("中转端点返回了不完整的 HTTP 响应头".to_string()));
+        };
+        let header_str = std::str::from_utf8(&resp_bytes[..sep]).unwrap_or("");
+        let status_code = header_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .ok_or_else(|| OAuthError::Protocol("无法解析中转端点 HTTP 状态码".to_string()))?;
+        let raw_body = &resp_bytes[sep + 4..];
+        let body_vec = if header_str
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            decode_chunked_body(raw_body)
+        } else {
+            raw_body.to_vec()
+        };
+        let body_text = String::from_utf8_lossy(&body_vec).into_owned();
+        Ok((status_code, body_text))
+    })
+    .await
+    .map_err(|_| OAuthError::Network("探测自定义中转端点超时".to_string()))?
+}
+
 fn is_chunked_body_complete(raw: &[u8]) -> bool {
     let mut pos = 0usize;
     while pos < raw.len() {

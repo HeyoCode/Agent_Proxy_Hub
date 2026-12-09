@@ -26,17 +26,18 @@ use aph_apps::{
     platform_display_name, platform_primary_seat_id, poll_codebuddy_state_token,
     poll_codex_device_auth, poll_copilot_device_auth, poll_cursor_deep_control_login,
     poll_kiro_oidc_device_token, prepare_isolated_gemini_cli_home, prepare_isolated_vscode_profile,
-    read_local_claude_credential, read_local_codebuddy_credential, read_local_codex_credential,
-    read_local_copilot_credential, read_local_cursor_credential, read_local_gemini_cli_credential,
-    read_local_kiro_credential, read_local_trae_credential, read_local_windsurf_credential,
-    read_local_zed_credential, refresh_claude_access_token, refresh_codebuddy_access_token,
-    refresh_codex_access_token, refresh_kiro_access_token, register_kiro_oidc_client,
-    register_windsurf_user_over_node, sha1_hex_lower, start_codebuddy_state_login,
-    start_codex_device_auth, start_copilot_device_auth, start_cursor_deep_control_login,
-    start_kiro_oidc_device_auth, start_trae_oauth_over_node, write_local_claude_credential,
-    write_local_codebuddy_credential, write_local_codex_credential, write_local_copilot_credential,
-    write_local_cursor_credential, write_local_gemini_cli_credential, write_local_kiro_credential,
-    write_local_trae_credential, write_local_windsurf_credential, write_local_zed_credential,
+    probe_api_key_endpoint, read_local_claude_credential, read_local_codebuddy_credential,
+    read_local_codex_credential, read_local_copilot_credential, read_local_cursor_credential,
+    read_local_gemini_cli_credential, read_local_kiro_credential, read_local_trae_credential,
+    read_local_windsurf_credential, read_local_zed_credential, refresh_claude_access_token,
+    refresh_codebuddy_access_token, refresh_codex_access_token, refresh_kiro_access_token,
+    register_kiro_oidc_client, register_windsurf_user_over_node, sha1_hex_lower,
+    start_codebuddy_state_login, start_codex_device_auth, start_copilot_device_auth,
+    start_cursor_deep_control_login, start_kiro_oidc_device_auth, start_trae_oauth_over_node,
+    validate_custom_api_base_url, write_local_claude_credential, write_local_codebuddy_credential,
+    write_local_codex_credential, write_local_copilot_credential, write_local_cursor_credential,
+    write_local_gemini_cli_credential, write_local_kiro_credential, write_local_trae_credential,
+    write_local_windsurf_credential, write_local_zed_credential,
     CodeBuddyPollOutcome, CodexDevicePollOutcome, CopilotDevicePollOutcome, CursorPollOutcome,
     KiroDevicePollOutcome, OAuthError, CODEX_DEVICE_REDIRECT_URI, CODEX_OAUTH_CALLBACK_PORT,
     COPILOT_DEVICE_CLIENT_ID, KIRO_BUILDER_ID_START_URL, PLATFORM_ANTIGRAVITY, PLATFORM_CLAUDE,
@@ -712,10 +713,12 @@ pub async fn api_add_platform_api_key(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if !base.starts_with("http://") && !base.starts_with("https://") {
-            return err_json(StatusCode::BAD_REQUEST, "自定义 Base URL 必须以 http:// 或 https:// 开头");
+        match validate_custom_api_base_url(base) {
+            Ok(norm) => {
+                meta.insert("api_base_url".to_string(), norm);
+            }
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
         }
-        meta.insert("api_base_url".to_string(), base.to_string());
     }
     if let Some(model) = req
         .model_override
@@ -724,6 +727,31 @@ pub async fn api_add_platform_api_key(
         .filter(|s| !s.is_empty())
     {
         meta.insert("model_override".to_string(), model.to_string());
+    }
+    if platform == PLATFORM_CLAUDE {
+        if let Some(auth_env) = req
+            .claude_auth_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if auth_env.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN") {
+                meta.insert(
+                    "claude_auth_env".to_string(),
+                    "ANTHROPIC_AUTH_TOKEN".to_string(),
+                );
+            } else if auth_env.eq_ignore_ascii_case("ANTHROPIC_API_KEY") {
+                meta.insert(
+                    "claude_auth_env".to_string(),
+                    "ANTHROPIC_API_KEY".to_string(),
+                );
+            } else {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "无效的 Claude 鉴权变量名，仅支持 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN",
+                );
+            }
+        }
     }
 
     let mut incoming = ManagedAccount {
@@ -961,7 +989,21 @@ pub async fn api_import_platform_accounts(
 
         let mut meta = item.provider_meta.clone();
         if let Some(ref base) = item.api_base_url {
-            meta.insert("api_base_url".to_string(), base.clone());
+            match validate_custom_api_base_url(base) {
+                Ok(norm) => {
+                    meta.insert("api_base_url".to_string(), norm);
+                }
+                Err(msg) => {
+                    failed += 1;
+                    results.push(json!({
+                        "lineNumber": item.line_number,
+                        "ok": false,
+                        "email": item.email,
+                        "message": msg,
+                    }));
+                    continue;
+                }
+            }
         }
 
         let mut email = item.email.clone();
@@ -1351,7 +1393,12 @@ pub async fn api_update_platform_account(
         if trimmed.is_empty() {
             acct.provider_meta.remove("api_base_url");
         } else {
-            acct.provider_meta.insert("api_base_url".to_string(), trimmed.to_string());
+            match validate_custom_api_base_url(trimmed) {
+                Ok(norm) => {
+                    acct.provider_meta.insert("api_base_url".to_string(), norm);
+                }
+                Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+            }
         }
     }
     if let Some(model) = req.model_override {
@@ -1360,6 +1407,24 @@ pub async fn api_update_platform_account(
             acct.provider_meta.remove("model_override");
         } else {
             acct.provider_meta.insert("model_override".to_string(), trimmed.to_string());
+        }
+    }
+    if platform == PLATFORM_CLAUDE {
+        if let Some(auth_env) = req.claude_auth_env {
+            let trimmed = auth_env.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ANTHROPIC_API_KEY") {
+                acct.provider_meta.remove("claude_auth_env");
+            } else if trimmed.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN") {
+                acct.provider_meta.insert(
+                    "claude_auth_env".to_string(),
+                    "ANTHROPIC_AUTH_TOKEN".to_string(),
+                );
+            } else {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    "无效的 Claude 鉴权变量名，仅支持 ANTHROPIC_API_KEY 或 ANTHROPIC_AUTH_TOKEN",
+                );
+            }
         }
     }
 
@@ -1846,12 +1911,136 @@ pub async fn api_refresh_platform_account(
         a.clone()
     };
     if acct_snap.auth_mode.eq_ignore_ascii_case("api_key") {
-        let pool = {
-            let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
-            coord.build_platform_pool_summary(&d, platform)
+        let seat_id = platform_primary_seat_id(platform);
+        let (landing, relay, iso) =
+            match resolve_route_for_seat(&coord, seat_id, acct_snap.bound_node_id.as_deref()) {
+                Ok(r) => r,
+                Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+            };
+        let key_opt = acct_snap
+            .api_key_secret()
+            .or_else(|| acct_snap.extra_secret_field("windsurf_api_key"))
+            .or_else(|| acct_snap.access_token.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(api_key) = key_opt else {
+            mark_account_status_err(&coord, &id, "revoked", "缺少有效的 API Key 密钥");
+            return err_json(StatusCode::BAD_REQUEST, "该档案缺少有效 API Key 密钥");
         };
-        let dto = pool.accounts.into_iter().find(|a| a.id == id).unwrap_or_default();
-        return ok_json(json!({ "ok": true, "nodeName": "API Key 档案", "account": dto }));
+
+        // Windsurf API Key 档案复用 GetPlanStatus 经由自定义中转/官方端点真实探测套餐与配额
+        if platform == PLATFORM_WINDSURF {
+            let srv = acct_snap
+                .provider_meta
+                .get("api_base_url")
+                .or_else(|| acct_snap.provider_meta.get("api_server_url"))
+                .map(String::as_str);
+            return match fetch_windsurf_plan_and_quota(
+                &coord.connector,
+                relay.as_ref(),
+                &landing,
+                &iso,
+                &api_key,
+                srv,
+            )
+            .await
+            {
+                Ok((em_opt, name_opt, snap)) => {
+                    let dto = {
+                        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(a) = d.accounts.iter_mut().find(|a| a.id == id) {
+                            a.status = "valid".to_string();
+                            a.last_error = None;
+                            if let Some(em) = em_opt.filter(|s| !s.trim().is_empty()) {
+                                if a.email.starts_with("Windsurf API Key") {
+                                    a.email = em;
+                                }
+                            }
+                            if let Some(nm) = name_opt.filter(|s| !s.trim().is_empty()) {
+                                a.display_name = Some(nm);
+                            }
+                            if snap.plan_tier.is_some() {
+                                a.plan_tier = snap.plan_tier.clone();
+                            }
+                            a.quota = Some(snap);
+                            a.last_refreshed_at = Some(Local::now().fixed_offset());
+                        }
+                        let _ = coord.store.save(&d);
+                        let pool = coord.build_platform_pool_summary(&d, platform);
+                        pool.accounts.into_iter().find(|a| a.id == id).unwrap_or_default()
+                    };
+                    coord.bump_revision();
+                    ok_json(json!({
+                        "ok": true,
+                        "nodeName": landing.name,
+                        "message": "Windsurf API Key 检活与配额刷新成功",
+                        "account": dto
+                    }))
+                }
+                Err(OAuthError::Revoked(msg)) => {
+                    mark_account_status_err(&coord, &id, "revoked", &msg);
+                    err_json(StatusCode::UNAUTHORIZED, msg)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    mark_account_status_err(&coord, &id, "valid", &msg);
+                    err_json(StatusCode::BAD_GATEWAY, msg)
+                }
+            };
+        }
+
+        // 其他全平台 API Key / 自定义中转档案：发起真实轻量 /models 鉴权连通性探针
+        match probe_api_key_endpoint(
+            &coord.connector,
+            relay.as_ref(),
+            &landing,
+            &iso,
+            platform,
+            &api_key,
+            &acct_snap.provider_meta,
+        )
+        .await
+        {
+            Ok(outcome) if outcome.revoked => {
+                mark_account_status_err(&coord, &id, "revoked", &outcome.detail);
+                return err_json(StatusCode::UNAUTHORIZED, outcome.detail);
+            }
+            Ok(outcome) => {
+                let dto = {
+                    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(a) = d.accounts.iter_mut().find(|a| a.id == id) {
+                        a.status = "valid".to_string();
+                        a.last_error = None;
+                        a.last_refreshed_at = Some(Local::now().fixed_offset());
+                    }
+                    let _ = coord.store.save(&d);
+                    let pool = coord.build_platform_pool_summary(&d, platform);
+                    pool.accounts.into_iter().find(|a| a.id == id).unwrap_or_default()
+                };
+                coord.bump_revision();
+                return ok_json(json!({
+                    "ok": true,
+                    "nodeName": landing.name,
+                    "latencyMs": outcome.latency_ms,
+                    "modelCount": outcome.model_count,
+                    "message": outcome.detail,
+                    "account": dto
+                }));
+            }
+            Err(OAuthError::RateLimited(msg)) => {
+                return err_json(StatusCode::TOO_MANY_REQUESTS, msg);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let keep_st = if acct_snap.status.eq_ignore_ascii_case("revoked") {
+                    "revoked"
+                } else {
+                    "valid"
+                };
+                mark_account_status_err(&coord, &id, keep_st, &msg);
+                return err_json(StatusCode::BAD_GATEWAY, msg);
+            }
+        }
     }
 
     // 1. 刷新前先做磁盘-保险库比新吸收，若本机 CLI 已自行轮换出更新的 RT，立即吸收避免旧 RT 撞废
@@ -2405,7 +2594,11 @@ pub async fn api_switch_platform_account(
                         &k,
                         &target_acct.email,
                         target_acct.display_name.as_deref(),
-                        target_acct.provider_meta.get("api_server_url").map(String::as_str),
+                        target_acct
+                            .provider_meta
+                            .get("api_base_url")
+                            .or_else(|| target_acct.provider_meta.get("api_server_url"))
+                            .map(String::as_str),
                         coord.custom_user_home.as_deref(),
                     ),
                     Err(e) => Err(e),
@@ -2562,7 +2755,37 @@ pub async fn api_switch_platform_account(
             } else {
                 None
             };
-            let cli_env = build_cli_profile_env_vars(platform, &target_acct);
+            let cli_env = build_cli_profile_env_vars(platform, &target_acct).or_else(|| {
+                if !target_acct.auth_mode.eq_ignore_ascii_case("api_key") {
+                    return None;
+                }
+                let base_url = target_acct
+                    .provider_meta
+                    .get("api_base_url")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                if platform == PLATFORM_CODEX {
+                    let mut m = BTreeMap::new();
+                    m.insert("OPENAI_BASE_URL".to_string(), base_url.to_string());
+                    Some((m, format!("已挂载 Codex 自定义中转端点 -> {base_url}")))
+                } else if platform == PLATFORM_GEMINI_CLI {
+                    let mut m = BTreeMap::new();
+                    m.insert("GOOGLE_GEMINI_BASE_URL".to_string(), base_url.to_string());
+                    if let Some(model) = target_acct
+                        .provider_meta
+                        .get("model_override")
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        m.insert("GEMINI_MODEL".to_string(), model.to_string());
+                    }
+                    Some((m, format!("已挂载 Gemini CLI 自定义中转端点 -> {base_url}")))
+                } else {
+                    None
+                }
+            });
             let (ok, msg) = coord.takeover_service.launch_with_proxy_and_env(
                 seat,
                 isolated_profile_path.as_deref(),

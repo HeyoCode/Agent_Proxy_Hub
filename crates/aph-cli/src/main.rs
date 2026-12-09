@@ -239,16 +239,29 @@ async fn dispatch<W1: Write, W2: Write>(
             if pos.len() < 3 {
                 let _ = writeln!(
                     stderr,
-                    "用法: aph bind <seatId> <nodeId> [--fallback <nodeId>] [--relay <nodeId>] [--json]"
+                    "用法: aph bind <seatId> <nodeId> [--fallback <nodeId|none>] [--relay <nodeId|none>] [--json]"
                 );
                 return Ok(2);
             }
             let mut payload = json!({ "boundNodeId": pos[2] });
             if let Some(fb) = fallback_id {
-                payload["fallbackNodeId"] = json!(fb);
+                let norm = if fb.eq_ignore_ascii_case("none") || fb.eq_ignore_ascii_case("clear") {
+                    String::new()
+                } else {
+                    fb
+                };
+                payload["fallbackNodeId"] = json!(norm);
             }
+            let mut relay_hint = String::new();
             if let Some(rl) = relay_id {
-                payload["relayNodeId"] = json!(rl);
+                let norm = if rl.eq_ignore_ascii_case("none") || rl.eq_ignore_ascii_case("clear") {
+                    relay_hint = "（已清空前置中转）".to_string();
+                    String::new()
+                } else {
+                    relay_hint = format!("（前置中转: {rl}）");
+                    rl
+                };
+                payload["relayNodeId"] = json!(norm);
             }
             let resp = http
                 .put(format!("{base_url}/api/seats/{}", encode_segment(&pos[1])))
@@ -264,7 +277,7 @@ async fn dispatch<W1: Write, W2: Write>(
             if json_mode {
                 let _ = writeln!(stdout, "{}", format_json(&body));
             } else {
-                let _ = writeln!(stdout, "已更新 {} -> {}", pos[1], pos[2]);
+                let _ = writeln!(stdout, "已更新 {} -> {}{relay_hint}", pos[1], pos[2]);
             }
             Ok(0)
         }

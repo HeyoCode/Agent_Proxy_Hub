@@ -2,6 +2,24 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.8.2] - 2026-12-09
+
+### ✨ 网络前置中转全链路修复与 `sing-box detour` 原生双跳
+- **升级完整双跳协议矩阵（原生 `sing-box detour` 支持 L2 → L2）**：
+  - 彻底打破原「落地为 L2（VLESS / VMess / Hysteria2 / TUIC / WireGuard 等）时第一跳只能选 L1 节点」的限制：当第一跳与第二跳任意一方需要 `sing-box` 引擎时，统一编译为单实例原生 `detour` 双跳拓扑（仅在第一跳为 `WireGuard` 时保留明确协议约束），并支持多个席位共享同一第一跳节点且互不冲突。
+  - 修复双跳全链路状态与防漏边界：移除第一跳或第二跳为禁用节点时的静默直连/单跳降级（严格 Fail-Close）；节点删除、订阅清理与节点禁用时自动解除/保护中转绑定并精准防漂移锁保活；实时探活、纯净度检测、国家锁定、省流分流及多开副席位全面按完整双跳链路执行。
+  - 修复省流分流（`devSplit`）在 Copilot 等共享主域场景下的分流死锁，以及右侧检视器与多开实例面板的前置中转配置回显、禁用告警与快捷清理交互。
+- **自定义 API 中转（Codex / Gemini / Claude / Phase 4 CLI）落盘闭环与实时检活**：
+  - 补齐多平台 API Key / 自定义中转站点的配置文件原子落盘与切换回写、URL 规范化与环回安全校验，并接入真实中转连通性/鉴权实时探测，彻底消除“仅存不生效”或“假在线”盲区。
+
+### 🧹 构建产物切换 `web/dist` 与下线旧 `.NET 10` 遗留目录
+- **前端构建路径统一至 `web/dist`**：
+  - 将 `web/vite.config.ts`、`src-tauri/tauri.conf.json`、`crates/aph-host` 静态资源祖先目录探测及 Windows / macOS Rust 打包脚本的构建源统一迁至 `web/dist`（安装包内运行目录仍保持 `wwwroot` 兼容覆盖升级）。
+- **彻底移除已退役的旧 `.NET 10 (v0.8.9)` 源码与工作流**：
+  - 删除根目录 `src/`、`tests/`、`AgentProxyHub.sln`、`macos/` 旧 Swift 宿主、旧打包脚本及 `.github/workflows/release.yml`（防止未来版本标签误触发旧 `.NET` CI），保留 `AgentProxyHub.rust.iss` 对旧版安装目录覆盖升级的清理兼容与全套跨版本密文兼容测试。
+
+---
+
 ## [v2.8.1] - 2026-12-09
 
 ### ✨ 优化账号配额满额状态展示与本地实时倒计时

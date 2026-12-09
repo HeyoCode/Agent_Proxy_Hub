@@ -304,26 +304,48 @@ impl RunningHubServer {
     }
 }
 
-/// 解析前端静态资源目录 `wwwroot`
+/// 解析前端静态资源目录（发布态优先读取同级 `wwwroot`，开发态沿祖先目录查找 `web/dist`）
 pub fn resolve_wwwroot(custom: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = custom {
         if p.is_dir() {
             return Some(p.to_path_buf());
         }
     }
-    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("wwwroot"));
-            candidates.push(dir.join("..").join("..").join("src").join("AgentProxyHub.Host").join("wwwroot"));
-            candidates.push(dir.join("..").join("..").join("..").join("src").join("AgentProxyHub.Host").join("wwwroot"));
+            let bundled = dir.join("wwwroot");
+            if bundled.is_dir() {
+                return Some(bundled);
+            }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("wwwroot"));
-        candidates.push(cwd.join("src").join("AgentProxyHub.Host").join("wwwroot"));
+        let local = cwd.join("wwwroot");
+        if local.is_dir() {
+            return Some(local);
+        }
     }
-    candidates.into_iter().find(|p| p.is_dir())
+    // 开发态：兼容 target/debug、target/release、target/<triple>/release、
+    // target/debug/build/<crate>/<hash>/out 以及从子 crate 目录启动的多种布局
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for anc in dir.ancestors().take(8) {
+                let candidate = anc.join("web").join("dist");
+                if candidate.join("index.html").is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors().take(5) {
+            let candidate = anc.join("web").join("dist");
+            if candidate.join("index.html").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// 启动嵌入式或独立 Axum 控制面（同时拉起全部后台守护循环）
@@ -868,6 +890,9 @@ async fn api_delete_node(
         if inst.bound_node_id == id {
             inst.bound_node_id = inst_fallback.clone();
         }
+        if inst.relay_node_id.as_deref() == Some(id.as_str()) {
+            inst.relay_node_id = None;
+        }
     }
     for acct in &mut d.accounts {
         if acct.bound_node_id.as_deref() == Some(id.as_str()) {
@@ -987,12 +1012,18 @@ async fn api_node_purity(
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ForceQuery>,
 ) -> ApiResult {
-    let (mut target, iso) = {
+    let (mut target, iso, linked_relay) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         let Some(n) = d.nodes.iter().find(|n| n.id == id).cloned() else {
             return err_json(StatusCode::NOT_FOUND, "未找到节点");
         };
-        (n, d.isolation.clone())
+        let relay = d
+            .seats
+            .iter()
+            .find(|s| s.bound_node_id.as_deref() == Some(id.as_str()) && s.relay_node_id.is_some())
+            .and_then(|s| s.relay_node_id.as_deref())
+            .and_then(|rid| d.nodes.iter().find(|x| x.id == rid && x.enabled).cloned());
+        (n, d.isolation.clone(), relay)
     };
     if target.protocol == ProxyProtocol::DIRECT_PHYSICAL || target.is_info_entry() {
         return ok_json(target.to_redacted_copy());
@@ -1007,6 +1038,7 @@ async fn api_node_purity(
     }
 
     if !NodePurityAnalyzer::is_valid_public_exit_ip(Some(&target.exit_ip)) {
+        let mut got_ip = false;
         if let Ok(probed) = tokio::time::timeout(
             Duration::from_secs(8),
             coord.health_checker.probe_exit_ip_via_node(&target, &iso),
@@ -1019,13 +1051,32 @@ async fn api_node_purity(
                 if probed.elapsed_ms > 0 && target.latency_ms.is_none() {
                     target.latency_ms = Some(probed.elapsed_ms);
                 }
-            } else {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    coord.health_checker.verify_node(&mut target, &iso),
-                )
-                .await;
+                got_ip = true;
             }
+        }
+        if !got_ip {
+            if let Some(ref rn) = linked_relay {
+                // 需前置中转的家宽落地节点：单跳直连不通时改走前置中转补采出口 IP，绝不误标 offline
+                if let Ok(probed) = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    coord.health_checker.probe_exit_ip_via_chain(rn, &target, &iso),
+                )
+                .await
+                {
+                    if probed.ok && NodePurityAnalyzer::is_valid_public_exit_ip(probed.ip.as_deref()) {
+                        target.exit_ip = probed.ip.unwrap_or(target.exit_ip);
+                        target.status = "online".to_string();
+                        got_ip = true;
+                    }
+                }
+            }
+        }
+        if !got_ip && linked_relay.is_none() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(8),
+                coord.health_checker.verify_node(&mut target, &iso),
+            )
+            .await;
         }
     }
 
@@ -1056,8 +1107,16 @@ async fn api_purity_all(
     Query(q): Query<ForceQuery>,
 ) -> ApiResult {
     let force = q.force == Some(true);
-    let (targets, skipped_offline, iso) = {
+    let (targets, skipped_offline, iso, relay_by_landing) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut relay_map: HashMap<String, ProxyNode> = HashMap::new();
+        for s in &d.seats {
+            if let (Some(bid), Some(rid)) = (s.bound_node_id.as_deref(), s.relay_node_id.as_deref()) {
+                if let Some(rn) = d.nodes.iter().find(|n| n.id == rid && n.enabled) {
+                    relay_map.entry(bid.to_string()).or_insert_with(|| rn.clone());
+                }
+            }
+        }
         let eligible: Vec<_> = d
             .nodes
             .iter()
@@ -1068,7 +1127,8 @@ async fn api_purity_all(
             .iter()
             .filter(|n| {
                 (NodePurityAnalyzer::is_valid_public_exit_ip(Some(&n.exit_ip))
-                    || n.status.eq_ignore_ascii_case("online"))
+                    || n.status.eq_ignore_ascii_case("online")
+                    || relay_map.contains_key(&n.id))
                     && (force
                         || n.purity
                             .as_ref()
@@ -1081,9 +1141,10 @@ async fn api_purity_all(
             .filter(|n| {
                 !NodePurityAnalyzer::is_valid_public_exit_ip(Some(&n.exit_ip))
                     && !n.status.eq_ignore_ascii_case("online")
+                    && !relay_map.contains_key(&n.id)
             })
             .count();
-        (targets, skipped, d.isolation.clone())
+        (targets, skipped, d.isolation.clone(), relay_map)
     };
 
     let total_candidates = targets.len();
@@ -1099,28 +1160,52 @@ async fn api_purity_all(
             let iso_c = iso.clone();
             let an = Arc::clone(&analyzed);
             let sk = Arc::clone(&skipped_no_exit_ip);
+            let linked_relay = relay_by_landing.get(&n.id).cloned();
             set.spawn(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
                 if !NodePurityAnalyzer::is_valid_public_exit_ip(Some(&n.exit_ip)) {
-                    match tokio::time::timeout(
+                    let mut probed_ip = None;
+                    if let Ok(probed) = tokio::time::timeout(
                         Duration::from_secs(7),
                         c.health_checker.probe_exit_ip_via_node(&n, &iso_c),
                     )
                     .await
                     {
-                        Ok(probed)
-                            if probed.ok
-                                && NodePurityAnalyzer::is_valid_public_exit_ip(probed.ip.as_deref()) =>
+                        if probed.ok
+                            && NodePurityAnalyzer::is_valid_public_exit_ip(probed.ip.as_deref())
                         {
-                            n.exit_ip = probed.ip.unwrap();
+                            probed_ip = probed.ip;
+                        }
+                    }
+                    if probed_ip.is_none() {
+                        if let Some(ref rn) = linked_relay {
+                            if let Ok(probed) = tokio::time::timeout(
+                                Duration::from_secs(11),
+                                c.health_checker.probe_exit_ip_via_chain(rn, &n, &iso_c),
+                            )
+                            .await
+                            {
+                                if probed.ok
+                                    && NodePurityAnalyzer::is_valid_public_exit_ip(
+                                        probed.ip.as_deref(),
+                                    )
+                                {
+                                    probed_ip = probed.ip;
+                                }
+                            }
+                        }
+                    }
+                    match probed_ip {
+                        Some(ip) => {
+                            n.exit_ip = ip;
                             let mut d = c.doc.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(orig) = d.nodes.iter_mut().find(|x| x.id == n.id) {
                                 orig.exit_ip = n.exit_ip.clone();
                             }
                         }
-                        _ => {
+                        None => {
                             sk.fetch_add(1, Ordering::SeqCst);
                             return;
                         }
@@ -1357,6 +1442,81 @@ async fn api_update_seat(
         }
     }
 
+    let seat_before = d.seats[seat_idx].clone();
+    let eff_enabled = req.enabled.unwrap_or(seat_before.enabled);
+    let eff_bound_id = req
+        .bound_node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| seat_before.bound_node_id.clone());
+    let mut eff_relay_id = match req.relay_node_id.as_deref() {
+        Some(raw) => {
+            let t = raw.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        None => seat_before.relay_node_id.clone(),
+    };
+    let explicit_relay_set = req
+        .relay_node_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    // 若本次显式指定了前置中转，先确认节点存在
+    if explicit_relay_set {
+        let rid = eff_relay_id.as_deref().unwrap_or("");
+        if !d.nodes.iter().any(|n| n.id == rid) {
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                "指定的前置中转节点不存在，请刷新节点列表后重试。",
+            );
+        }
+    }
+
+    let eff_bound_node = eff_bound_id
+        .as_deref()
+        .and_then(|bid| d.nodes.iter().find(|n| n.id == bid))
+        .cloned();
+    let mut auto_cleared_relay_reason: Option<String> = None;
+
+    if let Some(ref rid) = eff_relay_id.clone() {
+        if let (Some(relay_cand), Some(bound_cand)) = (
+            d.nodes.iter().find(|n| n.id == *rid),
+            eff_bound_node.as_ref(),
+        ) {
+            if let Err(compat_err) = ProxyNode::validate_chain_pair(relay_cand, bound_cand) {
+                if !explicit_relay_set && req.bound_node_id.is_some() {
+                    // 仅切换主线导致与原有前置中转冲突（如切回物理直出/切到中转自身/协议不兼容）：自动解绑旧中转避免 400 卡死切换
+                    eff_relay_id = None;
+                    auto_cleared_relay_reason = Some(compat_err);
+                } else {
+                    return err_json(StatusCode::BAD_REQUEST, compat_err);
+                }
+            }
+        }
+    }
+
+    // 若启用态下最终拓扑需要 sing-box 扩展内核，先检查内核是否已安装，避免返回假 200
+    let needs_sidecar = eff_enabled
+        && (eff_bound_node
+            .as_ref()
+            .is_some_and(|b| b.requires_sidecar_engine())
+            || eff_relay_id
+                .as_deref()
+                .and_then(|rid| d.nodes.iter().find(|n| n.id == rid))
+                .is_some_and(|r| r.requires_sidecar_engine()));
+    if needs_sidecar && !coord.is_verify_only && !coord.sidecar.get_status().installed {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "当前线路组合需要 sing-box 扩展内核（VLESS / Hysteria2 / TUIC / WireGuard 或原生双跳），请先在「网卡隔离」页一键安装后再启用。",
+        );
+    }
+
     // 必须在改写 local_port 之前检测当前接管态
     let was_taken_over_before_port_change = port_changed
         && !coord.is_verify_only
@@ -1366,6 +1526,12 @@ async fn api_update_seat(
         d.nodes
             .iter()
             .find(|n| &n.id == bid)
+            .map(|n| n.config_snapshot_hash())
+    });
+    let relay_snapshot_hash = eff_relay_id.as_ref().and_then(|rid| {
+        d.nodes
+            .iter()
+            .find(|n| &n.id == rid)
             .map(|n| n.config_snapshot_hash())
     });
     let ack_snapshot_hash = if req.acknowledge_drift == Some(true) {
@@ -1383,12 +1549,20 @@ async fn api_update_seat(
         seat.enabled = en;
     }
     if let Some(bid) = req.bound_node_id.clone() {
-        seat.bound_node_id = Some(bid);
+        seat.bound_node_id = Some(bid.clone());
         seat.bound_node_snapshot_hash = bound_snapshot_hash;
         seat.has_node_drift = false;
+        // 切换主线后自动清理与新主线同 ID 的备用/省流冗余指向
+        if seat.fallback_node_id.as_deref() == Some(bid.as_str()) {
+            seat.fallback_node_id = None;
+        }
+        if seat.dev_split_node_id.as_deref() == Some(bid.as_str()) {
+            seat.dev_split_node_id = None;
+        }
     }
-    if let Some(rid) = req.relay_node_id.clone() {
-        seat.relay_node_id = if rid.trim().is_empty() { None } else { Some(rid) };
+    if req.relay_node_id.is_some() || auto_cleared_relay_reason.is_some() {
+        seat.relay_node_id = eff_relay_id.clone();
+        seat.relay_node_snapshot_hash = relay_snapshot_hash.clone();
     }
     if let Some(fid) = req.fallback_node_id.clone() {
         seat.fallback_node_id = if fid.trim().is_empty() { None } else { Some(fid) };
@@ -1419,6 +1593,7 @@ async fn api_update_seat(
     }
     if req.acknowledge_drift == Some(true) {
         seat.bound_node_snapshot_hash = ack_snapshot_hash;
+        seat.relay_node_snapshot_hash = relay_snapshot_hash;
         seat.has_node_drift = false;
     }
     if let Some(h) = req.is_hidden {
@@ -1432,23 +1607,39 @@ async fn api_update_seat(
     }
 
     let updated_seat = seat.clone();
-    coord.takeover_service.invalidate_cache();
-    let _ = coord.store.save(&d);
-    coord.bump_revision();
-
     if !coord.is_verify_only {
         let eff = build_effective_seats(&d);
-        coord.proxy_server.update_topology(&eff, &d.nodes, &d.isolation);
+        if let Err(engine_err) = coord
+            .proxy_server
+            .update_topology_checked(&eff, &d.nodes, &d.isolation)
+        {
+            // 若常驻 sing-box 配置预校验或启动失败，回滚本次席位状态并把真实错误透传给前端
+            d.seats[seat_idx] = seat_before;
+            let rollback_eff = build_effective_seats(&d);
+            coord
+                .proxy_server
+                .update_topology(&rollback_eff, &d.nodes, &d.isolation);
+            HubEventLogger::default_logger().error("ENGINE", &engine_err);
+            return err_json(
+                StatusCode::BAD_REQUEST,
+                format!("扩展内核同步失败（已保持原配置未变更）：{engine_err}"),
+            );
+        }
         if was_taken_over_before_port_change {
             let _ = coord.takeover_service.set_takeover(&updated_seat, true);
         }
     }
+
+    coord.takeover_service.invalidate_cache();
+    let _ = coord.store.save(&d);
+    coord.bump_revision();
 
     if req.enabled.is_some()
         || req.bound_node_id.is_some()
         || req.fallback_node_id.is_some()
         || req.dev_split_node_id.is_some()
         || req.relay_node_id.is_some()
+        || auto_cleared_relay_reason.is_some()
     {
         let bound_name = updated_seat
             .bound_node_id
@@ -1456,10 +1647,23 @@ async fn api_update_seat(
             .and_then(|bid| d.nodes.iter().find(|n| n.id == bid))
             .map(|n| n.name.as_str())
             .unwrap_or("未绑定");
+        let relay_name = updated_seat
+            .relay_node_id
+            .as_deref()
+            .and_then(|rid| d.nodes.iter().find(|n| n.id == rid))
+            .map(|n| n.name.as_str());
+        let route_desc = match relay_name {
+            Some(rn) => format!("{rn} → {bound_name}"),
+            None => bound_name.to_string(),
+        };
+        let extra_note = auto_cleared_relay_reason
+            .as_deref()
+            .map(|r| format!("（已自动解绑冲突前置中转：{r}）"))
+            .unwrap_or_default();
         HubEventLogger::default_logger().info(
             "PROXY",
             format!(
-                "更新席位「{}」(:{})：状态={} · 主线={bound_name}",
+                "更新席位「{}」(:{})：状态={} · 链路={route_desc}{extra_note}",
                 updated_seat.name,
                 updated_seat.local_port,
                 if updated_seat.enabled { "启用" } else { "暂停" }
@@ -1667,14 +1871,8 @@ async fn api_seat_verify_tunnel(
     };
 
     if coord.is_verify_only || !seat.enabled {
-        if let Some(ref mut bn) = bound_node {
-            if bn.protocol != ProxyProtocol::DIRECT_PHYSICAL {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(8),
-                    coord.health_checker.verify_node(bn, &iso),
-                )
-                .await;
-            } else {
+        let used_chain = if let Some(ref mut bn) = bound_node {
+            if bn.protocol == ProxyProtocol::DIRECT_PHYSICAL {
                 bn.status = "online".to_string();
                 bn.latency_ms = Some(1);
                 bn.exit_ip = coord
@@ -1683,7 +1881,26 @@ async fn api_seat_verify_tunnel(
                     .and_then(|a| a.ipv4_address)
                     .unwrap_or_else(|| "物理网卡直出".to_string());
                 bn.last_checked_at = Some(utc_now_fixed());
+                false
+            } else if let Some(ref rn) = relay_node {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(14),
+                    coord.health_checker.verify_node_via_chain(rn, bn, &iso),
+                )
+                .await;
+                true
+            } else {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    coord.health_checker.verify_node(bn, &iso),
+                )
+                .await;
+                false
             }
+        } else {
+            false
+        };
+        if let Some(ref bn) = bound_node {
             let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(orig) = d.nodes.iter_mut().find(|n| n.id == bn.id) {
                 orig.status = bn.status.clone();
@@ -1705,9 +1922,10 @@ async fn api_seat_verify_tunnel(
             .as_ref()
             .map(|b| b.exit_ip.clone())
             .unwrap_or_else(|| "—".to_string());
+        let hop_tag = if used_chain { "双跳链式" } else { "直连" };
         HubEventLogger::default_logger().info(
             "VERIFY",
-            format!("席位「{}」({mode_tag}) 直连验真完成：{exit_ip}", seat.name),
+            format!("席位「{}」({mode_tag}) {hop_tag}验真完成：{exit_ip}", seat.name),
         );
         return ok_json(TunnelVerificationResult {
             ok: bound_node.as_ref().is_some_and(|b| b.status == "online"),
@@ -1716,12 +1934,12 @@ async fn api_seat_verify_tunnel(
             exit_ip,
             latency_ms: bound_node.as_ref().and_then(|b| b.latency_ms),
             node: bound_node.as_ref().map(|b| b.to_redacted_copy()),
-            message: format!("{mode_tag}已完成绑定线路直连验真（未修改席位启停状态）"),
+            message: format!("{mode_tag}已完成绑定线路{hop_tag}验真（未修改席位启停状态）"),
             ..TunnelVerificationResult::default()
         });
     }
 
-    let timeout_secs = if relay_node.is_some() { 12 } else { 9 };
+    let timeout_secs = if relay_node.is_some() { 17 } else { 9 };
     let mut res = tokio::time::timeout(
         Duration::from_secs(timeout_secs),
         coord.health_checker.verify_via_local_seat(
@@ -1803,13 +2021,18 @@ async fn api_seat_risk_check(
         )
     };
 
-    // 1. 实测经该席位独立代理端口的出口 Trace、AI 端点 CF 盾及递归 DNS 出口
+    // 1. 实测经该席位独立代理端口的出口 Trace、AI 端点 CF 盾及递归 DNS 出口（双跳自动放宽超时预算）
+    let has_relay = seat
+        .relay_node_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|rid| !rid.is_empty() && Some(rid) != seat.bound_node_id.as_deref());
     let probe = if seat.enabled && !coord.is_verify_only && seat.local_port > 0 {
         let actual_port = coord
             .proxy_server
             .get_bound_port(&seat.id)
             .unwrap_or(seat.local_port);
-        aph_net::NodeHealthChecker::probe_seat_dns_and_ai_audit(actual_port as u16).await
+        aph_net::NodeHealthChecker::probe_seat_dns_and_ai_audit(actual_port as u16, has_relay).await
     } else {
         aph_net::SeatAuditProbeReport::default()
     };
@@ -2277,13 +2500,23 @@ async fn api_seat_restart(
     } else if let Some(ref bn) = bound_node {
         if bn.protocol != ProxyProtocol::DIRECT_PHYSICAL && bn.status.eq_ignore_ascii_case("offline")
         {
-            let ok_probe = tokio::time::timeout(
-                Duration::from_secs(5),
-                coord.health_checker.probe_exit_ip_via_node(bn, &iso),
-            )
-            .await
-            .map(|r| r.ok)
-            .unwrap_or(false);
+            let ok_probe = if let Some(ref rn) = relay_node {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    coord.health_checker.probe_exit_ip_via_chain(rn, bn, &iso),
+                )
+                .await
+                .map(|r| r.ok)
+                .unwrap_or(false)
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    coord.health_checker.probe_exit_ip_via_node(bn, &iso),
+                )
+                .await
+                .map(|r| r.ok)
+                .unwrap_or(false)
+            };
             if !ok_probe {
                 return ok_json(json!({
                     "ok": false,

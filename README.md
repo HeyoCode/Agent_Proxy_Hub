@@ -386,7 +386,7 @@ Agent_Proxy_Hub/
 ### 从源码编译、测试与运行
 
 ```powershell
-# 1. 构建前端静态资源（输出至 src/AgentProxyHub.Host/wwwroot）
+# 1. 构建前端静态资源（输出至 web/dist）
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
 

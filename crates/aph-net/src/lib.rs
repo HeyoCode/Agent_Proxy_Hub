@@ -25,17 +25,23 @@ pub use health::{
     SilentPatrolSummary,
 };
 pub use importer::{looks_like_clash_yaml, ProxyNodeImporter, SubscriptionFetchResult};
-pub use mixed_proxy::{is_dev_split_eligible_domain, rewrite_http_proxy_header, MixedProxyServer};
+pub use mixed_proxy::{
+    is_dev_split_eligible_domain, is_dev_split_eligible_for_seat, node_matches_expected_country,
+    rewrite_http_proxy_header, MixedProxyServer,
+};
 pub use nic::PhysicalNicManager;
 pub use purity::{
     compute_timezone_mismatch_hint, is_private_or_loopback, NodePurityAnalyzer, PurityRawSignals,
 };
 pub use sidecar::{
-    build_bridge_config_json, extract_from_tar_gz_safe, extract_from_zip_safe,
-    is_loopback_port_available, is_modern_singbox_version, is_trusted_singbox_download_url,
-    SingBoxSidecarManager, BRIDGE_PORT_BASE,
+    build_bridge_config_json, build_bridge_config_json_with_chains, chain_bridge_key,
+    extract_from_tar_gz_safe, extract_from_zip_safe, is_loopback_port_available,
+    is_modern_singbox_version, is_trusted_singbox_download_url, SidecarChainSpec,
+    SidecarEphemeralLease, SingBoxSidecarManager, BRIDGE_PORT_BASE, EPHEMERAL_BRIDGE_PORT_BASE,
 };
 pub use sni::{is_fake_ip, is_valid_hostname, try_extract_sni};
 pub use sync_engine::{SubscriptionSyncEngine, SyncDiffResult};
 pub use traffic_parser::{ParsedTrafficHint, SubscriptionTrafficParser};
-pub use upstream::{AsyncStream, BoxedStream, UpstreamConnector};
+pub use upstream::{
+    AsyncStream, BoxedStream, UpstreamConnector, LANDING_HOP_ERR_PREFIX, RELAY_HOP_ERR_PREFIX,
+};

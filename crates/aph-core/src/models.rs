@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.8.1";
+    pub const VERSION: &'static str = "2.8.2";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -285,6 +285,65 @@ impl ProxyNode {
         } else {
             "native"
         }
+    }
+
+    /// 是否为底层纯 UDP / QUIC 传输的 L2 协议（无法穿透纯 TCP 的 HTTP/HTTPS/SOCKS4 前置中转）
+    pub fn is_udp_only_l2(&self) -> bool {
+        matches!(
+            self.protocol,
+            ProxyProtocol::HYSTERIA2 | ProxyProtocol::TUIC | ProxyProtocol::WIREGUARD
+        )
+    }
+
+    /// 是否为仅支持 TCP 隧道转发的 L1 代理协议
+    pub fn is_tcp_only_proxy(&self) -> bool {
+        matches!(
+            self.protocol,
+            ProxyProtocol::HTTP | ProxyProtocol::HTTPS | ProxyProtocol::SOCKS4
+        )
+    }
+
+    /// 校验双跳链式组合（前置中转 -> 二级落地）的合法性与协议兼容性
+    pub fn validate_chain_pair(relay: &ProxyNode, landing: &ProxyNode) -> Result<(), String> {
+        if relay.id == landing.id {
+            return Err("前置中转不能与落地线路为同一节点".to_string());
+        }
+        if relay.protocol == ProxyProtocol::DIRECT_PHYSICAL {
+            return Err("「物理网卡直出」不能作为前置中转节点".to_string());
+        }
+        if landing.protocol == ProxyProtocol::DIRECT_PHYSICAL {
+            return Err("当前落地线路为「物理网卡直出」，不支持叠加前置中转".to_string());
+        }
+        if !relay.enabled {
+            return Err(format!("前置中转「{}」已被禁用，请先启用或更换节点", relay.name));
+        }
+        if !landing.enabled {
+            return Err(format!("落地线路「{}」已被禁用，请先启用或更换节点", landing.name));
+        }
+        if relay.allow_insecure && !relay.insecure_approved {
+            return Err(format!(
+                "前置中转「{}」跳过 TLS 证书校验尚未批准，请先批准风险",
+                relay.name
+            ));
+        }
+        if landing.allow_insecure && !landing.insecure_approved {
+            return Err(format!(
+                "落地线路「{}」跳过 TLS 证书校验尚未批准，请先批准风险",
+                landing.name
+            ));
+        }
+        if landing.is_udp_only_l2() && relay.is_tcp_only_proxy() {
+            return Err(format!(
+                "落地协议 {} 基于 UDP/QUIC 传输，前置中转不支持纯 TCP 协议 {}，请改选 VLESS / Trojan / Shadowsocks / SOCKS5 / Hysteria2 / TUIC / WireGuard",
+                landing.protocol, relay.protocol
+            ));
+        }
+        Ok(())
+    }
+
+    /// 双跳链式组合是否需要 sing-box 扩展内核参与（第一跳为 L2 或第二跳为 L2 原生 detour）
+    pub fn chain_requires_sidecar(relay: &ProxyNode, landing: &ProxyNode) -> bool {
+        relay.requires_sidecar_engine() || landing.requires_sidecar_engine()
     }
 
     pub fn is_info_entry(&self) -> bool {
@@ -599,6 +658,8 @@ pub struct AppSeat {
     #[serde(default)]
     pub bound_node_snapshot_hash: Option<String>,
     #[serde(default)]
+    pub relay_node_snapshot_hash: Option<String>,
+    #[serde(default)]
     pub has_node_drift: bool,
     #[serde(default)]
     pub sort_order: i32,
@@ -632,6 +693,7 @@ impl Default for AppSeat {
             custom_no_proxy: None,
             custom_executable_path: None,
             bound_node_snapshot_hash: None,
+            relay_node_snapshot_hash: None,
             has_node_drift: false,
             sort_order: 0,
             is_hidden: false,
@@ -669,6 +731,8 @@ pub struct ManagedAppInstance {
     pub local_port: i32,
     #[serde(default = "default_direct_phy")]
     pub bound_node_id: String,
+    #[serde(default)]
+    pub relay_node_id: Option<String>,
     #[serde(default = "default_true")]
     pub kill_switch_enabled: bool,
     #[serde(default = "default_true")]
@@ -690,6 +754,7 @@ impl Default for ManagedAppInstance {
             profile_dir: String::new(),
             local_port: 0,
             bound_node_id: default_direct_phy(),
+            relay_node_id: None,
             kill_switch_enabled: true,
             enabled: true,
             extra_args: None,
@@ -701,6 +766,20 @@ impl Default for ManagedAppInstance {
 
 impl ManagedAppInstance {
     pub fn to_virtual_seat(&self, base_seat: &AppSeat) -> AppSeat {
+        // 若分身自身未单独配置前置中转，且与主席位共用同一主线路，则自动继承主席位前置中转
+        let inherited_relay = self
+            .relay_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                if base_seat.bound_node_id.as_deref() == Some(self.bound_node_id.as_str()) {
+                    base_seat.relay_node_id.clone()
+                } else {
+                    None
+                }
+            });
         AppSeat {
             id: format!("{}:inst:{}", base_seat.id, self.id),
             glyph: base_seat.glyph.clone(),
@@ -710,7 +789,7 @@ impl ManagedAppInstance {
             process_mac: base_seat.process_mac.clone(),
             local_port: self.local_port,
             bound_node_id: Some(self.bound_node_id.clone()),
-            relay_node_id: None,
+            relay_node_id: inherited_relay,
             fallback_node_id: None,
             dev_split_node_id: base_seat.dev_split_node_id.clone(),
             enabled: self.enabled,
@@ -723,6 +802,7 @@ impl ManagedAppInstance {
             custom_no_proxy: base_seat.custom_no_proxy.clone(),
             custom_executable_path: base_seat.custom_executable_path.clone(),
             bound_node_snapshot_hash: None,
+            relay_node_snapshot_hash: None,
             has_node_drift: false,
             sort_order: 900,
             is_hidden: false,
@@ -1973,7 +2053,7 @@ impl Default for HubStateDocument {
 }
 
 impl HubStateDocument {
-    /// 收集所有被席位（主线路 / 前置中转 / 备用容灾）、多开隔离实例与纳管账号引用的节点 ID
+    /// 收集所有被席位（主线路 / 前置中转 / 备用容灾 / 省流分流）、多开隔离实例与纳管账号引用的节点 ID
     pub fn get_referenced_node_ids(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
         for seat in &self.seats {
@@ -1986,10 +2066,16 @@ impl HubStateDocument {
             if let Some(id) = seat.fallback_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
                 ids.insert(id.to_string());
             }
+            if let Some(id) = seat.dev_split_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                ids.insert(id.to_string());
+            }
         }
         for inst in &self.instances {
             if !inst.bound_node_id.trim().is_empty() {
                 ids.insert(inst.bound_node_id.clone());
+            }
+            if let Some(id) = inst.relay_node_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                ids.insert(id.to_string());
             }
         }
         for acct in &self.accounts {

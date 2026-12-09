@@ -601,6 +601,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
   const [editApiKey, setEditApiKey] = useState('');
   const [editApiBaseUrl, setEditApiBaseUrl] = useState('');
   const [editModelOverride, setEditModelOverride] = useState('');
+  const [editClaudeAuthEnv, setEditClaudeAuthEnv] = useState<'ANTHROPIC_API_KEY' | 'ANTHROPIC_AUTH_TOKEN'>('ANTHROPIC_API_KEY');
   const [editSaving, setEditSaving] = useState(false);
 
   // OAuth / Device Code 弹窗
@@ -623,6 +624,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
   const [akKey, setAkKey] = useState('');
   const [akBaseUrl, setAkBaseUrl] = useState('');
   const [akModel, setAkModel] = useState('');
+  const [akClaudeAuthEnv, setAkClaudeAuthEnv] = useState<'ANTHROPIC_API_KEY' | 'ANTHROPIC_AUTH_TOKEN'>('ANTHROPIC_API_KEY');
   const [akNodeId, setAkNodeId] = useState('');
   const [akSaving, setAkSaving] = useState(false);
 
@@ -1006,7 +1008,11 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     try {
       const res = await api.refreshPlatformAccount(activePlatform, acct.id);
       await onReload();
-      onToast(`已通过「${res.nodeName}」同步 ${maskEmail(res.account.email, privacyMode)} 状态与配额`);
+      onToast(
+        res.message
+          ? `${maskEmail(res.account.email, privacyMode)}：${res.message}`
+          : `已通过「${res.nodeName}」同步 ${maskEmail(res.account.email, privacyMode)} 状态与配额`
+      );
     } catch (err) {
       await onReload();
       onToast(err instanceof Error ? err.message : '刷新账号失败');
@@ -1027,7 +1033,6 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     try {
       for (const a of snapshot) {
         if (activePlatformRef.current !== targetPlatform) break;
-        if (a.authMode === 'api_key') continue;
         if (a.status === 'banned') {
           skippedBanned++;
           continue;
@@ -1082,6 +1087,11 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     setEditApiKey('');
     setEditApiBaseUrl(acct.providerMeta?.api_base_url ?? '');
     setEditModelOverride(acct.providerMeta?.model_override ?? '');
+    setEditClaudeAuthEnv(
+      acct.providerMeta?.claude_auth_env === 'ANTHROPIC_AUTH_TOKEN'
+        ? 'ANTHROPIC_AUTH_TOKEN'
+        : 'ANTHROPIC_API_KEY'
+    );
   }
 
   async function handleSaveEdit() {
@@ -1095,8 +1105,11 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
       if (editTarget.authMode === 'api_key' || spec.supportsApiKey) {
         if (editApiKey.trim()) payload.apiKey = editApiKey.trim();
         payload.apiBaseUrl = editApiBaseUrl.trim();
-        if (activePlatform === 'claude' || spec.group === 'cli_api') {
+        if (activePlatform === 'claude' || activePlatform === 'codex' || activePlatform === 'gemini-cli' || spec.group === 'cli_api') {
           payload.modelOverride = editModelOverride.trim();
+        }
+        if (activePlatform === 'claude') {
+          payload.claudeAuthEnv = editClaudeAuthEnv;
         }
       }
       await api.updatePlatformAccount(activePlatform, editTarget.id, payload);
@@ -1229,6 +1242,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
         apiKey: akKey.trim(),
         apiBaseUrl: akBaseUrl.trim() || undefined,
         modelOverride: akModel.trim() || undefined,
+        claudeAuthEnv: activePlatform === 'claude' ? akClaudeAuthEnv : undefined,
         boundNodeId: akNodeId || undefined
       });
       await onReload();
@@ -1237,6 +1251,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
       setAkKey('');
       setAkBaseUrl('');
       setAkModel('');
+      setAkClaudeAuthEnv('ANTHROPIC_API_KEY');
       onToast(`已加密入库 ${spec.name} API Key 档案：${maskEmail(res.account.email, privacyMode)}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : '添加 API Key 失败');
@@ -2402,20 +2417,53 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                     onChange={e => setAkBaseUrl(e.target.value)}
                   />
                 </div>
-                {(activePlatform === 'claude' || spec.group === 'cli_api') && (
+                {(activePlatform === 'claude' || activePlatform === 'codex' || activePlatform === 'gemini-cli' || spec.group === 'cli_api') && (
                   <div className="agy-field">
                     <label className="agy-field-label">
                       {activePlatform === 'claude'
                         ? '默认模型覆盖 ANTHROPIC_MODEL（可选）'
-                        : '默认模型覆盖 MODEL（可选，按需注入终端环境变量）'}
+                        : activePlatform === 'codex'
+                          ? '默认模型覆盖（可选，同步写入 ~/.codex/config.toml）'
+                          : activePlatform === 'gemini-cli'
+                            ? '默认模型覆盖 GEMINI_MODEL（可选，同步写入 .gemini/.env）'
+                            : '默认模型覆盖 MODEL（可选，按需注入终端环境变量）'}
                     </label>
                     <input
                       type="text"
                       className="nordic-input mono"
-                      placeholder={activePlatform === 'claude' ? '例如：claude-sonnet-4-5' : '例如：deepseek-reasoner / kimi-k2 / grok-4'}
+                      placeholder={
+                        activePlatform === 'claude'
+                          ? '例如：claude-sonnet-4-5'
+                          : activePlatform === 'codex'
+                            ? '例如：gpt-5.4 / o4-mini'
+                            : activePlatform === 'gemini-cli'
+                              ? '例如：gemini-2.5-pro'
+                              : '例如：deepseek-reasoner / kimi-k2 / grok-4'
+                      }
                       value={akModel}
                       onChange={e => setAkModel(e.target.value)}
                     />
+                  </div>
+                )}
+                {activePlatform === 'claude' && (
+                  <div className="agy-field">
+                    <label className="agy-field-label">中转鉴权变量模式（兼容 NewAPI / CRS 等中转）</label>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type="button"
+                        className={`btn-pill btn-xs ${akClaudeAuthEnv === 'ANTHROPIC_API_KEY' ? 'btn-primary' : 'btn-soft'}`}
+                        onClick={() => setAkClaudeAuthEnv('ANTHROPIC_API_KEY')}
+                      >
+                        ANTHROPIC_API_KEY（官方 / x-api-key）
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn-pill btn-xs ${akClaudeAuthEnv === 'ANTHROPIC_AUTH_TOKEN' ? 'btn-primary' : 'btn-soft'}`}
+                        onClick={() => setAkClaudeAuthEnv('ANTHROPIC_AUTH_TOKEN')}
+                      >
+                        ANTHROPIC_AUTH_TOKEN（Bearer 中转）
+                      </button>
+                    </div>
                   </div>
                 )}
                 <div className="agy-field">
@@ -2649,16 +2697,37 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                         onChange={e => setEditApiBaseUrl(e.target.value)}
                       />
                     </div>
-                    {(activePlatform === 'claude' || spec.group === 'cli_api') && (
+                    {(activePlatform === 'claude' || activePlatform === 'codex' || activePlatform === 'gemini-cli' || spec.group === 'cli_api') && (
                       <div className="agy-field">
                         <label className="agy-field-label">默认模型覆盖（留空清除）</label>
                         <input
                           type="text"
                           className="nordic-input mono"
-                          placeholder="例如：claude-sonnet-4-5 / deepseek-reasoner"
+                          placeholder="例如：claude-sonnet-4-5 / gpt-5.4 / gemini-2.5-pro / deepseek-reasoner"
                           value={editModelOverride}
                           onChange={e => setEditModelOverride(e.target.value)}
                         />
+                      </div>
+                    )}
+                    {activePlatform === 'claude' && (
+                      <div className="agy-field">
+                        <label className="agy-field-label">中转鉴权变量模式</label>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button
+                            type="button"
+                            className={`btn-pill btn-xs ${editClaudeAuthEnv === 'ANTHROPIC_API_KEY' ? 'btn-primary' : 'btn-soft'}`}
+                            onClick={() => setEditClaudeAuthEnv('ANTHROPIC_API_KEY')}
+                          >
+                            ANTHROPIC_API_KEY（标准）
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn-pill btn-xs ${editClaudeAuthEnv === 'ANTHROPIC_AUTH_TOKEN' ? 'btn-primary' : 'btn-soft'}`}
+                            onClick={() => setEditClaudeAuthEnv('ANTHROPIC_AUTH_TOKEN')}
+                          >
+                            ANTHROPIC_AUTH_TOKEN（Bearer 中转）
+                          </button>
+                        </div>
                       </div>
                     )}
                   </>

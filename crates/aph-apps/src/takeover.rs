@@ -709,7 +709,25 @@ impl AppProxyTakeoverService {
         let base_lower = base_seat_id.to_lowercase();
         let proxy_http = format!("http://127.0.0.1:{}", seat.local_port);
         let proxy_socks = format!("socks5h://127.0.0.1:{}", seat.local_port);
-        let no_proxy = build_effective_no_proxy(seat, self.is_macos);
+        let mut no_proxy = build_effective_no_proxy(seat, self.is_macos);
+        // 若激活中转档案指向本机或局域网私网 IP，自动追加其精确 Host 进 NO_PROXY（兼容不支持 CIDR 的 Node.js CLI）
+        if let Some(env_map) = extra_env {
+            for (k, v) in env_map {
+                if k.ends_with("_BASE_URL") {
+                    if let Some(local_host) = crate::multi_accounts::is_local_or_private_api_base_url(v) {
+                        if !no_proxy
+                            .split(',')
+                            .any(|item| item.trim().eq_ignore_ascii_case(&local_host))
+                        {
+                            if !no_proxy.is_empty() {
+                                no_proxy.push(',');
+                            }
+                            no_proxy.push_str(&local_host);
+                        }
+                    }
+                }
+            }
+        }
         let bypass_list = build_chromium_bypass_list(&no_proxy);
 
         let clean_profile = profile_dir.map(str::trim).filter(|s| !s.is_empty());
@@ -1822,7 +1840,24 @@ impl AppProxyTakeoverService {
         };
         let proxy_http = format!("http://127.0.0.1:{}", seat.local_port);
         let proxy_socks = format!("socks5h://127.0.0.1:{}", seat.local_port);
-        let no_proxy = build_effective_no_proxy(seat, true);
+        let mut no_proxy = build_effective_no_proxy(seat, true);
+        if let Some(env_map) = extra_env {
+            for (k, v) in env_map {
+                if k.ends_with("_BASE_URL") {
+                    if let Some(local_host) = crate::multi_accounts::is_local_or_private_api_base_url(v) {
+                        if !no_proxy
+                            .split(',')
+                            .any(|item| item.trim().eq_ignore_ascii_case(&local_host))
+                        {
+                            if !no_proxy.is_empty() {
+                                no_proxy.push(',');
+                            }
+                            no_proxy.push_str(&local_host);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut extra_exports = match profile_dir {
             Some(pd) => {
@@ -2861,24 +2896,15 @@ pub fn build_windows_interactive_shell_args(
 }
 
 pub fn build_effective_no_proxy(seat: &AppSeat, is_macos: bool) -> String {
-    let mut list: Vec<String> = if is_macos {
-        vec![
-            "localhost".into(),
-            "127.0.0.1".into(),
-            "::1".into(),
-            "192.168.0.0/16".into(),
-            "10.0.0.0/8".into(),
-        ]
-    } else {
-        vec![
-            "localhost".into(),
-            "127.0.0.1".into(),
-            "::1".into(),
-            "192.168.0.0/16".into(),
-            "10.0.0.0/8".into(),
-            "172.16.0.0/12".into(),
-        ]
-    };
+    let _ = is_macos;
+    let mut list: Vec<String> = vec![
+        "localhost".into(),
+        "127.0.0.1".into(),
+        "::1".into(),
+        "192.168.0.0/16".into(),
+        "10.0.0.0/8".into(),
+        "172.16.0.0/12".into(),
+    ];
 
     if let Some(ref custom) = seat.custom_no_proxy {
         for raw in custom.split([',', ';', '\r', '\n']) {
@@ -2972,7 +2998,12 @@ fn escape_pwsh_single(s: &str) -> String {
 }
 
 fn escape_bash_double(s: &str) -> String {
-    s.replace('\\', "\\\\")
+    let clean: String = s
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
+    clean
+        .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('$', "\\$")
         .replace('`', "\\`")

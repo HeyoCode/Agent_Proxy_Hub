@@ -5,6 +5,7 @@ use base64::Engine;
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -493,4 +494,350 @@ fn dev_split_domain_matching_locks_ai_and_splits_dev_resources() {
     assert!(!is_dev_split_eligible_domain("challenges.cloudflare.com"));
     assert!(!is_dev_split_eligible_domain("evilgithub.com"));
     assert!(!is_dev_split_eligible_domain("8.8.8.8"));
+}
+
+#[test]
+fn singbox_detour_l2_to_l2_and_shared_hop1_config_generation() {
+    let mut extra_vless = HashMap::new();
+    extra_vless.insert("security".to_string(), "tls".to_string());
+    let relay_m = ProxyNode {
+        id: "node_m".to_string(),
+        name: "日本高速 VLESS 中转".to_string(),
+        protocol: ProxyProtocol::VLESS,
+        host: "relay.example.com".to_string(),
+        port: 443,
+        username: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        extra: Some(extra_vless.clone()),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let landing_h = ProxyNode {
+        id: "node_h".to_string(),
+        name: "美国家宽 VLESS 落地".to_string(),
+        protocol: ProxyProtocol::VLESS,
+        host: "landing.example.com".to_string(),
+        port: 443,
+        username: Some("22222222-2222-2222-2222-222222222222".to_string()),
+        extra: Some(extra_vless),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let relay_s = ProxyNode {
+        id: "node_s".to_string(),
+        name: "SOCKS5 中转".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        host: "1.2.3.4".to_string(),
+        port: 1080,
+        username: Some("u".to_string()),
+        password: Some("p".to_string()),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let landing_y = ProxyNode {
+        id: "node_y".to_string(),
+        name: "Hysteria2 落地".to_string(),
+        protocol: ProxyProtocol::HYSTERIA2,
+        host: "hy2.example.com".to_string(),
+        port: 8443,
+        password: Some("hy2pass".to_string()),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let mut wg_extra = HashMap::new();
+    wg_extra.insert("public_key".to_string(), "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".to_string());
+    wg_extra.insert("address".to_string(), "10.0.0.2/32".to_string());
+    let landing_w = ProxyNode {
+        id: "node_w".to_string(),
+        name: "WireGuard 落地".to_string(),
+        protocol: ProxyProtocol::WIREGUARD,
+        host: "wg.example.com".to_string(),
+        port: 51820,
+        password: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string()),
+        extra: Some(wg_extra),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+
+    let chains = vec![
+        SidecarChainSpec {
+            relay: relay_m.clone(),
+            landing: landing_h.clone(),
+        },
+        SidecarChainSpec {
+            relay: relay_s.clone(),
+            landing: landing_y.clone(),
+        },
+        SidecarChainSpec {
+            relay: relay_m.clone(),
+            landing: landing_w.clone(),
+        },
+    ];
+    let iso = IsolationSettings::default();
+    // relay_m 同时在 single_l2_nodes（省流单跳）与 chains 第一跳中出现，必须去重共享同一出站 tag
+    let (cfg_json, port_map) = build_bridge_config_json_with_chains(
+        &[relay_m.clone()],
+        &chains,
+        Some("以太网"),
+        &iso,
+        18020,
+        18499,
+        None,
+        false,
+        true,
+    )
+    .expect("build detour config");
+
+    assert!(port_map.contains_key("node_m"));
+    assert!(port_map.contains_key(&chain_bridge_key("node_m", "node_h")));
+    assert!(port_map.contains_key(&chain_bridge_key("node_s", "node_y")));
+    assert!(port_map.contains_key(&chain_bridge_key("node_m", "node_w")));
+
+    let parsed: serde_json::Value = serde_json::from_str(&cfg_json).expect("valid json");
+    let outbounds = parsed["outbounds"].as_array().expect("outbounds array");
+    // 验证 out-node_m 只出现一次且绑定了物理网卡
+    let node_m_outs: Vec<_> = outbounds
+        .iter()
+        .filter(|o| o["tag"].as_str() == Some("out-node_m"))
+        .collect();
+    assert_eq!(node_m_outs.len(), 1);
+    assert_eq!(node_m_outs[0]["bind_interface"].as_str(), Some("以太网"));
+
+    // 验证第二跳 VLESS 设置了 detour 且不含 bind_interface 与本地 domain_resolver（防污染远端解析）
+    let chain_mh = outbounds
+        .iter()
+        .find(|o| o["tag"].as_str() == Some("out-chain-node_m--node_h"))
+        .expect("chain mh outbound");
+    assert_eq!(chain_mh["detour"].as_str(), Some("out-node_m"));
+    assert!(chain_mh.get("bind_interface").is_none());
+    assert!(chain_mh.get("domain_resolver").is_none());
+
+    // 验证 L1 SOCKS5 -> L2 Hysteria2 detour
+    let chain_sy = outbounds
+        .iter()
+        .find(|o| o["tag"].as_str() == Some("out-chain-node_s--node_y"))
+        .expect("chain sy outbound");
+    assert_eq!(chain_sy["detour"].as_str(), Some("out-hop1-node_s"));
+    assert!(chain_sy.get("bind_interface").is_none());
+
+    // 验证 VLESS -> WireGuard endpoint detour
+    let endpoints = parsed["endpoints"].as_array().expect("endpoints array");
+    let chain_mw = endpoints
+        .iter()
+        .find(|e| e["tag"].as_str() == Some("ep-chain-node_m--node_w") || e["tag"].as_str() == Some("out-chain-node_m--node_w"))
+        .expect("chain mw endpoint");
+    assert_eq!(chain_mw["detour"].as_str(), Some("out-node_m"));
+    assert!(chain_mw.get("bind_interface").is_none());
+
+    // 若本机已安装 sing-box，额外运行真实 `sing-box check` 静态实证
+    let sb_path = aph_core::default_hub_home_dir()
+        .join("bin")
+        .join(if cfg!(windows) { "sing-box.exe" } else { "sing-box" });
+    if sb_path.is_file() {
+        let tmp = tempfile::tempdir().expect("tmp dir");
+        let cfg_file = tmp.path().join("detour_verify.json");
+        std::fs::write(&cfg_file, &cfg_json).expect("write cfg");
+        let status = std::process::Command::new(&sb_path)
+            .args(["check", "-c"])
+            .arg(&cfg_file)
+            .status()
+            .expect("run sing-box check");
+        assert!(status.success(), "sing-box check should pass for generated detour config");
+    }
+}
+
+#[tokio::test]
+async fn chain_protocol_compatibility_matrix_and_disabled_relay_fail_close() {
+    let vless_a = ProxyNode {
+        id: "vless_a".to_string(),
+        name: "VLESS A".to_string(),
+        protocol: ProxyProtocol::VLESS,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let vless_b = ProxyNode {
+        id: "vless_b".to_string(),
+        name: "VLESS B".to_string(),
+        protocol: ProxyProtocol::VLESS,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let hy2 = ProxyNode {
+        id: "hy2_b".to_string(),
+        name: "Hy2 B".to_string(),
+        protocol: ProxyProtocol::HYSTERIA2,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let http_r = ProxyNode {
+        id: "http_r".to_string(),
+        name: "HTTP Relay".to_string(),
+        protocol: ProxyProtocol::HTTP,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let socks5_r = ProxyNode {
+        id: "s5_r".to_string(),
+        name: "SOCKS5 Relay".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let direct_phy = ProxyNode {
+        id: "direct-phy".to_string(),
+        name: "物理直出".to_string(),
+        protocol: ProxyProtocol::DIRECT_PHYSICAL,
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let disabled_relay = ProxyNode {
+        id: "dis_r".to_string(),
+        name: "禁用中转".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        enabled: false,
+        ..ProxyNode::default()
+    };
+
+    assert!(ProxyNode::validate_chain_pair(&vless_a, &vless_b).is_ok());
+    assert!(ProxyNode::validate_chain_pair(&socks5_r, &hy2).is_ok());
+    assert!(ProxyNode::validate_chain_pair(&http_r, &vless_b).is_ok());
+    assert!(ProxyNode::validate_chain_pair(&http_r, &hy2).is_err());
+    assert!(ProxyNode::validate_chain_pair(&vless_a, &vless_a).is_err());
+    assert!(ProxyNode::validate_chain_pair(&vless_a, &direct_phy).is_err());
+    assert!(ProxyNode::validate_chain_pair(&direct_phy, &vless_a).is_err());
+    assert!(ProxyNode::validate_chain_pair(&disabled_relay, &vless_b).is_err());
+
+    // 验证中转被禁用时，启用 KillSwitch 的席位绝不静默降级直连落地
+    let nic = Arc::new(PhysicalNicManager::new(None));
+    let dns = Arc::new(CleanDnsResolver::new(Arc::clone(&nic)));
+    let connector = Arc::new(UpstreamConnector::new(nic, dns, None));
+    let proxy = MixedProxyServer::new(connector);
+
+    let seat = AppSeat {
+        id: "seat-disabled-relay".to_string(),
+        name: "禁用中转防泄露测试席位".to_string(),
+        local_port: 0,
+        bound_node_id: Some("direct-phy".to_string()),
+        relay_node_id: Some("dis_r".to_string()),
+        enabled: true,
+        kill_switch_enabled: true,
+        ..AppSeat::default()
+    };
+    proxy.update_topology(&[seat], &[disabled_relay, direct_phy], &IsolationSettings::default());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let port = proxy.get_bound_port("seat-disabled-relay").expect("bound port");
+
+    let mut client = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .expect("connect proxy");
+    client
+        .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let n = client.read(&mut buf).await.unwrap();
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        resp.contains("503") || resp.contains("502"),
+        "disabled relay with kill switch must fail-close, got: {resp}"
+    );
+    let snap = proxy
+        .get_traffic_snapshots()
+        .into_iter()
+        .find(|s| s.seat_id == "seat-disabled-relay")
+        .unwrap();
+    assert!(snap.kill_switch_blocked_count >= 1);
+    proxy.shutdown();
+}
+
+#[test]
+fn cross_feature_copilot_dev_split_lock_country_guard_and_sub_retention() {
+    // 1. 全 20 平台核心 AI 域名（含 Copilot/Kiro/Zed/Trae/CodeBuddy/DeepSeek/Kimi/MiniMax）死锁不可省流分流
+    assert!(!is_dev_split_eligible_domain("api.github.com"));
+    assert!(!is_dev_split_eligible_domain("copilot-proxy.githubusercontent.com"));
+    assert!(!is_dev_split_eligible_domain("api.individual.githubcopilot.com"));
+    assert!(!is_dev_split_eligible_domain("zed.dev"));
+    assert!(!is_dev_split_eligible_domain("api.deepseek.com"));
+    assert!(!is_dev_split_eligible_domain("api.moonshot.cn"));
+    assert!(!is_dev_split_eligible_domain("api.minimax.chat"));
+    assert!(!is_dev_split_eligible_domain("api.trae.ai"));
+    assert!(!is_dev_split_eligible_domain("codebuddy.ai"));
+
+    // 2. Copilot 席位自身额外锁死 github.com 登录主域，但纯制品下载仍可省流
+    assert!(!is_dev_split_eligible_for_seat("vscode-copilot", "github.com"));
+    assert!(is_dev_split_eligible_for_seat(
+        "vscode-copilot",
+        "objects.githubusercontent.com"
+    ));
+    assert!(is_dev_split_eligible_for_seat("claude", "github.com"));
+
+    // 3. 国家门禁同组容灾过滤断言
+    let mut jp_node = ProxyNode {
+        id: "jp1".to_string(),
+        isp_summary: "在线 · JP".to_string(),
+        ..ProxyNode::default()
+    };
+    let hk_node = ProxyNode {
+        id: "hk1".to_string(),
+        isp_summary: "在线 · HK".to_string(),
+        ..ProxyNode::default()
+    };
+    assert!(node_matches_expected_country(&jp_node, "JP"));
+    assert!(!node_matches_expected_country(&hk_node, "JP"));
+    jp_node.purity = Some(aph_core::NodePurityReport {
+        country_code: Some("US".to_string()),
+        ..aph_core::NodePurityReport::default()
+    });
+    assert!(node_matches_expected_country(&jp_node, "US"));
+    assert!(!node_matches_expected_country(&jp_node, "JP"));
+
+    // 4. 省流分流节点与多开分身中转纳入引用保护与订阅快照锁定
+    let mut doc = HubStateDocument::default();
+    let split_node = ProxyNode {
+        id: "n_split".to_string(),
+        name: "香港省流机房".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        host: "hk-split.example.com".to_string(),
+        port: 1080,
+        source_subscription_id: Some("sub_1".to_string()),
+        ..ProxyNode::default()
+    };
+    doc.nodes.push(split_node);
+    let mut seat = AppSeat {
+        id: "claude".to_string(),
+        bound_node_id: Some("n_home".to_string()),
+        relay_node_id: Some("n_relay".to_string()),
+        dev_split_node_id: Some("n_split".to_string()),
+        ..AppSeat::default()
+    };
+    doc.seats.push(seat.clone());
+    let inst = aph_core::ManagedAppInstance {
+        id: "inst1".to_string(),
+        base_seat_id: "claude".to_string(),
+        bound_node_id: "n_home".to_string(),
+        relay_node_id: None,
+        ..aph_core::ManagedAppInstance::default()
+    };
+    // 共享主线的多开实例自动继承主席位前置中转
+    let vseat = inst.to_virtual_seat(&seat);
+    assert_eq!(vseat.relay_node_id.as_deref(), Some("n_relay"));
+    seat.bound_node_id = Some("n_other".to_string());
+    let vseat_diff = inst.to_virtual_seat(&seat);
+    assert_eq!(vseat_diff.relay_node_id, None);
+
+    let refs = doc.get_referenced_node_ids();
+    assert!(refs.contains("n_split"));
+    assert!(refs.contains("n_relay"));
+
+    let mut sub = SubscriptionSource {
+        id: "sub_1".to_string(),
+        name: "测试订阅".to_string(),
+        ..SubscriptionSource::default()
+    };
+    // 模拟订阅刷新移除了原省流节点：必须快照锁定保留，不可物理删除
+    let diff = SubscriptionSyncEngine::merge_parsed_nodes(&mut doc, &mut sub, vec![]);
+    assert_eq!(diff.removed_count, 0);
+    assert_eq!(diff.drift_count, 1);
+    let kept = doc.nodes.iter().find(|n| n.id == "n_split").expect("dev_split node must be retained");
+    assert!(kept.name.contains("[快照锁定]"));
+    assert!(doc.seats[0].has_node_drift);
 }

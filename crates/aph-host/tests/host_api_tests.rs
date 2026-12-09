@@ -142,5 +142,28 @@ async fn host_rest_api_and_security_guard_end_to_end() {
         .unwrap();
     assert_eq!(del["removed"], 1);
 
+    // 8. 验证前端静态资源可从默认 web/dist 正常提供服务
+    let wwwroot = aph_host::resolve_wwwroot(None).expect("应能解析到 web/dist 静态目录");
+    assert!(
+        wwwroot.ends_with(std::path::Path::new("web").join("dist")),
+        "开发态静态目录应指向 web/dist，实际为: {}",
+        wwwroot.display()
+    );
+    assert!(
+        wwwroot.join("index.html").is_file(),
+        "web/dist 下应存在已构建的 index.html"
+    );
+    // 验证显式 custom_wwwroot 优先级高于默认探测
+    let custom_dir = tmp.path().join("custom-static");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    assert_eq!(
+        aph_host::resolve_wwwroot(Some(&custom_dir)).as_deref(),
+        Some(custom_dir.as_path())
+    );
+    let index_resp = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(index_resp.status().as_u16(), 200);
+    let index_html = index_resp.text().await.unwrap();
+    assert!(index_html.contains("<!doctype html>") || index_html.contains("<!DOCTYPE html>"));
+
     srv.shutdown();
 }

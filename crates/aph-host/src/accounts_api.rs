@@ -364,10 +364,15 @@ pub(crate) fn resolve_route_for_seat(
         .iter()
         .find(|s| s.id.eq_ignore_ascii_case(seat_id));
 
-    let chosen_id = preferred_node_id
+    let explicit_pref = preferred_node_id
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| target_seat.and_then(|s| s.bound_node_id.as_deref()));
+        .filter(|s| !s.is_empty());
+    let seat_bound_id = target_seat
+        .and_then(|s| s.bound_node_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let chosen_id = explicit_pref.or(seat_bound_id);
 
     let landing = chosen_id
         .and_then(|id| d.nodes.iter().find(|n| n.id == id))
@@ -375,11 +380,20 @@ pub(crate) fn resolve_route_for_seat(
         .cloned()
         .ok_or_else(|| "当前线路池没有任何可用节点，请先添加出口线路".to_string())?;
 
-    let relay = target_seat
-        .and_then(|s| s.relay_node_id.as_deref())
-        .filter(|rid| *rid != landing.id)
-        .and_then(|rid| d.nodes.iter().find(|n| n.id == rid))
-        .cloned();
+    // 仅当账号跟随席位默认线路、或账号专属节点恰好等于席位当前主线时，才继承席位的前置中转；
+    // 且必须同时满足中转节点已启用、与落地节点协议兼容，避免把席位中转误拼到账号独立直连专线上。
+    let should_inherit_seat_relay = explicit_pref.is_none() || explicit_pref == seat_bound_id;
+    let relay = if should_inherit_seat_relay {
+        target_seat
+            .and_then(|s| s.relay_node_id.as_deref())
+            .map(str::trim)
+            .filter(|rid| !rid.is_empty() && *rid != landing.id)
+            .and_then(|rid| d.nodes.iter().find(|n| n.id == rid && n.enabled))
+            .filter(|rn| ProxyNode::validate_chain_pair(rn, &landing).is_ok())
+            .cloned()
+    } else {
+        None
+    };
 
     Ok((landing, relay, d.isolation.clone()))
 }

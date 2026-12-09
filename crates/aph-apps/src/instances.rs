@@ -98,6 +98,7 @@ impl AppInstanceManager {
             profile_dir: profile_dir.to_string_lossy().to_string(),
             local_port: port,
             bound_node_id: resolved_node_id,
+            relay_node_id: None,
             kill_switch_enabled: true,
             enabled: true,
             extra_args: extra_args

@@ -1047,6 +1047,18 @@ pub fn read_local_codex_credential(
     } else {
         "oauth".to_string()
     };
+    // 若存在 ~/.codex/config.toml 中的 APH 受管中转块，同步回读 api_base_url 与 model_override
+    if auth_mode == "api_key" {
+        if let Ok(cfg_raw) = fs::read_to_string(dir.join("config.toml")) {
+            let (base_opt, model_opt) = parse_codex_managed_relay_config(&cfg_raw);
+            if let Some(base) = base_opt {
+                meta.insert("api_base_url".to_string(), base);
+            }
+            if let Some(model) = model_opt {
+                meta.insert("model_override".to_string(), model);
+            }
+        }
+    }
     let email = claims.email.unwrap_or_else(|| {
         if auth_mode == "api_key" {
             let suffix: String = api_key
@@ -1082,7 +1094,157 @@ pub fn read_local_codex_credential(
     }))
 }
 
-/// 原子写入 ~/.codex/auth.json（支持 OAuth 与 API Key 双模式）
+const CODEX_RELAY_HEAD_START: &str = "# >>> APH-CODEX-RELAY-HEAD >>>";
+const CODEX_RELAY_HEAD_END: &str = "# <<< APH-CODEX-RELAY-HEAD <<<";
+const CODEX_RELAY_PROV_START: &str = "# >>> APH-CODEX-RELAY-PROVIDER >>>";
+const CODEX_RELAY_PROV_END: &str = "# <<< APH-CODEX-RELAY-PROVIDER <<<";
+
+fn escape_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn strip_marked_block(raw: &str, start_marker: &str, end_marker: &str) -> String {
+    let mut out_lines: Vec<&str> = Vec::new();
+    let mut inside = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == start_marker {
+            inside = true;
+            continue;
+        }
+        if trimmed == end_marker {
+            inside = false;
+            continue;
+        }
+        if !inside {
+            out_lines.push(line);
+        }
+    }
+    let joined = out_lines.join("\n");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
+fn parse_codex_managed_relay_config(raw: &str) -> (Option<String>, Option<String>) {
+    let mut base_url = None;
+    let mut model = None;
+    let mut in_head = false;
+    let mut in_prov = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == CODEX_RELAY_HEAD_START {
+            in_head = true;
+            continue;
+        }
+        if t == CODEX_RELAY_HEAD_END {
+            in_head = false;
+            continue;
+        }
+        if t == CODEX_RELAY_PROV_START {
+            in_prov = true;
+            continue;
+        }
+        if t == CODEX_RELAY_PROV_END {
+            in_prov = false;
+            continue;
+        }
+        if in_head {
+            if let Some(rest) = t.strip_prefix("model =") {
+                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    model = Some(val.to_string());
+                }
+            }
+        } else if in_prov {
+            if let Some(rest) = t.strip_prefix("base_url =") {
+                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    base_url = Some(val.to_string());
+                }
+            }
+        }
+    }
+    (base_url, model)
+}
+
+/// 无损同步 `~/.codex/config.toml` 的受管自定义中转配置块（严格遵守 TOML 作用域：顶层键置于文件头部，provider 表置于末尾；切回 OAuth 时干净剥离）
+fn sync_codex_config_toml_relay(
+    codex_dir: &Path,
+    api_base_url: Option<&str>,
+    model_override: Option<&str>,
+) -> Result<Option<String>, String> {
+    let config_path = codex_dir.join("config.toml");
+    let existed = config_path.is_file();
+    let existing = if existed {
+        fs::read_to_string(&config_path)
+            .map_err(|e| format!("读取 ~/.codex/config.toml 失败: {e}"))?
+    } else {
+        String::new()
+    };
+
+    let cleaned_1 = strip_marked_block(&existing, CODEX_RELAY_HEAD_START, CODEX_RELAY_HEAD_END);
+    let cleaned = strip_marked_block(&cleaned_1, CODEX_RELAY_PROV_START, CODEX_RELAY_PROV_END);
+
+    let clean_base = api_base_url.map(str::trim).filter(|s| !s.is_empty());
+    let clean_model = model_override.map(str::trim).filter(|s| !s.is_empty());
+
+    if clean_base.is_none() && clean_model.is_none() {
+        // 切回官方 OAuth 或清空自定义中转：仅在原本含受管块时写回清理后的文件，避免无故新建空 config.toml
+        if existed && cleaned != existing {
+            atomic_write_bytes(&config_path, cleaned.as_bytes())?;
+            return Ok(Some(format!("{} (已还原官方配置)", config_path.display())));
+        }
+        return Ok(None);
+    }
+
+    let mut head_lines = vec![CODEX_RELAY_HEAD_START.to_string()];
+    if clean_base.is_some() {
+        head_lines.push("model_provider = \"aph_relay\"".to_string());
+    }
+    if let Some(m) = clean_model {
+        head_lines.push(format!("model = \"{}\"", escape_toml_basic_string(m)));
+    }
+    head_lines.push(CODEX_RELAY_HEAD_END.to_string());
+
+    let mut final_doc = head_lines.join("\n");
+    final_doc.push('\n');
+    if !cleaned.trim().is_empty() {
+        final_doc.push('\n');
+        final_doc.push_str(cleaned.trim());
+        final_doc.push('\n');
+    }
+    if let Some(base) = clean_base {
+        final_doc.push('\n');
+        final_doc.push_str(&format!(
+            "{CODEX_RELAY_PROV_START}\n\
+             [model_providers.aph_relay]\n\
+             name = \"Agent Proxy Hub Relay\"\n\
+             base_url = \"{}\"\n\
+             env_key = \"OPENAI_API_KEY\"\n\
+             wire_api = \"responses\"\n\
+             {CODEX_RELAY_PROV_END}\n",
+            escape_toml_basic_string(base)
+        ));
+    }
+
+    atomic_write_bytes(&config_path, final_doc.as_bytes())?;
+    Ok(Some(config_path.to_string_lossy().into_owned()))
+}
+
+/// 原子写入 ~/.codex/auth.json 与 ~/.codex/config.toml 受管中转块（支持 OAuth 与 API Key / 自定义中转双模式）
 pub fn write_local_codex_credential(
     acct: &ManagedAccount,
     custom_home: Option<&Path>,
@@ -1090,7 +1252,8 @@ pub fn write_local_codex_credential(
     let dir = codex_home_dir(custom_home)?;
     let auth_path = dir.join("auth.json");
     let now_iso = Utc::now().to_rfc3339();
-    let payload = if acct.auth_mode.eq_ignore_ascii_case("api_key") {
+    let is_api_key = acct.auth_mode.eq_ignore_ascii_case("api_key");
+    let payload = if is_api_key {
         let key = acct
             .api_key_secret()
             .ok_or_else(|| "该 Codex 账号缺少 API Key".to_string())?;
@@ -1128,7 +1291,20 @@ pub fn write_local_codex_credential(
     };
     let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
     atomic_write_bytes(&auth_path, &bytes)?;
-    Ok(vec![auth_path.to_string_lossy().into_owned()])
+    let mut written = vec![auth_path.to_string_lossy().into_owned()];
+
+    let (base_opt, model_opt) = if is_api_key {
+        (
+            acct.provider_meta.get("api_base_url").map(String::as_str),
+            acct.provider_meta.get("model_override").map(String::as_str),
+        )
+    } else {
+        (None, None)
+    };
+    if let Some(cfg_target) = sync_codex_config_toml_relay(&dir, base_opt, model_opt)? {
+        written.push(cfg_target);
+    }
+    Ok(written)
 }
 
 // ==================== 4. Claude Code 多账号引擎（OAuth PKCE + API Key 双模式） ====================
@@ -1450,26 +1626,37 @@ pub fn read_local_claude_credential(
         fs::read_to_string(dir.join(".credentials.json")).ok()
     };
 
-    // 检查 settings.json 中是否处于 API Key 模式
+    // 检查 settings.json 中是否处于 API Key 模式（同时识别 ANTHROPIC_API_KEY 与中转常用 ANTHROPIC_AUTH_TOKEN）
     let settings_path = dir.join("settings.json");
     let settings_val: Option<Value> = fs::read_to_string(&settings_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
-    let env_api_key = settings_val
-        .as_ref()
-        .and_then(|v| v.get("env"))
-        .and_then(|e| {
-            e.get("ANTHROPIC_API_KEY")
-                .or_else(|| e.get("ANTHROPIC_AUTH_TOKEN"))
-        })
+    let env_obj_ref = settings_val.as_ref().and_then(|v| v.get("env"));
+    let (env_api_key, claude_auth_env) = if let Some(k) = env_obj_ref
+        .and_then(|e| e.get("ANTHROPIC_API_KEY"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (Some(k.to_string()), "ANTHROPIC_API_KEY")
+    } else if let Some(k) = env_obj_ref
+        .and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (Some(k.to_string()), "ANTHROPIC_AUTH_TOKEN")
+    } else {
+        (None, "ANTHROPIC_API_KEY")
+    };
+    let env_base_url = env_obj_ref
+        .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let env_base_url = settings_val
-        .as_ref()
-        .and_then(|v| v.get("env"))
-        .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+    let env_model = env_obj_ref
+        .and_then(|e| e.get("ANTHROPIC_MODEL"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1487,6 +1674,12 @@ pub fn read_local_claude_credential(
         let mut meta = BTreeMap::new();
         if let Some(url) = env_base_url {
             meta.insert("api_base_url".to_string(), url);
+        }
+        if let Some(m) = env_model {
+            meta.insert("model_override".to_string(), m);
+        }
+        if claude_auth_env == "ANTHROPIC_AUTH_TOKEN" {
+            meta.insert("claude_auth_env".to_string(), "ANTHROPIC_AUTH_TOKEN".to_string());
         }
         return Ok(Some(LocalPlatformCredential {
             platform: PLATFORM_CLAUDE.to_string(),
@@ -1607,8 +1800,17 @@ pub fn write_local_claude_credential(
             *env_obj = json!({});
         }
         let env_map = env_obj.as_object_mut().unwrap();
-        env_map.insert("ANTHROPIC_API_KEY".to_string(), Value::String(key));
-        env_map.remove("ANTHROPIC_AUTH_TOKEN");
+        let use_bearer_auth_token = acct
+            .provider_meta
+            .get("claude_auth_env")
+            .is_some_and(|v| v.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN"));
+        if use_bearer_auth_token {
+            env_map.insert("ANTHROPIC_AUTH_TOKEN".to_string(), Value::String(key));
+            env_map.remove("ANTHROPIC_API_KEY");
+        } else {
+            env_map.insert("ANTHROPIC_API_KEY".to_string(), Value::String(key));
+            env_map.remove("ANTHROPIC_AUTH_TOKEN");
+        }
         if let Some(base) = acct
             .provider_meta
             .get("api_base_url")
@@ -1626,6 +1828,9 @@ pub fn write_local_claude_credential(
             .filter(|s| !s.is_empty())
         {
             env_map.insert("ANTHROPIC_MODEL".to_string(), Value::String(model.to_string()));
+        } else {
+            // 切换到未指定模型覆盖的档案时必须清除旧中转残留的 ANTHROPIC_MODEL
+            env_map.remove("ANTHROPIC_MODEL");
         }
         let bytes = serde_json::to_vec_pretty(&settings_root).map_err(|e| e.to_string())?;
         atomic_write_bytes(&settings_path, &bytes)?;
@@ -1793,33 +1998,57 @@ pub fn read_local_gemini_cli_credential(
         }
     }
 
-    // 兜底检查 ~/.gemini/.env 中的 GEMINI_API_KEY
+    // 兜底检查 ~/.gemini/.env 中的 GEMINI_API_KEY、GOOGLE_GEMINI_BASE_URL 与 GEMINI_MODEL
     let env_path = dir.join(".env");
     if env_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&env_path) {
+            let mut found_key: Option<String> = None;
+            let mut found_base: Option<String> = None;
+            let mut found_model: Option<String> = None;
             for line in raw.lines() {
                 let t = line.trim();
                 if let Some(rest) = t.strip_prefix("GEMINI_API_KEY=") {
-                    let key = rest.trim().trim_matches('"').trim_matches('\'');
-                    if !key.is_empty() {
-                        let suffix: String = key
-                            .chars()
-                            .rev()
-                            .take(4)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect();
-                        return Ok(Some(LocalPlatformCredential {
-                            platform: PLATFORM_GEMINI_CLI.to_string(),
-                            auth_mode: "api_key".to_string(),
-                            email: format!("Gemini API Key (…{suffix})"),
-                            plan_tier: Some("API KEY".to_string()),
-                            api_key: Some(key.to_string()),
-                            ..LocalPlatformCredential::default()
-                        }));
+                    let v = rest.trim().trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() {
+                        found_key = Some(v.to_string());
+                    }
+                } else if let Some(rest) = t.strip_prefix("GOOGLE_GEMINI_BASE_URL=") {
+                    let v = rest.trim().trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() {
+                        found_base = Some(v.to_string());
+                    }
+                } else if let Some(rest) = t.strip_prefix("GEMINI_MODEL=") {
+                    let v = rest.trim().trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() {
+                        found_model = Some(v.to_string());
                     }
                 }
+            }
+            if let Some(key) = found_key {
+                let suffix: String = key
+                    .chars()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let mut meta = BTreeMap::new();
+                if let Some(b) = found_base {
+                    meta.insert("api_base_url".to_string(), b);
+                }
+                if let Some(m) = found_model {
+                    meta.insert("model_override".to_string(), m);
+                }
+                return Ok(Some(LocalPlatformCredential {
+                    platform: PLATFORM_GEMINI_CLI.to_string(),
+                    auth_mode: "api_key".to_string(),
+                    email: format!("Gemini API Key (…{suffix})"),
+                    plan_tier: Some("API KEY".to_string()),
+                    api_key: Some(key),
+                    provider_meta: meta,
+                    ..LocalPlatformCredential::default()
+                }));
             }
         }
     }
@@ -1854,24 +2083,96 @@ pub fn prepare_isolated_gemini_cli_home(
     Ok(profile_home)
 }
 
+fn sync_gemini_cli_settings_auth_type(gemini_dir: &Path, target_type: &str) {
+    let settings_path = gemini_dir.join("settings.json");
+    if !settings_path.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&settings_path) else {
+        return;
+    };
+    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(obj) = root.as_object_mut() {
+        if obj.contains_key("selectedAuthType") {
+            obj.insert(
+                "selectedAuthType".to_string(),
+                Value::String(target_type.to_string()),
+            );
+            changed = true;
+        }
+        if let Some(auth) = obj
+            .get_mut("security")
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.get_mut("auth"))
+            .and_then(Value::as_object_mut)
+        {
+            if auth.contains_key("selectedType") {
+                auth.insert(
+                    "selectedType".to_string(),
+                    Value::String(target_type.to_string()),
+                );
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+            let _ = atomic_write_bytes(&settings_path, &bytes);
+        }
+    }
+}
+
 fn write_gemini_cli_credential_into_dir(
     acct: &ManagedAccount,
     gemini_dir: &Path,
 ) -> Result<Vec<String>, String> {
+    let env_path = gemini_dir.join(".env");
+    let oauth_path = gemini_dir.join("oauth_creds.json");
+
     if acct.auth_mode.eq_ignore_ascii_case("api_key") {
         let key = acct
             .api_key_secret()
             .ok_or_else(|| "该 Gemini CLI 账号缺少 API Key".to_string())?;
-        let env_path = gemini_dir.join(".env");
         let existing = fs::read_to_string(&env_path).unwrap_or_default();
         let mut lines: Vec<String> = existing
             .lines()
-            .filter(|l| !l.trim_start().starts_with("GEMINI_API_KEY="))
+            .filter(|l| {
+                let s = l.trim_start();
+                !s.starts_with("GEMINI_API_KEY=")
+                    && !s.starts_with("GOOGLE_GEMINI_BASE_URL=")
+                    && !s.starts_with("GEMINI_MODEL=")
+            })
             .map(str::to_string)
             .collect();
-        lines.push(format!("GEMINI_API_KEY={key}"));
+        lines.push(format!("GEMINI_API_KEY={}", key.trim()));
+        if let Some(base) = acct
+            .provider_meta
+            .get("api_base_url")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("GOOGLE_GEMINI_BASE_URL={base}"));
+        }
+        if let Some(model) = acct
+            .provider_meta
+            .get("model_override")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("GEMINI_MODEL={model}"));
+        }
         let content = lines.join("\n") + "\n";
         atomic_write_bytes(&env_path, content.as_bytes())?;
+        // 切至 API Key 模式时清理同目录旧 oauth_creds.json 避免 OAuth 抢占优先级，并同步 settings.json 认证类型
+        if oauth_path.is_file() {
+            let _ = fs::remove_file(&oauth_path);
+        }
+        sync_gemini_cli_settings_auth_type(gemini_dir, "gemini-api-key");
         return Ok(vec![env_path.to_string_lossy().into_owned()]);
     }
 
@@ -1896,7 +2197,6 @@ fn write_gemini_cli_credential_into_dir(
             Value::Number(serde_json::Number::from(acct.expiry_timestamp * 1000)),
         );
     }
-    let oauth_path = gemini_dir.join("oauth_creds.json");
     let bytes = serde_json::to_vec_pretty(&Value::Object(obj)).map_err(|e| e.to_string())?;
     atomic_write_bytes(&oauth_path, &bytes)?;
 
@@ -1908,7 +2208,223 @@ fn write_gemini_cli_credential_into_dir(
             &serde_json::to_vec_pretty(&ga).unwrap_or_default(),
         );
     }
-    Ok(vec![oauth_path.to_string_lossy().into_owned()])
+
+    // 切回 Google OAuth 模式时，清理 .env 中残留的 API Key 与自定义中转变量防冲突串号
+    let mut targets = vec![oauth_path.to_string_lossy().into_owned()];
+    if env_path.is_file() {
+        if let Ok(existing) = fs::read_to_string(&env_path) {
+            let kept: Vec<&str> = existing
+                .lines()
+                .filter(|l| {
+                    let s = l.trim_start();
+                    !s.starts_with("GEMINI_API_KEY=")
+                        && !s.starts_with("GOOGLE_GEMINI_BASE_URL=")
+                        && !s.starts_with("GEMINI_MODEL=")
+                })
+                .collect();
+            if kept.len() != existing.lines().count() {
+                let cleaned = if kept.iter().all(|l| l.trim().is_empty()) {
+                    String::new()
+                } else {
+                    kept.join("\n") + "\n"
+                };
+                if cleaned.is_empty() {
+                    let _ = fs::remove_file(&env_path);
+                } else {
+                    let _ = atomic_write_bytes(&env_path, cleaned.as_bytes());
+                }
+                targets.push(format!("{} (已清理 API Key 冲突)", env_path.display()));
+            }
+        }
+    }
+    sync_gemini_cli_settings_auth_type(gemini_dir, "oauth-personal");
+    Ok(targets)
+}
+
+/// 严格校验自定义 API Base URL 合法性（强制 http/https、合法 Host、禁止嵌入凭据与控制字符）
+pub fn validate_custom_api_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("自定义 Base URL 不能为空".to_string());
+    }
+    if trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("自定义 Base URL 不能包含换行或控制字符".to_string());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| "自定义 Base URL 格式无效，请输入完整的 http:// 或 https:// 地址".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("自定义 Base URL 必须以 http:// 或 https:// 开头".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("自定义 Base URL 不允许嵌入用户名或密码凭据".to_string());
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err("自定义 Base URL 缺少有效主机名或 IP".to_string());
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// 若自定义 API Base URL 指向本机回环或 RFC1918 局域网私有地址，返回其精确 Host 供 NO_PROXY 放行与内网直连探活
+pub fn is_local_or_private_api_base_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.trim();
+    let clean = host.trim_matches(|c| c == '[' || c == ']');
+    if clean.eq_ignore_ascii_case("localhost")
+        || clean.to_ascii_lowercase().ends_with(".local")
+        || clean
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .is_some_and(aph_net::is_private_or_loopback)
+    {
+        return Some(clean.to_string());
+    }
+    None
+}
+
+/// 自定义 API Key / 中转端点真实连通性探针结果
+#[derive(Debug, Clone)]
+pub struct ApiKeyProbeOutcome {
+    pub ok: bool,
+    pub revoked: bool,
+    pub latency_ms: i32,
+    pub detail: String,
+    pub model_count: Option<usize>,
+}
+
+/// 经账号绑定出口（内网/本机中转自动直连）对自定义 API Key / 中转站发起轻量真实连通与鉴权探针
+pub async fn probe_api_key_endpoint(
+    connector: &UpstreamConnector,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    platform: &str,
+    api_key: &str,
+    meta: &BTreeMap<String, String>,
+) -> Result<ApiKeyProbeOutcome, OAuthError> {
+    let default_base = match platform {
+        PLATFORM_CLAUDE => "https://api.anthropic.com",
+        PLATFORM_GEMINI_CLI => "https://generativelanguage.googleapis.com",
+        PLATFORM_CODEX => "https://api.openai.com/v1",
+        p => crate::phase4_accounts::find_cli_api_key_spec(p)
+            .map(|s| s.default_base_url)
+            .unwrap_or("https://api.openai.com/v1"),
+    };
+    let raw_base = meta
+        .get("api_base_url")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_base);
+    let base = validate_custom_api_base_url(raw_base).map_err(OAuthError::Protocol)?;
+    let is_local_private = is_local_or_private_api_base_url(&base).is_some();
+
+    let (probe_url, headers): (String, Vec<(String, String)>) = if platform == PLATFORM_CLAUDE
+        || (platform == crate::phase4_accounts::PLATFORM_MINIMAX_CODE
+            && base.to_ascii_lowercase().contains("anthropic"))
+    {
+        let url = if base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
+        };
+        let use_bearer = meta
+            .get("claude_auth_env")
+            .is_some_and(|v| v.eq_ignore_ascii_case("ANTHROPIC_AUTH_TOKEN"));
+        let mut h = vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
+        if use_bearer {
+            h.push(("Authorization".to_string(), format!("Bearer {}", api_key.trim())));
+        } else {
+            h.push(("x-api-key".to_string(), api_key.trim().to_string()));
+        }
+        (url, h)
+    } else if platform == PLATFORM_GEMINI_CLI {
+        let url = if base.contains("/v1beta") || base.contains("/v1") {
+            format!("{base}/models?pageSize=1")
+        } else {
+            format!("{base}/v1beta/models?pageSize=1")
+        };
+        (
+            url,
+            vec![("x-goog-api-key".to_string(), api_key.trim().to_string())],
+        )
+    } else {
+        let parsed_b = Url::parse(&base).map_err(|e| OAuthError::Protocol(e.to_string()))?;
+        let url = if parsed_b.path().is_empty() || parsed_b.path() == "/" {
+            format!("{base}/v1/models")
+        } else if base.ends_with("/models") {
+            base.clone()
+        } else {
+            format!("{base}/models")
+        };
+        (
+            url,
+            vec![("Authorization".to_string(), format!("Bearer {}", api_key.trim()))],
+        )
+    };
+
+    let header_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let sw = std::time::Instant::now();
+    let (status, body) = crate::agy_accounts::http_probe_custom_relay_endpoint(
+        connector,
+        relay,
+        landing,
+        iso,
+        &probe_url,
+        &header_refs,
+        if relay.is_some() { 14 } else { 10 },
+        is_local_private,
+    )
+    .await?;
+    let latency_ms = sw.elapsed().as_millis().max(1) as i32;
+
+    if (200..300).contains(&status) {
+        let model_count = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+            v.get("data")
+                .or_else(|| v.get("models"))
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+        });
+        let detail = match model_count {
+            Some(cnt) => format!("中转连通且鉴权通过（{latency_ms} ms · 可见 {cnt} 个模型）"),
+            None => format!("中转连通且鉴权通过（{latency_ms} ms）"),
+        };
+        return Ok(ApiKeyProbeOutcome {
+            ok: true,
+            revoked: false,
+            latency_ms,
+            detail,
+            model_count,
+        });
+    }
+    if status == 401 || status == 403 {
+        return Ok(ApiKeyProbeOutcome {
+            ok: false,
+            revoked: true,
+            latency_ms,
+            detail: format!("API Key 鉴权被中转端点拒绝 (HTTP {status})，请检查密钥或鉴权头模式"),
+            model_count: None,
+        });
+    }
+    if status == 429 {
+        return Err(OAuthError::RateLimited(format!(
+            "中转端点返回限流 (HTTP 429 · {latency_ms} ms)"
+        )));
+    }
+    if status == 404 || status == 405 {
+        return Ok(ApiKeyProbeOutcome {
+            ok: true,
+            revoked: false,
+            latency_ms,
+            detail: format!("中转网关可达（{latency_ms} ms · 端点未暴露 /models 列表，HTTP {status}）"),
+            model_count: None,
+        });
+    }
+    Err(OAuthError::Network(format!(
+        "中转端点异常响应 (HTTP {status} · {latency_ms} ms)"
+    )))
 }
 
 // ==================== 6. 通用多平台导入解析器（auth.json / .credentials.json / API Key / 分隔行） ====================
