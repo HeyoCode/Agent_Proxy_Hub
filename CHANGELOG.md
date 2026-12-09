@@ -2,6 +2,20 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.8.3] - 2026-12-09
+
+### 🔧 修复 Antigravity 配额失真（假 100% 覆写）与多项边界同步缺陷
+- **锁定 Antigravity 唯一权威配额端点，根治全 `100%` 假满额污染**：
+  - 移除对独立空消费池 `cloudcode-pa.googleapis.com` 的静默配额回退，严格锁定与官方客户端一致的 `daily-cloudcode-pa.googleapis.com`；当主端点遇双跳波动或超时不可用时坚持 Fail-Close，原样保留既有真实配额快照与 `fetchedAt`，绝不覆写成全 `100%` 假满额。
+  - 将瞬态网络/TLS 错误（含 `cannot decrypt peer's message`、连接重置、超时）重试次数提升至 `3` 次（退避 `250ms → 600ms`），并将 `loadCodeAssist / retrieveUserQuotaSummary / fetchAvailableModels` 单次超时放宽至 `10s / 10s / 8s`、外层总超时提至 `28s`，适配双跳与住宅代理延迟。
+- **修复切号预检配额未落盘、空桶擦空与 Proto3 归零丢失**：
+  - 修复一键切号 `api_switch_agy_account` 写回遗漏，切号预检拉回的最新 `quota / plan_tier / provider_meta` 立即持久化展示，不再滞留旧缓存；若 `loadCodeAssist` 成功但配额接口瞬时返回空桶，自动保留已有有效槽位与同步时间。
+  - 兼容 Google Proto3 JSON 序列化在配额归零（`0%`）时省略 `remainingFraction` 的协议行为，确保准确展示 `0%` 并联动阻断同族 5h 槽位；升级 `fetchAvailableModels` 兜底模型匹配覆盖 Gemini 4（`neon / carbon / hydrogen`）主力模型。
+- **对齐同步时间口径与日志真实性**：
+  - 后台日志严格区分「已更新配额」与「仅续期 Token（配额暂不可用已保留旧缓存）」；前端账号卡片同步时间严格锚定 `quota.fetchedAt`，并为活跃卡片今日累计用量补充席位口径悬停提示。
+
+---
+
 ## [v2.8.2] - 2026-12-09
 
 ### ✨ 网络前置中转全链路修复与 `sing-box detour` 原生双跳
