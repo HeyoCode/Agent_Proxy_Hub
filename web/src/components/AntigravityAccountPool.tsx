@@ -7,6 +7,7 @@ import {
   OverviewResponse,
   api,
   formatCompactTokens,
+  formatQuotaBucketResetLabel,
   normalizeAgyQuotaBuckets
 } from '../api';
 import { AccountExportModal } from './AccountExportModal';
@@ -46,25 +47,29 @@ function formatTotpDisplay(code?: string | null): string {
   return `${code.slice(0, 3)} ${code.slice(3)}`;
 }
 
-function formatRelativeSync(iso?: string | null): string | null {
+function formatRelativeSync(iso: string | null | undefined, nowMs: number): string | null {
   if (!iso) return null;
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return null;
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
   if (diffSec < 45) return '刚刚同步';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前同步`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前同步`;
   return `${Math.floor(diffSec / 86400)} 天前同步`;
 }
 
-function formatExpiryLabel(expiryTimestamp: number, status: string): { text: string; tone: 'emerald' | 'amber' | 'coral' | 'slate' } {
+function formatExpiryLabel(
+  expiryTimestamp: number,
+  status: string,
+  nowMs: number
+): { text: string; tone: 'emerald' | 'amber' | 'coral' | 'slate' } {
   if (status === 'verify_required') return { text: '需完成验证', tone: 'amber' };
   if (status === 'region_blocked') return { text: '节点地区受限', tone: 'amber' };
   if (status === 'banned') return { text: '账号已封禁', tone: 'coral' };
   if (status === 'revoked') return { text: 'RT 已失效', tone: 'coral' };
   if (status === 'unverified') return { text: '待验活', tone: 'slate' };
   if (!expiryTimestamp || expiryTimestamp <= 0) return { text: 'RT 有效', tone: 'emerald' };
-  const diffMin = Math.round((expiryTimestamp * 1000 - Date.now()) / 60000);
+  const diffMin = Math.round((expiryTimestamp * 1000 - nowMs) / 60000);
   if (diffMin > 5) return { text: `Token 有效 · ${diffMin}m`, tone: 'emerald' };
   return { text: 'RT 有效 · 切号自动续期', tone: 'emerald' };
 }
@@ -136,7 +141,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'valid' | 'verify' | 'revoked'>('all');
 
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [verifyingIds, setVerifyingIds] = useState<Set<string>>(new Set());
+
+  // 每 30 秒推动一次本地相对时钟，使已启动倒计时与「X 分钟前同步」实时顺滑推进（零网络请求）
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNowMs(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [vaultHideSeconds, setVaultHideSeconds] = useState<number>(30);
   const [capturingLocal, setCapturingLocal] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
@@ -1108,7 +1120,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       ) : (
         <div className="agy-account-grid">
           {filteredAccounts.map((acct, idx) => {
-            const expInfo = formatExpiryLabel(acct.expiryTimestamp, acct.status);
+            const expInfo = formatExpiryLabel(acct.expiryTimestamp, acct.status, clockNowMs);
             const effectiveNodeId = acct.boundNodeId || agySeat?.boundNodeId || '';
             const boundNode = data.nodes.find(n => n.id === effectiveNodeId);
             const sharedIpCount = boundNode?.exitIp ? (ipUsageCount.get(boundNode.exitIp) ?? 0) : 0;
@@ -1124,7 +1136,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             const minRemainingPct = activePcts.length > 0 ? Math.min(...activePcts) : null;
             const isCritQuota = hasBlockedByWeekly || (minRemainingPct !== null && minRemainingPct <= 10);
             const isLowQuota = !isCritQuota && minRemainingPct !== null && minRemainingPct <= 20;
-            const syncRel = formatRelativeSync(acct.quota?.fetchedAt ?? acct.lastRefreshedAt);
+            const syncRel = formatRelativeSync(acct.quota?.fetchedAt ?? acct.lastRefreshedAt, clockNowMs);
             const showActiveTelemetry = acct.isActive && agyQuotaTelemetry && (agyQuotaTelemetry.todayTokens > 0 || (agyQuotaTelemetry.todayRequests ?? 0) > 0);
             const isSelected = selectedIds.has(acct.id);
 
@@ -1220,6 +1232,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       <div className="acc-quota-grid">
                         {buckets.slice(0, 4).map(b => {
                           const isBlocked = Boolean(b.blockedByWeekly);
+                          const resetDisp = formatQuotaBucketResetLabel(b, acct.quota?.fetchedAt, clockNowMs);
                           return (
                             <div key={b.key} className={`q-cell ${isBlocked ? 'is-blocked' : ''}`}>
                               <div className="q-metric-top">
@@ -1246,7 +1259,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                                         ? '周剩余'
                                         : '剩余配额'}
                                 </span>
-                                {!isBlocked && <span className="mono">{b.resetHint ?? '实时'}</span>}
+                                {!isBlocked && (
+                                  <span className="mono" title={resetDisp.title}>
+                                    {resetDisp.text}
+                                  </span>
+                                )}
                               </div>
                             </div>
                           );

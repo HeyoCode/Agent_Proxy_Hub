@@ -7,6 +7,7 @@ import {
   AccountSwitchStep,
   OverviewResponse,
   api,
+  formatQuotaBucketResetLabel,
   normalizeAgyQuotaBuckets,
   seatIdToAccountPlatform
 } from '../api';
@@ -481,24 +482,24 @@ const AVATAR_GRADIENTS = [
   'linear-gradient(135deg,#8B5CF6,#6366F1)'
 ];
 
-function formatRelativeSync(iso?: string | null): string | null {
+function formatRelativeSync(iso: string | null | undefined, nowMs: number): string | null {
   if (!iso) return null;
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return null;
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
   if (diffSec < 45) return '刚刚同步';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前同步`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前同步`;
   return `${Math.floor(diffSec / 86400)} 天前同步`;
 }
 
-function formatExpiryBadge(acct: AccountPublicDto): { text: string; tone: 'emerald' | 'indigo' | 'coral' | 'slate' } {
+function formatExpiryBadge(acct: AccountPublicDto, nowMs: number): { text: string; tone: 'emerald' | 'indigo' | 'coral' | 'slate' } {
   if (acct.authMode === 'api_key') return { text: 'Vault 已加密', tone: 'indigo' };
   if (acct.status === 'banned') return { text: '已封禁 · 已跳过', tone: 'coral' };
   if (acct.status === 'revoked') return { text: 'Token 已失效', tone: 'coral' };
   if (acct.status === 'unverified') return { text: '待验活', tone: 'slate' };
   if (!acct.expiryTimestamp || acct.expiryTimestamp <= 0) return { text: '凭据有效', tone: 'emerald' };
-  const diffMin = Math.round((acct.expiryTimestamp * 1000 - Date.now()) / 60000);
+  const diffMin = Math.round((acct.expiryTimestamp * 1000 - nowMs) / 60000);
   if (diffMin >= 1440) return { text: `Token 有效 · ${Math.round(diffMin / 1440)}d`, tone: 'emerald' };
   if (diffMin > 5) return { text: `Token 有效 · ${diffMin}m`, tone: 'emerald' };
   return { text: 'RT 有效 · 切号自动续期', tone: 'emerald' };
@@ -571,7 +572,13 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
   const [regionEdition, setRegionEdition] = useState<'intl' | 'cn'>('intl');
   const [cliGroupExpanded, setCliGroupExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const [capturing, setCapturing] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNowMs(Date.now()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [switchBanner, setSwitchBanner] = useState<{ title: string; steps: AccountSwitchStep[] } | null>(null);
 
@@ -1761,7 +1768,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
           ) : (
             <div className="agy-account-grid">
               {accounts.map((acct, idx) => {
-                const expBadge = formatExpiryBadge(acct);
+                const expBadge = formatExpiryBadge(acct, clockNowMs);
                 const isApiKey = acct.authMode === 'api_key';
                 const effectiveNodeId = acct.boundNodeId || seat?.boundNodeId || '';
                 const boundNode = data.nodes.find(n => n.id === effectiveNodeId);
@@ -1770,7 +1777,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                 const isVaultOpen = openVaultId === acct.id;
                 const hasVault = Boolean(acct.hasApiKey || acct.hasPassword || acct.hasTotp || acct.hasRecoveryEmail);
                 const initial = (acct.email?.[0] || spec.shortCode[0]).toUpperCase();
-                const syncRel = formatRelativeSync(acct.quota?.fetchedAt ?? acct.lastRefreshedAt);
+                const syncRel = formatRelativeSync(acct.quota?.fetchedAt ?? acct.lastRefreshedAt, clockNowMs);
                 const buckets = activePlatform === 'gemini-cli'
                   ? normalizeAgyQuotaBuckets(acct.quota).buckets
                   : (acct.quota?.buckets ?? []);
@@ -1892,6 +1899,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                           {buckets.slice(0, 4).map(b => {
                             const isBlocked = Boolean(b.blockedByWeekly);
                             const isUnlimited = b.period === 'unlimited';
+                            const resetDisp = formatQuotaBucketResetLabel(b, acct.quota?.fetchedAt, clockNowMs);
                             return (
                               <div key={b.key} className={`q-cell ${isBlocked ? 'is-blocked' : ''}`}>
                                 <div className="q-metric-top">
@@ -1912,7 +1920,11 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                                   <span style={isBlocked ? { color: 'var(--accent-coral-text)' } : undefined}>
                                     {isBlocked ? '受 7d 上限阻断' : isUnlimited ? '无限制' : b.period === 'weekly' ? '周剩余' : '剩余'}
                                   </span>
-                                  {!isBlocked && <span className="mono">{b.resetHint ?? '实时'}</span>}
+                                  {!isBlocked && (
+                                    <span className="mono" title={resetDisp.title}>
+                                      {resetDisp.text}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                             );

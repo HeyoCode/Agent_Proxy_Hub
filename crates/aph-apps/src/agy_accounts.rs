@@ -2104,6 +2104,32 @@ fn format_reset_countdown(reset_iso: &str, now_ts: i64) -> Option<String> {
     }
 }
 
+/// 判断是否为 Google Cloud Code 满额（100%）未启动消耗时的惰性窗口占位 `resetTime`：
+/// 当配额为 100% 时，Google 会动态返回 `now + 5h00m`（或 `now + 7d`），并不代表倒计时已在推进；
+/// 识别后统一收敛为 `reset_at = None, reset_hint = "满额待用"`，避免界面一直停在 `5h00m 重置` 误导用户。
+fn is_full_lazy_window_placeholder(
+    pct: i32,
+    period: Option<&str>,
+    reset_iso: Option<&str>,
+    now_ts: i64,
+) -> bool {
+    if pct < 100 {
+        return false;
+    }
+    let Some(iso) = reset_iso else {
+        return true;
+    };
+    let Ok(dt) = DateTime::parse_from_rfc3339(iso) else {
+        return false;
+    };
+    let diff = dt.timestamp() - now_ts;
+    match period {
+        Some("5h") => (17_700..=18_300).contains(&diff), // 4h55m ~ 5h05m
+        Some("weekly") => (601_200..=608_400).contains(&diff), // 6d23h ~ 7d01h
+        _ => false,
+    }
+}
+
 fn tone_for_remaining_percent(pct: i32) -> String {
     if pct <= 15 {
         "critical".to_string()
@@ -2295,13 +2321,21 @@ pub fn parse_cloudcode_quota_summary(body: &str, now_ts: i64) -> Vec<AccountQuot
             _ => continue,
         };
 
+        let (final_reset_at, final_reset_hint) =
+            if is_full_lazy_window_placeholder(pct, Some(norm_period), reset_at.as_deref(), now_ts)
+            {
+                (None, Some("满额待用".to_string()))
+            } else {
+                (reset_at, reset_hint)
+            };
+
         let cand = AccountQuotaBucket {
             key: key.to_string(),
             label: label.to_string(),
             period: Some(norm_period.to_string()),
             remaining_percent: pct,
-            reset_at,
-            reset_hint,
+            reset_at: final_reset_at,
+            reset_hint: final_reset_hint,
             blocked_by_weekly: false,
             tone: tone_for_remaining_percent(pct),
         };
@@ -2384,13 +2418,20 @@ pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQ
             continue;
         };
 
+        let (final_reset_at, final_reset_hint) =
+            if is_full_lazy_window_placeholder(pct, period, reset_at.as_deref(), now_ts) {
+                (None, Some("满额待用".to_string()))
+            } else {
+                (reset_at, reset_hint)
+            };
+
         let cand = AccountQuotaBucket {
             key: key.to_string(),
             label: label.to_string(),
             period: period.map(str::to_string),
             remaining_percent: pct,
-            reset_at,
-            reset_hint,
+            reset_at: final_reset_at,
+            reset_hint: final_reset_hint,
             blocked_by_weekly: false,
             tone: tone_for_remaining_percent(pct),
         };
@@ -3444,6 +3485,27 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
         assert_eq!(sb[3].key, "claude:weekly");
         assert_eq!(sb[3].label, "Claude · 7d");
         assert_eq!(sb[3].remaining_percent, 0);
+
+        // 满额 100% 且 Google 返回 `now + 5h00m` 惰性占位时，应收敛为「满额待用」而非误导性 5h00m 假倒计时
+        let lazy_now = chrono::DateTime::parse_from_rfc3339("2026-12-09T04:29:06Z")
+            .unwrap()
+            .timestamp();
+        let lazy_json = r#"{
+            "buckets": [
+                { "bucketId": "gemini:5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "2026-12-09T09:29:06Z" },
+                { "bucketId": "gemini:weekly", "window": "weekly", "remainingFraction": 0.67, "resetTime": "2026-12-13T08:09:14Z" },
+                { "bucketId": "3p:5h", "window": "5h", "remainingFraction": 1.0 }
+            ]
+        }"#;
+        let lazy_buckets = parse_cloudcode_quota_summary(lazy_json, lazy_now);
+        assert_eq!(lazy_buckets[0].key, "gemini:5h");
+        assert!(lazy_buckets[0].reset_at.is_none());
+        assert_eq!(lazy_buckets[0].reset_hint.as_deref(), Some("满额待用"));
+        assert_eq!(lazy_buckets[1].key, "gemini:weekly");
+        assert!(lazy_buckets[1].reset_at.is_some());
+        assert_eq!(lazy_buckets[1].reset_hint.as_deref(), Some("4d3h 重置"));
+        assert_eq!(lazy_buckets[2].key, "claude:5h");
+        assert_eq!(lazy_buckets[2].reset_hint.as_deref(), Some("满额待用"));
     }
 
     #[test]

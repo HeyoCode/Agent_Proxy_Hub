@@ -234,6 +234,68 @@ export function normalizeAgyQuotaBuckets(quota?: AccountQuotaSnapshot | null): N
   return { buckets: canonical, isLegacyCache };
 }
 
+/**
+ * 格式化单个配额槽位的重置倒计时文案：
+ * - 满额 100% 且处于 Google 满窗口惰性占位（resetAt - fetchedAt ≈ 5h 或 7d，或无 resetAt）时统一展示「满额待用」
+ * - 已启动消耗（< 100%）且带 resetAt 时，直接基于当前本机时钟 nowMs 实时倒数，不必等待下一次 30m 刷新才跳动
+ */
+export function formatQuotaBucketResetLabel(
+  bucket: AccountQuotaBucket,
+  fetchedAtIso?: string | null,
+  nowMs: number = Date.now()
+): { text: string; title?: string } {
+  if (bucket.remainingPercent >= 100) {
+    if (!bucket.resetAt || bucket.resetHint === '满额待用') {
+      return {
+        text: '满额待用',
+        title: '配额满格未消耗；Google 仅在发出首次对话消耗后才启动重置倒计时'
+      };
+    }
+    const resetTs = Date.parse(bucket.resetAt);
+    const fetchedTs = fetchedAtIso ? Date.parse(fetchedAtIso) : NaN;
+    if (Number.isFinite(resetTs) && Number.isFinite(fetchedTs)) {
+      const deltaAtFetchSec = Math.round((resetTs - fetchedTs) / 1000);
+      const isLazy5h =
+        bucket.period === '5h' && deltaAtFetchSec >= 17700 && deltaAtFetchSec <= 18300;
+      const isLazyWeekly =
+        bucket.period === 'weekly' && deltaAtFetchSec >= 601200 && deltaAtFetchSec <= 608400;
+      if (isLazy5h || isLazyWeekly) {
+        return {
+          text: '满额待用',
+          title: '配额满格未消耗；Google 满额时始终返回满窗口占位时间，首次对话消耗后开始真正倒计时'
+        };
+      }
+    }
+  }
+
+  if (bucket.resetAt) {
+    const resetTs = Date.parse(bucket.resetAt);
+    if (Number.isFinite(resetTs)) {
+      const diffSec = Math.floor((resetTs - nowMs) / 1000);
+      if (diffSec <= 0) {
+        return {
+          text: '已到重置点',
+          title: '预计已到达官方重置时间，下次自动刷新或点击 ↻ 即可同步最新配额'
+        };
+      }
+      if (diffSec <= 60) {
+        return { text: '即将重置' };
+      }
+      const hours = Math.floor(diffSec / 3600);
+      const mins = Math.floor((diffSec % 3600) / 60);
+      if (hours >= 24) {
+        return { text: `${Math.floor(hours / 24)}d${hours % 24}h 重置` };
+      }
+      if (hours > 0) {
+        return { text: `${hours}h${String(mins).padStart(2, '0')}m 重置` };
+      }
+      return { text: `${mins}m 重置` };
+    }
+  }
+
+  return { text: bucket.resetHint ?? '实时' };
+}
+
 export interface AccountPublicDto {
   id: string;
   platform: string;
