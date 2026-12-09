@@ -1136,7 +1136,8 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             const minRemainingPct = activePcts.length > 0 ? Math.min(...activePcts) : null;
             const isCritQuota = hasBlockedByWeekly || (minRemainingPct !== null && minRemainingPct <= 10);
             const isLowQuota = !isCritQuota && minRemainingPct !== null && minRemainingPct <= 20;
-            const syncRel = formatRelativeSync(acct.quota?.fetchedAt ?? acct.lastRefreshedAt, clockNowMs);
+            // 同步时间口径严格锚定配额本身（acct.quota?.fetchedAt），避免仅刷新 Token 却误显「0 分钟前同步」
+            const syncRel = formatRelativeSync(acct.quota?.fetchedAt ?? null, clockNowMs);
             const showActiveTelemetry = acct.isActive && agyQuotaTelemetry && (agyQuotaTelemetry.todayTokens > 0 || (agyQuotaTelemetry.todayRequests ?? 0) > 0);
             const isSelected = selectedIds.has(acct.id);
 
@@ -1219,7 +1220,10 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                                 : 'Antigravity 官方分组配额')}
                       </span>
                       {showActiveTelemetry && agyQuotaTelemetry ? (
-                        <span className="mono">
+                        <span
+                          className="mono"
+                          title="当前 Antigravity 席位今日累计本地会话用量（切号时未勾选归零则延续当日累计）"
+                        >
                           今日 {formatCompactTokens(agyQuotaTelemetry.todayTokens)} · {agyQuotaTelemetry.todayRequests ?? 0} 次
                         </span>
                       ) : isLegacyQuota ? (

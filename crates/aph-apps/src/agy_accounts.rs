@@ -1565,9 +1565,10 @@ async fn http_json_over_node_with_options(
         } else {
             let mut last_err: Option<OAuthError> = None;
             let mut got_bytes: Option<Vec<u8>> = None;
-            for attempt in 0..2 {
+            const RETRY_DELAYS_MS: [u64; 2] = [250, 600];
+            for attempt in 0..3 {
                 if attempt > 0 {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1])).await;
                 }
                 let attempt_res: Result<Vec<u8>, OAuthError> = async {
                     let stream = connector
@@ -1608,14 +1609,16 @@ async fn http_json_over_node_with_options(
                     }
                     Err(e) => {
                         let msg_low = e.to_string().to_ascii_lowercase();
-                        let transient_tls = matches!(e, OAuthError::Network(_))
+                        let transient_net = matches!(e, OAuthError::Network(_))
                             && (msg_low.contains("cannot decrypt")
                                 || msg_low.contains("unexpected eof")
                                 || msg_low.contains("connection reset")
                                 || msg_low.contains("broken pipe")
-                                || msg_low.contains("close_notify"));
+                                || msg_low.contains("close_notify")
+                                || msg_low.contains("timed out")
+                                || msg_low.contains("超时"));
                         last_err = Some(e);
-                        if !transient_tls || attempt > 0 {
+                        if !transient_net || attempt >= 2 {
                             break;
                         }
                     }
@@ -1650,7 +1653,12 @@ async fn http_json_over_node_with_options(
         Ok((status_code, body_text))
     })
     .await
-    .map_err(|_| OAuthError::Network("经独立节点请求 Google OAuth 超时 (15s)".to_string()))?
+    .map_err(|_| {
+        OAuthError::Network(format!(
+            "经独立节点请求上游超时 ({}s)",
+            timeout_secs.max(3)
+        ))
+    })?
 }
 
 /// 面向自定义 API Key / 中转站端点的轻量 HTTP(S) 探针：
@@ -2071,10 +2079,10 @@ pub async fn fetch_google_userinfo(
 
 // ==================== 5. Google Cloud Code / Antigravity 实时订阅等级与官方分组配额查询 ====================
 
-/// 对标 Antigravity IDE / cockpit-tools：消费级与 Pro/Ultra 账号优先走 daily-cloudcode-pa，回退 prod
-const CLOUDCODE_ENDPOINTS: &[&str] = &[
+/// Antigravity 官方客户端唯一权威 Cloud Code 端点（与桌面端 LS_CLOUD_CODE_ENDPOINT 对齐）。
+/// 严禁回退至 cloudcode-pa.googleapis.com（其为独立未消费配额池，会返回全 100% 满额假数据覆盖真实已耗配额）。
+pub const CLOUDCODE_ENDPOINTS: &[&str] = &[
     "https://daily-cloudcode-pa.googleapis.com",
-    "https://cloudcode-pa.googleapis.com",
 ];
 
 const AGY_CLOUDCODE_IDE_VERSION: &str = "2.25.0";
@@ -2360,20 +2368,7 @@ pub fn parse_cloudcode_quota_summary(body: &str, now_ts: i64) -> Vec<AccountQuot
         if is_retired_argon_bucket(bucket_id) || is_retired_argon_bucket(&g_name) {
             continue;
         }
-        if obj.get("disabled").and_then(Value::as_bool) == Some(true)
-            && obj.get("remainingFraction").is_none()
-            && obj.get("remaining_fraction").is_none()
-        {
-            continue;
-        }
-        let Some(frac) = obj
-            .get("remainingFraction")
-            .or_else(|| obj.get("remaining_fraction"))
-            .and_then(Value::as_f64)
-        else {
-            continue;
-        };
-        let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as i32;
+        let is_disabled = obj.get("disabled").and_then(Value::as_bool) == Some(true);
         let reset_at = obj
             .get("resetTime")
             .or_else(|| obj.get("reset_time"))
@@ -2381,6 +2376,33 @@ pub fn parse_cloudcode_quota_summary(body: &str, now_ts: i64) -> Vec<AccountQuot
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let window_raw = obj.get("window").and_then(Value::as_str).unwrap_or("");
+        let explicit_frac = obj
+            .get("remainingFraction")
+            .or_else(|| obj.get("remaining_fraction"))
+            .and_then(Value::as_f64);
+        let has_positive_amount = obj
+            .get("remainingAmount")
+            .or_else(|| obj.get("remaining_amount"))
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v > 0.0);
+
+        if is_disabled && explicit_frac.is_none() {
+            continue;
+        }
+        // Proto3 JSON 序列化会省略默认值为 0.0 的标量浮点字段；当槽位彻底耗尽归零（0%）时，
+        // 上游仅保留 bucketId / window / resetTime 而省略 remainingFraction，需按 0.0 保留以触发 0% 与周限额联动阻断。
+        let frac = match explicit_frac {
+            Some(f) => f,
+            None if !has_positive_amount
+                && (reset_at.is_some()
+                    || (!bucket_id.is_empty() && !window_raw.trim().is_empty())) =>
+            {
+                0.0
+            }
+            None => continue,
+        };
+        let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as i32;
         let reset_hint = reset_at
             .as_deref()
             .and_then(|iso| format_reset_countdown(iso, now_ts));
@@ -2391,7 +2413,6 @@ pub fn parse_cloudcode_quota_summary(body: &str, now_ts: i64) -> Vec<AccountQuot
             .and_then(Value::as_str)
             .unwrap_or("");
         let desc = obj.get("description").and_then(Value::as_str).unwrap_or("");
-        let window_raw = obj.get("window").and_then(Value::as_str).unwrap_or("");
 
         // 解析周期（5h / weekly）
         let id_low = bucket_id.to_ascii_lowercase();
@@ -2511,16 +2532,24 @@ pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQ
         let Some(qi) = meta.get("quotaInfo").and_then(Value::as_object) else {
             continue;
         };
-        let Some(frac) = qi.get("remainingFraction").and_then(Value::as_f64) else {
-            continue;
-        };
-        let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as i32;
         let reset_at = qi
             .get("resetTime")
+            .or_else(|| qi.get("reset_time"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let frac = match qi
+            .get("remainingFraction")
+            .or_else(|| qi.get("remaining_fraction"))
+            .and_then(Value::as_f64)
+        {
+            Some(f) => f,
+            // Proto3 归零省略 remainingFraction 时若仍携带 resetTime，按 0% 耗尽处理
+            None if reset_at.is_some() => 0.0,
+            None => continue,
+        };
+        let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as i32;
         let reset_hint = reset_at
             .as_deref()
             .and_then(|iso| format_reset_countdown(iso, now_ts));
@@ -2539,12 +2568,24 @@ pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQ
             .to_ascii_lowercase();
         let combined = format!("{lower} {display_lower}");
 
+        // 排除补全/生图/向量等非主力对话模型；兼容 Gemini 4 (neon/carbon/hydrogen)、Gemini 3 与 Gemini 2.5 主力模型
+        let is_non_chat_aux = lower.starts_with("tab_")
+            || combined.contains("image")
+            || combined.contains("imagen")
+            || combined.contains("veo")
+            || combined.contains("embedding")
+            || combined.contains("nano-banana")
+            || combined.contains("nano banana");
+        if is_non_chat_aux {
+            continue;
+        }
+
         let (key, label) = if combined.contains("claude") {
             match period {
                 Some("weekly") => ("claude:weekly", "Claude · 7d"),
                 _ => ("claude:5h", "Claude · 5h"),
             }
-        } else if combined.contains("gemini") && combined.contains("pro") {
+        } else if combined.contains("gemini") {
             match period {
                 Some("weekly") => ("gemini:weekly", "Gemini · 7d"),
                 _ => ("gemini:5h", "Gemini · 5h"),
@@ -3084,7 +3125,7 @@ pub async fn probe_antigravity_cloudcode_state_with_endpoints(
             &url,
             &load_headers,
             Some(("application/json", &load_body)),
-            6,
+            10,
             allow_loopback_http,
         )
         .await
@@ -3263,7 +3304,7 @@ pub async fn probe_antigravity_cloudcode_state_with_endpoints(
             &summary_url,
             &cc_headers,
             Some(("application/json", &proj_body)),
-            5,
+            10,
             allow_loopback_http,
         )
         .await
@@ -3296,7 +3337,7 @@ pub async fn probe_antigravity_cloudcode_state_with_endpoints(
                 &models_url,
                 &cc_headers,
                 Some(("application/json", &proj_body)),
-                5,
+                8,
                 allow_loopback_http,
             )
             .await
@@ -3909,5 +3950,93 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
             }
             other => panic!("expected VerifyRequired, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cloudcode_authority_endpoint_proto3_zero_and_gemini4_fallback_guards() {
+        // 1. 权威端点必须严格收口为 daily-cloudcode-pa，禁止回退 cloudcode-pa 导致全 100% 假配额污染
+        assert_eq!(
+            CLOUDCODE_ENDPOINTS,
+            &["https://daily-cloudcode-pa.googleapis.com"]
+        );
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T13:00:00Z")
+            .unwrap()
+            .timestamp();
+
+        // 2. Proto3 序列化省略 remainingFraction=0.0 时必须按 0% 保留，并触发周配额耗尽阻断 5h
+        let proto3_zero_json = r#"{
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-weekly",
+                            "displayName": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "resetTime": "2026-12-13T08:00:00Z"
+                        },
+                        {
+                            "bucketId": "gemini-5h",
+                            "displayName": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "resetTime": "2026-12-09T13:55:00Z",
+                            "remainingFraction": 0.06
+                        }
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        { "bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1 },
+                        { "bucketId": "3p-5h", "window": "5h", "disabled": true }
+                    ]
+                }
+            ]
+        }"#;
+        let buckets = parse_cloudcode_quota_summary(proto3_zero_json, now);
+        let g_weekly = buckets.iter().find(|b| b.key == "gemini:weekly").expect("gemini:weekly");
+        assert_eq!(g_weekly.remaining_percent, 0);
+        assert_eq!(g_weekly.tone, "critical");
+        assert_eq!(g_weekly.reset_at.as_deref(), Some("2026-12-13T08:00:00Z"));
+        let g_5h = buckets.iter().find(|b| b.key == "gemini:5h").expect("gemini:5h");
+        assert_eq!(g_5h.remaining_percent, 6);
+        assert!(g_5h.blocked_by_weekly);
+        assert_eq!(g_5h.tone, "critical");
+        // disabled=true 且缺失 remainingFraction 的空桶仍被过滤
+        assert!(buckets.iter().all(|b| b.key != "claude:5h"));
+
+        // 3. fetchAvailableModels 兜底需兼容 Gemini 4 新命名（neon/carbon/hydrogen）与省略 0%，过滤生图/补全模型
+        let g4_models_json = r#"{
+            "models": {
+                "gemini-4-neon-high": {
+                    "displayName": "Gemini 4 Neon (High)",
+                    "quotaInfo": { "remainingFraction": 0.43, "resetTime": "2026-12-13T08:00:00Z" }
+                },
+                "gemini-4-hydrogen-high": {
+                    "displayName": "Gemini 4 Hydrogen (High)",
+                    "quotaInfo": { "resetTime": "2026-12-09T13:55:00Z" }
+                },
+                "gemini-3.1-flash-image": {
+                    "displayName": "Gemini 3.1 Flash Image",
+                    "quotaInfo": { "remainingFraction": 1.0, "resetTime": "2026-12-09T18:00:00Z" }
+                },
+                "tab_flash_lite_preview": {
+                    "quotaInfo": { "remainingFraction": 1.0 }
+                },
+                "claude-opus-5-5-high": {
+                    "displayName": "Claude Opus 5.5 (High)",
+                    "quotaInfo": { "remainingFraction": 0.88, "resetTime": "2026-12-09T17:00:00Z" }
+                }
+            }
+        }"#;
+        let mb = parse_cloudcode_available_models(g4_models_json, now);
+        let mg_weekly = mb.iter().find(|b| b.key == "gemini:weekly").expect("gemini:weekly from g4");
+        assert_eq!(mg_weekly.remaining_percent, 43);
+        let mg_5h = mb.iter().find(|b| b.key == "gemini:5h").expect("gemini:5h proto3 zero from g4");
+        assert_eq!(mg_5h.remaining_percent, 0);
+        assert_eq!(mg_5h.tone, "critical");
+        let mc_5h = mb.iter().find(|b| b.key == "claude:5h").expect("claude:5h");
+        assert_eq!(mc_5h.remaining_percent, 88);
     }
 }

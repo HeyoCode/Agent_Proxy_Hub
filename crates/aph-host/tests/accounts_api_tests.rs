@@ -2707,3 +2707,276 @@ async fn api_key_custom_relay_full_lifecycle_codex_gemini_claude_and_live_probe(
     relay_handle.abort();
     srv.shutdown();
 }
+
+/// 回归验证：
+/// 1. Antigravity 一键切号在关闭 IDE 前的预检若拉回最新配额（如 43% / 6%），必须同步落盘回写至账号记录，不再滞留旧 100% 缓存；
+/// 2. 后续 Cloud Code 主端点返回 503 不可用或空桶时，必须原样保留既有有效配额与 fetchedAt，绝不擦空或覆盖假 100%。
+#[tokio::test]
+async fn antigravity_switch_persists_preflight_quota_and_transient_failure_preserves_cache() {
+    use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
+
+    let tmp_hub = TempDir::new().expect("tmp hub");
+    let tmp_home = TempDir::new().expect("tmp home");
+
+    let oauth_app = Router::new()
+        .route(
+            "/token",
+            post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "access_token": "ya29.quota-regression-at",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/userinfo",
+            get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "email": "quota.switch@gmail.com",
+                        "name": "Quota Switch User"
+                    })),
+                )
+            }),
+        );
+    let oauth_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind oauth");
+    let oauth_port = oauth_listener.local_addr().unwrap().port();
+    let oauth_handle = tokio::spawn(async move {
+        let _ = axum::serve(oauth_listener, oauth_app).await;
+    });
+    let mock_oauth_base = format!("http://127.0.0.1:{oauth_port}");
+
+    // mode: "full_100" | "real_43_6" | "empty_buckets" | "down_503"
+    let cc_mode = Arc::new(Mutex::new("full_100".to_string()));
+    let cc_mode_load = Arc::clone(&cc_mode);
+    let cc_mode_quota = Arc::clone(&cc_mode);
+    let cc_app = Router::new()
+        .route(
+            "/v1internal:loadCodeAssist",
+            post(move || {
+                let mode = cc_mode_load.lock().unwrap().clone();
+                async move {
+                    if mode == "down_503" {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": { "code": 503, "message": "temporary unavailable" } })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                            "cloudaicompanionProject": "aicode-consumers"
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1internal:retrieveUserQuotaSummary",
+            post(move || {
+                let mode = cc_mode_quota.lock().unwrap().clone();
+                async move {
+                    match mode.as_str() {
+                        "full_100" => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "groups": [{
+                                    "displayName": "Gemini Models",
+                                    "buckets": [
+                                        { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 1.0 },
+                                        { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1.0 }
+                                    ]
+                                }]
+                            })),
+                        ),
+                        "real_43_6" => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "groups": [{
+                                    "displayName": "Gemini Models",
+                                    "buckets": [
+                                        {
+                                            "bucketId": "gemini-weekly",
+                                            "window": "weekly",
+                                            "resetTime": "2026-12-13T07:57:00Z",
+                                            "remainingFraction": 0.431
+                                        },
+                                        {
+                                            "bucketId": "gemini-5h",
+                                            "window": "5h",
+                                            "resetTime": "2026-12-09T13:55:00Z",
+                                            "remainingFraction": 0.062
+                                        }
+                                    ]
+                                }]
+                            })),
+                        ),
+                        "empty_buckets" => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({ "groups": [] })),
+                        ),
+                        _ => (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": { "code": 503, "message": "upstream timeout" } })),
+                        ),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1internal:fetchAvailableModels",
+            post(|| async {
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": { "code": 503, "message": "models unavailable" } })),
+                )
+            }),
+        );
+    let cc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cc");
+    let cc_port = cc_listener.local_addr().unwrap().port();
+    let cc_handle = tokio::spawn(async move {
+        let _ = axum::serve(cc_listener, cc_app).await;
+    });
+    let mock_cc_base = format!("http://127.0.0.1:{cc_port}");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub");
+
+    {
+        let mut ep = srv.coordinator.oauth_endpoint_override.lock().unwrap();
+        *ep = Some((
+            format!("{mock_oauth_base}/token"),
+            format!("{mock_oauth_base}/userinfo"),
+        ));
+        let mut cc_ep = srv.coordinator.cloudcode_endpoint_override.lock().unwrap();
+        *cc_ep = Some(mock_cc_base);
+    }
+
+    let base = srv.base_url();
+    let client = Client::new();
+
+    // 1. 首次导入拿到旧快照 100% / 100%
+    let imp: Value = client
+        .post(format!("{base}/api/accounts/antigravity/import-rt"))
+        .json(&json!({ "rawText": "quota.switch@gmail.com----1//0gQuotaSwitchRT1234567890" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let acct_id = imp["accounts"][0]["id"].as_str().unwrap().to_string();
+    let init_buckets = imp["accounts"][0]["quota"]["buckets"].as_array().unwrap();
+    assert!(init_buckets.iter().all(|b| b["remainingPercent"] == 100));
+
+    // 2. 切号时远端配额已变为 43% (weekly) / 6% (5h) -> 切号完成后必须立即写回持久化，不能滞留旧 100%
+    *cc_mode.lock().unwrap() = "real_43_6".to_string();
+    let sw_resp = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_id}/switch"))
+        .json(&json!({ "autoRestart": false, "syncSeatNode": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw_resp.status().as_u16(), 200);
+
+    let list_after_switch: Value = client
+        .get(format!("{base}/api/accounts/antigravity"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let acct_after_switch = &list_after_switch["accounts"][0];
+    let sw_buckets = acct_after_switch["quota"]["buckets"].as_array().unwrap();
+    let sw_5h = sw_buckets.iter().find(|b| b["key"] == "gemini:5h").unwrap();
+    let sw_7d = sw_buckets.iter().find(|b| b["key"] == "gemini:weekly").unwrap();
+    assert_eq!(sw_5h["remainingPercent"], 6);
+    assert_eq!(sw_7d["remainingPercent"], 43);
+    let saved_fetched_at = acct_after_switch["quota"]["fetchedAt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. 模拟 loadCodeAssist 200 但配额接口瞬时返回空桶 -> 必须保留 43% / 6% 与原 fetchedAt 不擦空
+    *cc_mode.lock().unwrap() = "empty_buckets".to_string();
+    let ref_empty = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_id}/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ref_empty.status().as_u16(), 200);
+    let list_after_empty: Value = client
+        .get(format!("{base}/api/accounts/antigravity"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let empty_buckets = list_after_empty["accounts"][0]["quota"]["buckets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        empty_buckets.iter().find(|b| b["key"] == "gemini:5h").unwrap()["remainingPercent"],
+        6
+    );
+    assert_eq!(
+        empty_buckets.iter().find(|b| b["key"] == "gemini:weekly").unwrap()["remainingPercent"],
+        43
+    );
+    assert_eq!(
+        list_after_empty["accounts"][0]["quota"]["fetchedAt"].as_str(),
+        Some(saved_fetched_at.as_str())
+    );
+
+    // 4. 模拟 Cloud Code 整体 503 不可用 -> 依然完整保留 43% / 6% 与原 fetchedAt
+    *cc_mode.lock().unwrap() = "down_503".to_string();
+    let ref_down = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_id}/refresh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ref_down.status().as_u16(), 200);
+    let list_after_down: Value = client
+        .get(format!("{base}/api/accounts/antigravity"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let down_buckets = list_after_down["accounts"][0]["quota"]["buckets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        down_buckets.iter().find(|b| b["key"] == "gemini:5h").unwrap()["remainingPercent"],
+        6
+    );
+    assert_eq!(
+        down_buckets.iter().find(|b| b["key"] == "gemini:weekly").unwrap()["remainingPercent"],
+        43
+    );
+    assert_eq!(
+        list_after_down["accounts"][0]["quota"]["fetchedAt"].as_str(),
+        Some(saved_fetched_at.as_str())
+    );
+
+    oauth_handle.abort();
+    cc_handle.abort();
+    srv.shutdown();
+}

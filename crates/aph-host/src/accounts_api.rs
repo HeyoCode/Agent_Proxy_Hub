@@ -226,7 +226,7 @@ pub(crate) async fn probe_agy_cloudcode_outcome(
     }
 
     tokio::time::timeout(
-        Duration::from_secs(12),
+        Duration::from_secs(28),
         probe_antigravity_cloudcode_state(&coord.connector, relay, landing, iso, tok),
     )
     .await
@@ -265,7 +265,22 @@ pub(crate) fn apply_cloudcode_probe_to_account(
             if snapshot.plan_tier.is_some() {
                 acct.plan_tier = snapshot.plan_tier.clone();
             }
-            acct.quota = Some(snapshot);
+            // 若本次仅 loadCodeAssist 成功但配额接口瞬时返回空桶，且账号已有非空旧配额缓存，
+            // 严禁把旧有效槽位与 fetched_at 擦空，仅补充更新套餐标签。
+            if snapshot.buckets.is_empty()
+                && acct.quota.as_ref().is_some_and(|q| !q.buckets.is_empty())
+            {
+                if let Some(ref mut existing) = acct.quota {
+                    if snapshot.plan_tier.is_some() {
+                        existing.plan_tier = snapshot.plan_tier.clone();
+                    }
+                    if snapshot.plan_label.is_some() {
+                        existing.plan_label = snapshot.plan_label.clone();
+                    }
+                }
+            } else {
+                acct.quota = Some(snapshot);
+            }
             acct.status = "valid".to_string();
             acct.last_error = None;
             acct.provider_meta.remove("verify_url");
@@ -2315,7 +2330,8 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
     let userinfo_cfg = userinfo_only_oauth_cfg(coord);
     let (local_active_email_hint, _) = coord.read_cached_local_active_hints();
     let mut changed = false;
-    let mut refreshed_cnt = 0usize;
+    let mut quota_updated_cnt = 0usize;
+    let mut token_only_cnt = 0usize;
     let mut migrated_cnt = 0usize;
 
     for (idx, (is_active, is_migration, is_keepalive, needs_identity_heal, id, rt, existing_at, exp_ts, bound_node_id)) in
@@ -2464,12 +2480,21 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
             }
         }
 
+        let probe_unavailable_reason = match &probe_outcome {
+            AgyCloudCodeProbeOutcome::Unavailable(reason) => Some(reason.clone()),
+            _ => None,
+        };
+        let probe_has_buckets = matches!(
+            &probe_outcome,
+            AgyCloudCodeProbeOutcome::Healthy { snapshot, .. } if !snapshot.buckets.is_empty()
+        );
         let has_probe_update = matches!(probe_outcome, AgyCloudCodeProbeOutcome::Healthy { .. })
             || is_deterministic_cloudcode_block(&probe_outcome);
 
         if has_probe_update || new_token_info.is_some() || healed_identity.is_some() {
             let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
+                let acct_email_for_log = acct.email.clone();
                 if let Some((at, idt, new_exp)) = new_token_info {
                     acct.access_token = Some(at);
                     if idt.is_some() {
@@ -2489,6 +2514,11 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                 let is_healthy_probe = apply_cloudcode_probe_to_account(acct, probe_outcome, true);
                 if is_healthy_probe {
                     acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                    if probe_has_buckets {
+                        quota_updated_cnt += 1;
+                    } else {
+                        token_only_cnt += 1;
+                    }
                     if is_migration
                         && acct
                             .quota
@@ -2499,13 +2529,24 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                     }
                 } else if has_probe_update {
                     acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                } else {
+                    token_only_cnt += 1;
+                    if let Some(reason) = probe_unavailable_reason.as_deref() {
+                        let safe_reason = HubEventLogger::redact_secrets(reason);
+                        HubEventLogger::default_logger().warn(
+                            "ACCOUNT",
+                            format!(
+                                "Antigravity 账号 ({acct_email_for_log}) 仅完成 Token 续期，配额探测暂不可用已保留旧缓存（出口={}）：{safe_reason}",
+                                landing.name
+                            ),
+                        );
+                    }
                 }
                 if email_healed {
                     let _ = deduplicate_accounts_locked(&mut d.accounts);
                 }
                 let _ = coord.store.save(&d);
                 changed = true;
-                refreshed_cnt += 1;
             }
             drop(d);
             // 每迁刷完一个账号立即推送前端修订号，避免等待整批结束
@@ -2513,7 +2554,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
         }
     }
 
-    if refreshed_cnt > 0 {
+    if quota_updated_cnt > 0 || token_only_cnt > 0 {
         let scope_label = if refresh_all {
             "全部同频".to_string()
         } else if inactive_mins > 0 {
@@ -2521,12 +2562,26 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
         } else {
             "当前激活号".to_string()
         };
-        HubEventLogger::default_logger().info(
-            "ACCOUNT",
-            format!(
-                "后台自动同步完成：已更新 {refreshed_cnt} 个 Antigravity 账号配额（含旧缓存升级迁刷 {migrated_cnt} 个 · 周期={interval_mins}m · 范围={scope_label}）",
-            ),
-        );
+        if quota_updated_cnt > 0 {
+            let token_suffix = if token_only_cnt > 0 {
+                format!(" · 另 {token_only_cnt} 个仅续期 Token（配额暂不可用已保留旧缓存）")
+            } else {
+                String::new()
+            };
+            HubEventLogger::default_logger().info(
+                "ACCOUNT",
+                format!(
+                    "后台自动同步完成：已更新 {quota_updated_cnt} 个 Antigravity 账号配额（含旧缓存升级迁刷 {migrated_cnt} 个{token_suffix} · 周期={interval_mins}m · 范围={scope_label}）",
+                ),
+            );
+        } else {
+            HubEventLogger::default_logger().info(
+                "ACCOUNT",
+                format!(
+                    "后台自动同步完成：仅续期 {token_only_cnt} 个 Antigravity 账号 Token（配额探测暂不可用，已保留既有缓存 · 周期={interval_mins}m · 范围={scope_label}）",
+                ),
+            );
+        }
     }
     changed
 }
@@ -3045,7 +3100,18 @@ pub async fn api_switch_agy_account(
             a.id_token = target_acct.id_token.clone();
             a.expiry_timestamp = target_acct.expiry_timestamp;
             a.status = target_acct.status.clone();
-            a.last_error = None;
+            a.last_error = if target_acct.status.eq_ignore_ascii_case("valid") {
+                None
+            } else {
+                target_acct.last_error.clone()
+            };
+            a.provider_meta = target_acct.provider_meta.clone();
+            if target_acct.plan_tier.is_some() {
+                a.plan_tier = target_acct.plan_tier.clone();
+            }
+            if target_acct.quota.is_some() {
+                a.quota = target_acct.quota.clone();
+            }
             a.last_refreshed_at = target_acct.last_refreshed_at;
             a.last_switched_at = Some(Local::now().fixed_offset());
         }
