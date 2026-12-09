@@ -6,6 +6,7 @@ pub mod coordinator;
 pub mod multi_accounts_api;
 pub mod requests;
 pub mod server;
+pub mod verify_browser;
 
 pub use coordinator::{
     build_cli_snippets, build_effective_seats, seat_id_to_smart_quota_platform,

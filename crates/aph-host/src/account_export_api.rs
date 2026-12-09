@@ -344,6 +344,8 @@ pub async fn api_export_accounts(
             filtered.retain(|a| {
                 !a.status.eq_ignore_ascii_case("revoked")
                     && !a.status.eq_ignore_ascii_case("banned")
+                    && !a.status.eq_ignore_ascii_case("verify_required")
+                    && !a.status.eq_ignore_ascii_case("region_blocked")
             });
         }
         (filtered, d.nodes.clone(), active, slug, label)

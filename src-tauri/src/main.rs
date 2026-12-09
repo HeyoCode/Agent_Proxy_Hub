@@ -451,6 +451,17 @@ async fn desktop_bridge_command(
                 let _ = open_url_in_default_browser(u);
             }
         }
+        "window:requestAttention" => {
+            if let Some(main) = app.get_webview_window("main") {
+                let is_focused = main.is_focused().unwrap_or(false);
+                let is_visible = main.is_visible().unwrap_or(false);
+                let is_minimized = main.is_minimized().unwrap_or(false);
+                if !is_focused || !is_visible || is_minimized {
+                    let _ = main
+                        .request_user_attention(Some(tauri::UserAttentionType::Informational));
+                }
+            }
+        }
         "tray:openMain" | "mini:openMain" => {
             show_main_window(&app);
         }

@@ -157,6 +157,10 @@ export const TrayQuickPanel: React.FC = () => {
     : '自动扫描中';
   const tunnelBypassed = (overview?.excludedVirtualNics?.length ?? 0) > 0;
   const project = overview?.project;
+  const pendingVerifyAccounts = (overview?.accountPool?.accounts ?? []).filter(
+    a => a.status === 'verify_required' || a.status === 'region_blocked'
+  );
+  const activeVerifyAccount = pendingVerifyAccounts.find(a => a.isActive) ?? null;
 
   return (
     <div ref={rootRef} className="tray-panel-shell">
@@ -180,6 +184,21 @@ export const TrayQuickPanel: React.FC = () => {
           {tunnelBypassed ? 'Clash / 隧道已绕过' : '系统代理零改动'}
         </span>
       </div>
+
+      {pendingVerifyAccounts.length > 0 && (
+        <button
+          type="button"
+          className="tray-verify-alert"
+          onClick={() => sendWindowCommand({ type: 'tray:openMain' })}
+        >
+          <span>
+            {activeVerifyAccount
+              ? `⚠ 当前 Antigravity 账号 (${maskEmail(activeVerifyAccount.email, privacyMode)}) 需完成验证`
+              : `⚠ 检测到 ${pendingVerifyAccounts.length} 个 Antigravity 账号待验证`}
+          </span>
+          <span className="tray-verify-alert-cta">去处理 →</span>
+        </button>
+      )}
 
       {/* AI 席位独立开关列表（展示核心席位 + 所有已启用/已接管席位） */}
       <div className="tray-seat-list" style={{ maxHeight: 332, overflowY: 'auto' }}>

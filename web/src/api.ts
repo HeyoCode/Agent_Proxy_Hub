@@ -246,8 +246,10 @@ export interface AccountPublicDto {
   planTier?: string | null;
   quota?: AccountQuotaSnapshot | null;
   boundNodeId?: string | null;
-  status: 'active' | 'valid' | 'revoked' | 'banned' | 'unverified' | string;
+  status: 'active' | 'valid' | 'verify_required' | 'region_blocked' | 'revoked' | 'banned' | 'unverified' | string;
   lastError?: string | null;
+  verifyUrl?: string | null;
+  verifyReason?: string | null;
   expiryTimestamp: number;
   isActive: boolean;
   hasRefreshToken: boolean;
@@ -1129,7 +1131,10 @@ export const api = {
       { method: 'POST' },
       30000
     ),
-  switchAgyAccount: (id: string, body?: { autoRestart?: boolean; resetUsageAnchor?: boolean; syncSeatNode?: boolean }) =>
+  switchAgyAccount: (
+    id: string,
+    body?: { autoRestart?: boolean; resetUsageAnchor?: boolean; syncSeatNode?: boolean; forceSwitch?: boolean }
+  ) =>
     requestJson<{
       ok: boolean;
       switchedEmail: string;
@@ -1143,6 +1148,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body ?? { autoRestart: true, syncSeatNode: true })
     }, 30000),
+  launchAgyVerifyBrowser: (id: string, body?: { mode?: 'verify' | 'reauth' }) =>
+    requestJson<{
+      ok: boolean;
+      alreadyRunning?: boolean;
+      mode: 'verify' | 'reauth' | string;
+      nodeName: string;
+      browserLabel: string;
+      proxyPort: number;
+      targetUrl: string;
+      sessionId?: string | null;
+      message: string;
+    }>(`/api/accounts/antigravity/${encodeURIComponent(id)}/verify-browser`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? { mode: 'verify' })
+    }, 20000),
   startAgyOAuth: (body: { boundNodeId?: string; label?: string; openBrowser?: boolean }) =>
     requestJson<{ sessionId: string; authUrl: string; redirectUri: string; status: string; message?: string }>(
       '/api/accounts/antigravity/oauth/start',

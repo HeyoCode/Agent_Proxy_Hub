@@ -16,6 +16,7 @@ use crate::multi_accounts_api::{
 };
 use crate::coordinator::{build_effective_seats, HubCoordinator, HubHostOptions};
 use crate::requests::*;
+use crate::verify_browser::api_launch_agy_verify_browser;
 use aph_core::{
     new_short_hex, utc_now_fixed, HubEventLogger, HubStateDocument, ModelPricingRule,
     ProjectMetadata, ProxyNode, ProxyProtocol, QuotaBudgetSettings, SeatQuotaRule,
@@ -140,6 +141,10 @@ pub fn build_router(coord: Arc<HubCoordinator>, wwwroot: Option<PathBuf>) -> Rou
         .route(
             "/api/accounts/antigravity/{id}/switch",
             post(api_switch_agy_account),
+        )
+        .route(
+            "/api/accounts/antigravity/{id}/verify-browser",
+            post(api_launch_agy_verify_browser),
         )
         // 3.4 统一多应用账号管理（Phase 1：Codex / ChatGPT + Claude Code + Gemini CLI + Antigravity 兼容）
         .route("/api/accounts/platforms", get(api_list_platforms))

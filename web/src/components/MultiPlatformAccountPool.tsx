@@ -11,7 +11,7 @@ import {
   seatIdToAccountPlatform
 } from '../api';
 import { AccountExportModal } from './AccountExportModal';
-import { AntigravityAccountPool } from './AntigravityAccountPool';
+import { AgyVerifyFocusTarget, AntigravityAccountPool } from './AntigravityAccountPool';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { SeatBrandIcon } from './Icons';
 import { TierBadge } from './TierBadge';
@@ -22,6 +22,7 @@ interface Props {
   selectedSeatId?: string;
   onSelectSeat?: (seatId: string) => void;
   privacyMode?: boolean;
+  focusVerifyTarget?: AgyVerifyFocusTarget | null;
   onReload: () => Promise<void>;
   onOpenSettings?: () => void;
   onToast: (msg: string) => void;
@@ -513,6 +514,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
   selectedSeatId,
   onSelectSeat,
   privacyMode = false,
+  focusVerifyTarget,
   onReload,
   onOpenSettings,
   onToast
@@ -524,6 +526,13 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     const mapped = seatIdToAccountPlatform(selectedSeatId);
     if (mapped) setActivePlatform(mapped);
   }, [selectedSeatId]);
+
+  useEffect(() => {
+    if (focusVerifyTarget) {
+      setActivePlatform('antigravity');
+      onSelectSeat?.('agy');
+    }
+  }, [focusVerifyTarget?.seq]);
 
   const poolMap = useMemo(() => {
     const map = new Map<string, { totalCount: number; activeEmail?: string | null; cooldownRemainingSecs?: number; accounts: AccountPublicDto[] }>();
@@ -1362,6 +1371,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
           selectedAccountIds={selectedAccountIds}
           onChangeSelectedAccountIds={setSelectedAccountIds}
           onOpenExport={openExportModal}
+          focusVerifyTarget={focusVerifyTarget}
           onReload={onReload}
           onOpenSettings={onOpenSettings}
           onToast={onToast}

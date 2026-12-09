@@ -61,6 +61,10 @@ export const FloatingMiniCard: React.FC = () => {
   const txSec = snaps.reduce((acc, s) => acc + (s.bytesTxPerSec ?? 0), 0);
   const rxSec = snaps.reduce((acc, s) => acc + (s.bytesRxPerSec ?? 0), 0);
   const activeConns = snaps.reduce((acc, s) => acc + (s.activeConnections ?? 0), 0);
+  const agyVerifyPending = (data?.accountPool?.accounts ?? []).filter(
+    a => a.status === 'verify_required' || a.status === 'region_blocked'
+  );
+  const activeAgyNeedsVerify = agyVerifyPending.some(a => a.isActive);
 
   const postMini = (msg: NativeBridgePayload) => {
     if (isDesktopShell()) {
@@ -130,7 +134,21 @@ export const FloatingMiniCard: React.FC = () => {
 
       <div className="mini-metrics-row num">
         <span>实时 ↑{formatRate(txSec)} ↓{formatRate(rxSec)}</span>
-        {data?.quotaSummary ? (
+        {agyVerifyPending.length > 0 ? (
+          <button
+            type="button"
+            className="pill-tag tag-amber"
+            style={{ padding: '1px 7px', fontSize: 10, border: 'none', cursor: 'pointer' }}
+            title={
+              activeAgyNeedsVerify
+                ? '当前使用中的 Antigravity 账号需完成 Google 验证，点击回到主控台一键隔离过验'
+                : `检测到 ${agyVerifyPending.length} 个 Antigravity 账号需完成验证，点击回主控台处理`
+            }
+            onClick={() => postMini({ type: 'mini:openMain' })}
+          >
+            {activeAgyNeedsVerify ? '⚠ 当前号需验证' : `⚠ ${agyVerifyPending.length} 号待验证`}
+          </button>
+        ) : data?.quotaSummary ? (
           <span
             className={`pill-tag ${data.quotaSummary.headlineTone === 'critical' ? 'tag-coral' : (data.quotaSummary.headlineTone === 'warn' ? 'tag-amber' : 'tag-indigo')}`}
             style={{ padding: '1px 6px', fontSize: 10 }}

@@ -14,12 +14,20 @@ import { CustomSelect, SelectOption } from './CustomSelect';
 import { TierBadge } from './TierBadge';
 import { maskEmail, maskIp, maskSensitiveText } from '../privacy';
 
+export interface AgyVerifyFocusTarget {
+  accountId?: string;
+  openVault?: boolean;
+  filterVerify?: boolean;
+  seq: number;
+}
+
 interface Props {
   data: OverviewResponse;
   privacyMode?: boolean;
   selectedAccountIds?: Set<string>;
   onChangeSelectedAccountIds?: React.Dispatch<React.SetStateAction<Set<string>>>;
   onOpenExport?: (opts?: { singleAccountId?: string }) => void;
+  focusVerifyTarget?: AgyVerifyFocusTarget | null;
   onReload: () => Promise<void>;
   onOpenSettings?: () => void;
   onToast: (msg: string) => void;
@@ -50,6 +58,9 @@ function formatRelativeSync(iso?: string | null): string | null {
 }
 
 function formatExpiryLabel(expiryTimestamp: number, status: string): { text: string; tone: 'emerald' | 'amber' | 'coral' | 'slate' } {
+  if (status === 'verify_required') return { text: '需完成验证', tone: 'amber' };
+  if (status === 'region_blocked') return { text: '节点地区受限', tone: 'amber' };
+  if (status === 'banned') return { text: '账号已封禁', tone: 'coral' };
   if (status === 'revoked') return { text: 'RT 已失效', tone: 'coral' };
   if (status === 'unverified') return { text: '待验活', tone: 'slate' };
   if (!expiryTimestamp || expiryTimestamp <= 0) return { text: 'RT 有效', tone: 'emerald' };
@@ -64,6 +75,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   selectedAccountIds: controlledSelectedIds,
   onChangeSelectedAccountIds,
   onOpenExport,
+  focusVerifyTarget,
   onReload,
   onOpenSettings,
   onToast
@@ -121,12 +133,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const [autoRestart, setAutoRestart] = useState(true);
   const [resetUsageAnchor, setResetUsageAnchor] = useState(false);
   const [searchText, setSearchText] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'valid' | 'revoked'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'valid' | 'verify' | 'revoked'>('all');
 
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [verifyingIds, setVerifyingIds] = useState<Set<string>>(new Set());
+  const [vaultHideSeconds, setVaultHideSeconds] = useState<number>(30);
   const [capturingLocal, setCapturingLocal] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [switchBanner, setSwitchBanner] = useState<{ title: string; steps: AccountSwitchStep[] } | null>(null);
+  const handledFocusSeqRef = useRef<number>(0);
 
   // 折叠加密凭据抽屉状态（单次按需解密 + 30 秒自动收起 + TOTP 实时倒计时）
   const [openVaultId, setOpenVaultId] = useState<string | null>(null);
@@ -210,11 +225,26 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     return counts;
   }, [accounts, data.nodes, agySeat?.boundNodeId]);
 
+  const verifyPendingCount = useMemo(
+    () => accounts.filter(a => a.status === 'verify_required' || a.status === 'region_blocked').length,
+    [accounts]
+  );
+
   const filteredAccounts = useMemo(() => {
     const kw = searchText.trim().toLowerCase();
     return accounts.filter(a => {
-      if (statusFilter === 'valid' && a.status === 'revoked') return false;
-      if (statusFilter === 'revoked' && a.status !== 'revoked') return false;
+      if (
+        statusFilter === 'valid' &&
+        (a.status === 'revoked' || a.status === 'banned' || a.status === 'verify_required' || a.status === 'region_blocked')
+      ) {
+        return false;
+      }
+      if (statusFilter === 'verify' && a.status !== 'verify_required' && a.status !== 'region_blocked') {
+        return false;
+      }
+      if (statusFilter === 'revoked' && a.status !== 'revoked' && a.status !== 'banned') {
+        return false;
+      }
       if (!kw) return true;
       return `${a.email} ${a.label ?? ''} ${a.displayName ?? ''}`.toLowerCase().includes(kw);
     });
@@ -277,7 +307,12 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     setSelectedIds(prev => {
       const next = new Set(prev);
       for (const a of filteredAccounts) {
-        if (a.status !== 'revoked' && a.status !== 'banned') {
+        if (
+          a.status !== 'revoked' &&
+          a.status !== 'banned' &&
+          a.status !== 'verify_required' &&
+          a.status !== 'region_blocked'
+        ) {
           next.add(a.id);
         } else {
           next.delete(a.id);
@@ -425,17 +460,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     setRevealPassword(false);
     setRevealTotpSecret(false);
     setTotpRemain(0);
+    setVaultHideSeconds(30);
   }
 
-  async function handleToggleVault(acct: AccountPublicDto) {
-    if (openVaultId === acct.id) {
-      closeVaultDrawer();
-      return;
-    }
+  async function openVaultDrawerForAccount(acct: AccountPublicDto, autoHideSec = 30) {
     closeVaultDrawer();
     const seq = ++vaultReqSeqRef.current;
     openVaultIdRef.current = acct.id;
     setOpenVaultId(acct.id);
+    setVaultHideSeconds(autoHideSec);
     setLoadingVault(true);
     try {
       const secrets = await api.queryAgyAccountSecrets(acct.id);
@@ -444,7 +477,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       setTotpRemain(secrets.totpRemainingSec ?? 0);
       autoHideTimerRef.current = window.setTimeout(() => {
         closeVaultDrawer();
-      }, 30000);
+      }, autoHideSec * 1000);
     } catch (err) {
       if (vaultReqSeqRef.current !== seq) return;
       closeVaultDrawer();
@@ -453,6 +486,85 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       if (vaultReqSeqRef.current === seq) {
         setLoadingVault(false);
       }
+    }
+  }
+
+  async function handleToggleVault(acct: AccountPublicDto) {
+    if (openVaultId === acct.id) {
+      closeVaultDrawer();
+      return;
+    }
+    await openVaultDrawerForAccount(acct, 30);
+  }
+
+  // 当正在隔离过验的账号被后台自动检测恢复为 valid 时，自动清除进行中标记并收起验证护航凭据抽屉
+  useEffect(() => {
+    setVerifyingIds(prev => {
+      if (prev.size === 0) return prev;
+      let mutated = false;
+      const next = new Set(prev);
+      for (const id of prev) {
+        const cur = accounts.find(a => a.id === id);
+        if (!cur || cur.status === 'valid') {
+          next.delete(id);
+          mutated = true;
+        }
+      }
+      return mutated ? next : prev;
+    });
+    if (openVaultId && vaultHideSeconds > 30) {
+      const cur = accounts.find(a => a.id === openVaultId);
+      if (cur && cur.status === 'valid') {
+        closeVaultDrawer();
+      }
+    }
+  }, [accounts, openVaultId, vaultHideSeconds]);
+
+  // 接收跨页面顶部预警横幅的定位指令：切换筛选并自动展开目标账号的加密凭据抽屉（180s 护航）
+  useEffect(() => {
+    if (!focusVerifyTarget || focusVerifyTarget.seq === handledFocusSeqRef.current) return;
+    handledFocusSeqRef.current = focusVerifyTarget.seq;
+    if (focusVerifyTarget.filterVerify) {
+      setStatusFilter('verify');
+      setSearchText('');
+    } else if (focusVerifyTarget.accountId) {
+      setStatusFilter('all');
+      setSearchText('');
+    }
+    if (focusVerifyTarget.accountId) {
+      const target = accounts.find(a => a.id === focusVerifyTarget.accountId);
+      if (target) {
+        const hasTargetVault = target.hasPassword || target.hasTotp || target.hasRecoveryEmail;
+        if (focusVerifyTarget.openVault && hasTargetVault) {
+          void openVaultDrawerForAccount(target, 180);
+        }
+        window.setTimeout(() => {
+          document
+            .getElementById(`agy-card-${target.id}`)
+            ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 80);
+      }
+    }
+  }, [focusVerifyTarget, accounts]);
+
+  async function handleLaunchVerifyBrowser(acct: AccountPublicDto, mode: 'verify' | 'reauth' = 'verify') {
+    setBusyId(acct.id);
+    try {
+      const res = await api.launchAgyVerifyBrowser(acct.id, { mode });
+      setVerifyingIds(prev => {
+        const next = new Set(prev);
+        next.add(acct.id);
+        return next;
+      });
+      const hasTargetVault = acct.hasPassword || acct.hasTotp || acct.hasRecoveryEmail;
+      if (hasTargetVault) {
+        await openVaultDrawerForAccount(acct, 180);
+      }
+      onToast(maskSensitiveText(res.message, privacyMode));
+    } catch (err) {
+      onToast(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '拉起专线隔离验证浏览器失败');
+    } finally {
+      setBusyId(null);
     }
   }
 
@@ -512,13 +624,25 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   }
 
   async function handleSwitch(acct: AccountPublicDto, restartOverride?: boolean) {
+    let forceSwitch = false;
+    if (acct.status === 'verify_required' || acct.status === 'region_blocked') {
+      const tip =
+        acct.status === 'region_blocked'
+          ? `账号 ${maskEmail(acct.email, privacyMode)} 当前绑定出口地区不受 Google Cloud Code 支持，直接切入可能导致 IDE 对话报错。\n建议先更换美/日/新等支持地区节点，是否仍要强制切号？`
+          : `账号 ${maskEmail(acct.email, privacyMode)} 尚未完成 Google 安全验证，直接切入可能导致 IDE 无法对话。\n建议先点击「🛡 专线隔离验证」，是否仍要强制切号？`;
+      if (!window.confirm(tip)) {
+        return;
+      }
+      forceSwitch = true;
+    }
     const willRestart = restartOverride ?? autoRestart;
     setBusyId(acct.id);
     try {
       const res = await api.switchAgyAccount(acct.id, {
         autoRestart: willRestart,
         resetUsageAnchor,
-        syncSeatNode: true
+        syncSeatNode: true,
+        forceSwitch
       });
       setSwitchBanner({
         title: `已切换至 ${maskEmail(res.switchedEmail, privacyMode)}（出口：${res.nodeName}）`,
@@ -528,7 +652,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       onToast(res.message);
     } catch (err) {
       await onReload();
-      onToast(err instanceof Error ? err.message : '切号失败');
+      onToast(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '切号失败');
     } finally {
       setBusyId(null);
     }
@@ -538,6 +662,22 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     setBusyId(acct.id);
     try {
       await api.updateAgyAccount(acct.id, nodeId ? { boundNodeId: nodeId } : { clearBoundNode: true });
+      const needsAutoRecheck = acct.status === 'region_blocked' || acct.status === 'verify_required';
+      if (needsAutoRecheck) {
+        onToast('已切换专属出口线路，正在自动复检账号状态...');
+        try {
+          const refreshed = await api.refreshAgyAccount(acct.id);
+          await onReload();
+          if (refreshed.account.status === 'valid') {
+            onToast(`🎉 切换至「${refreshed.nodeName}」后复检通过，账号已自动恢复正常！`);
+          } else {
+            onToast(`已通过「${refreshed.nodeName}」完成复检（当前状态：${refreshed.account.status}）`);
+          }
+          return;
+        } catch {
+          // 忽略自动复检瞬时错误，回退正常重载
+        }
+      }
       await onReload();
       onToast(nodeId ? '已更新账号专属出口线路' : '已改为跟随 Antigravity 席位默认线路');
     } catch (err) {
@@ -799,7 +939,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               ? (activeMins > 0 ? `每 ${activeMins} 分钟常规巡检` : '已关闭')
               : inactiveMins > 0
                 ? `每 ${fmtShort(inactiveMins)}`
-                : '仅 7 天休眠保活';
+                : (activeMins > 0 ? '每日 24h 低频错峰自检 + 7 天保活' : '已关闭');
             return (
               <button
                 type="button"
@@ -826,7 +966,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             <span>切号同时重置用量统计起点</span>
           </label>
         </div>
-        {accounts.length >= 6 && (
+        {(accounts.length >= 6 || verifyPendingCount > 0) && (
           <div className="agy-filter-group">
             <input
               type="text"
@@ -850,6 +990,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             >
               有效
             </button>
+            {verifyPendingCount > 0 && (
+              <button
+                type="button"
+                className={`btn-pill btn-xs ${statusFilter === 'verify' ? 'btn-amber-solid' : 'btn-amber-soft'}`}
+                onClick={() => setStatusFilter('verify')}
+              >
+                ⚠ 待验证 ({verifyPendingCount})
+              </button>
+            )}
             <button
               type="button"
               className={`btn-pill btn-xs ${statusFilter === 'revoked' ? 'btn-primary' : 'btn-soft'}`}
@@ -979,10 +1128,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             const showActiveTelemetry = acct.isActive && agyQuotaTelemetry && (agyQuotaTelemetry.todayTokens > 0 || (agyQuotaTelemetry.todayRequests ?? 0) > 0);
             const isSelected = selectedIds.has(acct.id);
 
+            const isVerifyPending = acct.status === 'verify_required' || acct.status === 'region_blocked';
+            const isVerifyingNow = verifyingIds.has(acct.id);
+
             return (
               <div
+                id={`agy-card-${acct.id}`}
                 key={acct.id}
-                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' ? 'is-revoked' : ''} ${(isLowQuota || isCritQuota) && acct.status !== 'revoked' ? 'is-low' : ''} ${isSelected ? 'is-selected' : ''}`}
+                className={`agy-account-card ${acct.isActive ? 'is-active' : ''} ${acct.status === 'revoked' || acct.status === 'banned' ? 'is-revoked' : ''} ${isVerifyPending ? 'is-verify-pending' : ''} ${(isLowQuota || isCritQuota) && acct.status === 'valid' ? 'is-low' : ''} ${isSelected ? 'is-selected' : ''}`}
               >
                 <div className="agy-card-head">
                   <div className="agy-card-id">
@@ -1025,10 +1178,10 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       </div>
                     </div>
                   </div>
-                  <span className={`agy-pill ${isCritQuota && acct.status !== 'revoked' ? 'coral' : (isLowQuota && acct.status !== 'revoked' ? 'amber' : expInfo.tone)} mono`}>
-                    {isCritQuota && acct.status !== 'revoked'
+                  <span className={`agy-pill ${isCritQuota && acct.status === 'valid' ? 'coral' : (isLowQuota && acct.status === 'valid' ? 'amber' : expInfo.tone)} mono`}>
+                    {isCritQuota && acct.status === 'valid'
                       ? (hasBlockedByWeekly ? '周限额触顶' : '建议切号')
-                      : (isLowQuota && acct.status !== 'revoked' ? '配额偏低' : expInfo.text)}
+                      : (isLowQuota && acct.status === 'valid' ? '配额偏低' : expInfo.text)}
                   </span>
                 </div>
 
@@ -1144,12 +1297,85 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   </div>
                 )}
 
-                {acct.lastError && (
-                  <div className={`agy-err-banner ${acct.status === 'revoked' ? 'is-crit' : ''}`} title={maskSensitiveText(acct.lastError, privacyMode)}>
-                    <span className="agy-err-badge">{acct.status === 'revoked' ? 'RT 失效' : '刷新提示'}</span>
+                {acct.status === 'verify_required' ? (
+                  <div className="agy-verify-callout">
+                    <div className="agy-verify-callout-head">
+                      <span className="agy-verify-badge">⚠ 需完成 Google 安全验证</span>
+                      {isVerifyingNow && (
+                        <span className="agy-verify-live-tag">● 伴随自动检测中 (每8s)</span>
+                      )}
+                    </div>
+                    <div className="agy-verify-callout-desc">
+                      {maskSensitiveText(
+                        acct.lastError || 'Google Cloud Code 要求完成账号安全或手机号验证后方可恢复配额与使用。',
+                        privacyMode
+                      )}
+                    </div>
+                    <div className="agy-verify-callout-route">
+                      将经由专属出口「{boundNode?.name ?? '跟随席位默认'}」在独立沙箱浏览器打开，不串本机 IP 与日常 Cookie
+                      {hasVault ? '（点击同时自动展开下方密码 / 2FA 抽屉）' : ''}
+                    </div>
+                    <div className="agy-verify-actions">
+                      <button
+                        type="button"
+                        className="btn-pill btn-amber-solid btn-xs"
+                        disabled={isBusy}
+                        onClick={() => void handleLaunchVerifyBrowser(acct, 'verify')}
+                      >
+                        {isBusy
+                          ? '启动隔离浏览器中...'
+                          : isVerifyingNow
+                            ? '🛡 隔离验证进行中（可查看/复开）'
+                            : '🛡 专线隔离验证'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-pill btn-soft btn-xs"
+                        disabled={isBusy}
+                        title="复制 Google 官方验证链接（用于外部指纹或代理浏览器）"
+                        onClick={() =>
+                          void copySecret(
+                            acct.verifyUrl || 'https://accounts.google.com/',
+                            ' Google 官方验证链接'
+                          )
+                        }
+                      >
+                        复制验证链接
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-pill btn-soft btn-xs"
+                        disabled={isBusy}
+                        title="若已在外部设备完成验证，可立即手动复检"
+                        onClick={() => void handleRefreshOne(acct)}
+                      >
+                        ↻ 立即复检
+                      </button>
+                    </div>
+                  </div>
+                ) : acct.status === 'region_blocked' ? (
+                  <div className="agy-verify-callout is-region">
+                    <div className="agy-verify-callout-head">
+                      <span className="agy-verify-badge">⚠ 出口节点地区受限</span>
+                    </div>
+                    <div className="agy-verify-callout-desc">
+                      {maskSensitiveText(
+                        acct.lastError || '当前绑定节点所在国家/地区不受 Google Cloud Code 支持。',
+                        privacyMode
+                      )}
+                    </div>
+                    <div className="agy-verify-callout-route">
+                      直接在上方「专属出口线路」切换至美/日/新等支持地区节点，保存后将自动复检恢复绿灯。
+                    </div>
+                  </div>
+                ) : acct.lastError ? (
+                  <div className={`agy-err-banner ${acct.status === 'revoked' || acct.status === 'banned' ? 'is-crit' : ''}`} title={maskSensitiveText(acct.lastError, privacyMode)}>
+                    <span className="agy-err-badge">
+                      {acct.status === 'revoked' ? 'RT 失效' : acct.status === 'banned' ? '已封禁' : '刷新提示'}
+                    </span>
                     <span>{maskSensitiveText(acct.lastError, privacyMode)}</span>
                   </div>
-                )}
+                ) : null}
 
                 {/* 密码 / 辅助邮箱 / 2FA 折叠加密凭据档案 */}
                 {hasVault && (
@@ -1288,7 +1514,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                             )}
 
                             <div className="vault-foot">
-                              <span>DPAPI / AES 按需解密 · 30s 自动重新隐藏</span>
+                              <span>
+                                {vaultHideSeconds > 30
+                                  ? `验证护航模式 · ${vaultHideSeconds}s 自动重新隐藏（过验后自动收起）`
+                                  : 'DPAPI / AES 按需解密 · 30s 自动重新隐藏'}
+                              </span>
                               <div className="vault-actions">
                                 <button type="button" className="vault-tiny-btn" onClick={() => openEditModal(acct)}>
                                   编辑
@@ -1306,20 +1536,32 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 )}
 
                 <div className="agy-card-footer">
-                  <button
-                    type="button"
-                    className={`btn-pill btn-xs ${acct.isActive ? 'btn-emerald-soft' : 'btn-primary'}`}
-                    disabled={isBusy || acct.status === 'revoked'}
-                    onClick={() => void handleSwitch(acct)}
-                  >
-                    {isBusy
-                      ? '切换中...'
-                      : acct.isActive
-                        ? `▶ 重新专线启动 (:${agyPort})`
-                        : autoRestart
-                          ? '⇄ 切号并专线启动'
-                          : '⇄ 仅切换登录凭据'}
-                  </button>
+                  {acct.status === 'revoked' ? (
+                    <button
+                      type="button"
+                      className="btn-pill btn-amber-solid btn-xs"
+                      disabled={isBusy}
+                      title="在账号专属出口的独立沙箱浏览器中重新走 Google OAuth 授权，原位复活此账号"
+                      onClick={() => void handleLaunchVerifyBrowser(acct, 'reauth')}
+                    >
+                      {isBusy ? '启动隔离重授权...' : '🛡 隔离重授权'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className={`btn-pill btn-xs ${acct.isActive ? 'btn-emerald-soft' : 'btn-primary'}`}
+                      disabled={isBusy || acct.status === 'banned'}
+                      onClick={() => void handleSwitch(acct)}
+                    >
+                      {isBusy
+                        ? '处理中...'
+                        : acct.isActive
+                          ? `▶ 重新专线启动 (:${agyPort})`
+                          : autoRestart
+                            ? '⇄ 切号并专线启动'
+                            : '⇄ 仅切换登录凭据'}
+                    </button>
+                  )}
                   <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
                     {!acct.isActive && autoRestart && (
                       <button

@@ -12,6 +12,7 @@ export interface NativeBridgePayload {
     | 'window:toggleMini'
     | 'window:preferencesSync'
     | 'window:openUrl'
+    | 'window:requestAttention'
     | 'tray:openMain'
     | 'tray:hide'
     | 'tray:exitApp'

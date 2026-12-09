@@ -497,6 +497,9 @@ pub struct AccountSwitchRequest {
     /// Cursor 可选：写 state.vscdb 前安全关闭运行中的 Cursor 进程（防止 SQLite WAL 锁）
     #[serde(default)]
     pub close_running_app: Option<bool>,
+    /// 若目标账号需要 Google 验证或地区受限，默认在切号前无损拦截（不关闭当前窗口）；仅当用户确认强制切入时传 true
+    #[serde(default)]
+    pub force_switch: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]

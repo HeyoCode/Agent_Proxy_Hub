@@ -1415,6 +1415,7 @@ pub async fn http_json_over_node(
     .await
 }
 
+#[allow(dead_code)]
 async fn http_json_over_node_with_timeout(
     connector: &UpstreamConnector,
     relay_node: Option<&ProxyNode>,
@@ -2410,16 +2411,456 @@ pub fn parse_cloudcode_available_models(body: &str, now_ts: i64) -> Vec<AccountQ
     list
 }
 
-/// 经由目标账号专属绑定节点查询 Google Cloud Code 实时订阅等级（ULTRA/PRO/FREE）与官方分组配额（对标 cockpit-tools）
-pub async fn fetch_antigravity_plan_and_quota(
+/// 默认 Google 安全验证入口（当上游未返回具体验证 URL 或 URL 未通过白名单校验时安全回退）
+pub const DEFAULT_GOOGLE_VERIFY_URL: &str = "https://accounts.google.com/";
+
+/// Antigravity / Cloud Code 协议层精细探测结果
+#[derive(Debug, Clone)]
+pub enum AgyCloudCodeProbeOutcome {
+    /// 正常获取到套餐等级与官方配额快照（auto_onboarded 表示本次探测自动静默完成了新号 onboardUser 开通）
+    Healthy {
+        snapshot: AccountQuotaSnapshot,
+        auto_onboarded: bool,
+    },
+    /// Google Cloud Code 要求完成账号安全/手机号/年龄/条款验证后方可使用
+    VerifyRequired {
+        reason_code: String,
+        message: String,
+        validation_url: String,
+    },
+    /// 当前绑定出口节点所在国家/地区不受 Google Cloud Code 支持
+    RegionBlocked {
+        reason_code: String,
+        message: String,
+    },
+    /// 账号被 Google 明确停用或封禁
+    Banned {
+        message: String,
+    },
+    /// 临时网络超时、5xx 或无有效数据（不覆盖已有健康状态）
+    Unavailable(String),
+}
+
+/// 严格校验并清洗上游返回的 Google 验证 URL：
+/// - 仅允许 `https://` 且主机名为 `google.com` 或 `*.google.com`
+/// - 拒绝包含控制字符、空白、引号或用户名密码的畸形/注入链接
+/// - 校验不通过时安全回退至 `https://accounts.google.com/`
+pub fn sanitize_google_validation_url(raw: Option<&str>) -> String {
+    try_validate_google_https_url(raw).unwrap_or_else(|| DEFAULT_GOOGLE_VERIFY_URL.to_string())
+}
+
+fn try_validate_google_https_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`')
+        })
+    {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let is_official_google = host == "google.com" || host.ends_with(".google.com");
+    if !is_official_google {
+        return None;
+    }
+    Some(parsed.as_str().to_string())
+}
+
+fn extract_first_google_url_from_text(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(idx) = rest.find("https://") {
+        let cand_slice = &rest[idx..];
+        let end = cand_slice
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',' | ';')
+            })
+            .unwrap_or(cand_slice.len());
+        let candidate = cand_slice[..end].trim_end_matches('.');
+        if let Some(valid) = try_validate_google_https_url(Some(candidate)) {
+            return Some(valid);
+        }
+        rest = &cand_slice[8..];
+    }
+    None
+}
+
+fn truncate_inline_summary(text: &str, max_chars: usize) -> String {
+    let cleaned: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = cleaned.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn build_verify_required_message(reason_code: &str, raw_msg: &str) -> String {
+    let ru = reason_code.to_ascii_uppercase();
+    let ml = raw_msg.to_ascii_lowercase();
+    if ru.contains("PHONE") || ml.contains("phone") {
+        "Google 要求完成手机号安全验证后方可恢复 Cloud Code 配额与对话".to_string()
+    } else if ru.contains("AGE") || ml.contains("age") {
+        "Google 要求完成账号年龄核验后方可使用 Antigravity 服务".to_string()
+    } else if ru.contains("TOS") || ru.contains("TERMS") || ru.contains("CONSENT") || ml.contains("terms of service") {
+        "Google 要求确认服务条款或安全授权后方可激活 Cloud Code 资格".to_string()
+    } else if ru.contains("APPEAL") || ml.contains("appeal") {
+        "Google 限制了当前账号的 Cloud Code 资格，需通过官方页面完成身份核验或申诉".to_string()
+    } else if !raw_msg.trim().is_empty() {
+        let brief = truncate_inline_summary(raw_msg, 120);
+        format!("Google Cloud Code 要求完成账号安全验证后方可使用（{brief}）")
+    } else {
+        "Google Cloud Code 要求完成账号安全验证后方可使用".to_string()
+    }
+}
+
+fn classify_cloudcode_restriction(
+    status: u16,
+    reason_code_opt: Option<&str>,
+    raw_msg: &str,
+    candidate_urls: &[String],
+) -> Option<AgyCloudCodeProbeOutcome> {
+    let reason_code = reason_code_opt.unwrap_or("").trim();
+    let reason_upper = reason_code.to_ascii_uppercase();
+    let msg_lower = raw_msg.to_ascii_lowercase();
+
+    // 在所有合法官方 URL 中优先挑选非首页的精准验证链接
+    let validated_urls: Vec<String> = candidate_urls
+        .iter()
+        .filter_map(|u| try_validate_google_https_url(Some(u)))
+        .collect();
+    let preferred_url = validated_urls
+        .iter()
+        .find(|u| {
+            let ul = u.to_ascii_lowercase();
+            ul.contains("accounts.google.com")
+                || ul.contains("verify")
+                || ul.contains("validation")
+                || ul.contains("challenge")
+                || ul.contains("appeal")
+        })
+        .or_else(|| validated_urls.first())
+        .cloned()
+        .or_else(|| extract_first_google_url_from_text(raw_msg));
+
+    let has_specific_verify_url = preferred_url
+        .as_deref()
+        .is_some_and(|u| u.trim_end_matches('/') != DEFAULT_GOOGLE_VERIFY_URL.trim_end_matches('/'));
+
+    let is_region_blocked = reason_upper.contains("REGION_NOT_SUPPORTED")
+        || reason_upper.contains("LOCATION_NOT_SUPPORTED")
+        || reason_upper.contains("UNSUPPORTED_COUNTRY")
+        || reason_upper.contains("UNSUPPORTED_LOCATION")
+        || reason_upper.contains("GEO_RESTRICTED")
+        || reason_upper.contains("COUNTRY_NOT_SUPPORTED")
+        || reason_upper.contains("UNSUPPORTED_REGION")
+        || msg_lower.contains("location is not supported")
+        || msg_lower.contains("not available in your country")
+        || msg_lower.contains("not available in your region")
+        || msg_lower.contains("region is not supported")
+        || msg_lower.contains("unsupported country")
+        || msg_lower.contains("unsupported location");
+
+    if is_region_blocked && !has_specific_verify_url {
+        let code = if reason_code.is_empty() {
+            "REGION_NOT_SUPPORTED".to_string()
+        } else {
+            reason_code.to_string()
+        };
+        return Some(AgyCloudCodeProbeOutcome::RegionBlocked {
+            reason_code: code,
+            message: "当前出口节点所在地区不受 Google Cloud Code 支持，请切换美/日/新等支持地区节点后自动复检".to_string(),
+        });
+    }
+
+    let is_verify_required = has_specific_verify_url
+        || reason_upper.contains("VALIDATION_REQUIRED")
+        || reason_upper.contains("VERIFY")
+        || reason_upper.contains("VERIFICATION")
+        || reason_upper.contains("PHONE")
+        || reason_upper.contains("IDENTITY")
+        || reason_upper.contains("AGE_VERIFICATION")
+        || reason_upper.contains("CAPTCHA")
+        || reason_upper.contains("CHALLENGE")
+        || reason_upper.contains("TOS_ACCEPTANCE")
+        || reason_upper.contains("TERMS_OF_SERVICE")
+        || reason_upper.contains("CONSENT_REQUIRED")
+        || reason_upper.contains("ACCOUNT_RESTRICTED")
+        || msg_lower.contains("verify your account")
+        || msg_lower.contains("validation required")
+        || msg_lower.contains("account verification")
+        || msg_lower.contains("phone verification")
+        || msg_lower.contains("verify your identity")
+        || msg_lower.contains("complete verification")
+        || msg_lower.contains("age verification")
+        || msg_lower.contains("accept the terms");
+
+    if is_verify_required {
+        let code = if reason_code.is_empty() {
+            "VALIDATION_REQUIRED".to_string()
+        } else {
+            reason_code.to_string()
+        };
+        let validation_url = sanitize_google_validation_url(preferred_url.as_deref());
+        return Some(AgyCloudCodeProbeOutcome::VerifyRequired {
+            message: build_verify_required_message(&code, raw_msg),
+            reason_code: code,
+            validation_url,
+        });
+    }
+
+    let is_banned = reason_upper.contains("ACCOUNT_DISABLED")
+        || reason_upper.contains("ACCOUNT_SUSPENDED")
+        || reason_upper.contains("USER_SUSPENDED")
+        || reason_upper.contains("TOS_VIOLATION")
+        || reason_upper.contains("ABUSE_DETECTED")
+        || msg_lower.contains("account has been disabled")
+        || msg_lower.contains("account is suspended")
+        || msg_lower.contains("permanently disabled");
+
+    if is_banned {
+        let brief = truncate_inline_summary(raw_msg, 120);
+        let msg = if brief.is_empty() {
+            "该 Google 账号已被停用或限制访问 Cloud Code 服务".to_string()
+        } else {
+            format!("该 Google 账号已被停用或封禁（{brief}）")
+        };
+        return Some(AgyCloudCodeProbeOutcome::Banned { message: msg });
+    }
+
+    if status == 403 {
+        let code = if reason_code.is_empty() {
+            "PERMISSION_DENIED".to_string()
+        } else {
+            reason_code.to_string()
+        };
+        return Some(AgyCloudCodeProbeOutcome::VerifyRequired {
+            message: build_verify_required_message(&code, raw_msg),
+            reason_code: code,
+            validation_url: DEFAULT_GOOGLE_VERIFY_URL.to_string(),
+        });
+    }
+
+    None
+}
+
+/// 解析 Cloud Code 非 2xx 错误响应（403 / 400 / 451），提取需要验证、地区受限或封禁状态
+pub fn parse_cloudcode_error_outcome(status: u16, body: &str) -> Option<AgyCloudCodeProbeOutcome> {
+    if !matches!(status, 400 | 403 | 451) {
+        return None;
+    }
+
+    let mut reason_code: Option<String> = None;
+    let mut raw_msg = String::new();
+    let mut candidate_urls: Vec<String> = Vec::new();
+
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let err_obj = val.get("error").unwrap_or(&val);
+        if let Some(m) = err_obj.get("message").and_then(Value::as_str) {
+            raw_msg = m.trim().to_string();
+        }
+        if let Some(s) = err_obj.get("status").and_then(Value::as_str) {
+            let st = s.trim();
+            if !st.is_empty() && st != "PERMISSION_DENIED" {
+                reason_code = Some(st.to_string());
+            }
+        }
+
+        if let Some(details) = err_obj.get("details").and_then(Value::as_array) {
+            for item in details {
+                if let Some(r) = item.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    reason_code = Some(r.to_string());
+                }
+                if let Some(meta) = item.get("metadata").and_then(Value::as_object) {
+                    for key in [
+                        "validation_url",
+                        "validationUrl",
+                        "verify_url",
+                        "verifyUrl",
+                        "appeal_url",
+                        "appealUrl",
+                        "next_step_url",
+                        "url",
+                    ] {
+                        if let Some(u) = meta.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            candidate_urls.push(u.to_string());
+                        }
+                    }
+                }
+                if let Some(links) = item.get("links").and_then(Value::as_array) {
+                    for link in links {
+                        if let Some(u) = link.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                            candidate_urls.push(u.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        raw_msg = truncate_inline_summary(body, 200);
+    }
+
+    classify_cloudcode_restriction(status, reason_code.as_deref(), &raw_msg, &candidate_urls)
+}
+
+/// 当 loadCodeAssist 返回 200 OK 但账号尚未开通（无 currentTier / paidTier / cloudaicompanionProject）时，
+/// 从 allowedTiers 中挑选默认或首个 tierId 供静默调用 v1internal:onboardUser
+pub fn parse_cloudcode_load_assist_onboarding_candidate(body: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(body).ok()?;
+    let (tier, _, project_id) = parse_cloudcode_load_assist(body);
+    if tier.is_some() || project_id.is_some() {
+        return None;
+    }
+    let allowed = val.get("allowedTiers").and_then(Value::as_array)?;
+    if allowed.is_empty() {
+        return None;
+    }
+    if let Some(default_id) = allowed.iter().find_map(|item| {
+        let is_def = item
+            .get("isDefault")
+            .or_else(|| item.get("is_default"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_def {
+            item.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    }) {
+        return Some(default_id);
+    }
+    allowed.iter().find_map(|item| {
+        item.get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// 当 loadCodeAssist 返回 200 OK 但无已开通层级与 allowedTiers 时，解析 ineligibleTiers 中的验证/地区受限诊断
+pub fn parse_cloudcode_load_assist_ineligible(body: &str) -> Option<AgyCloudCodeProbeOutcome> {
+    let val = serde_json::from_str::<Value>(body).ok()?;
+    let (tier, _, project_id) = parse_cloudcode_load_assist(body);
+    if tier.is_some() || project_id.is_some() {
+        return None;
+    }
+    let ineligible = val.get("ineligibleTiers").and_then(Value::as_array)?;
+    for item in ineligible {
+        let reason_code = item
+            .get("reasonCode")
+            .or_else(|| item.get("reason_code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reason_msg = item
+            .get("reasonMessage")
+            .or_else(|| item.get("reason_message"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let mut urls = Vec::new();
+        for k in [
+            "validationUrl",
+            "validation_url",
+            "verifyUrl",
+            "verify_url",
+            "appealUrl",
+            "appeal_url",
+            "privacyNoticeUrl",
+        ] {
+            if let Some(u) = item.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                urls.push(u.to_string());
+            }
+        }
+        if let Some(outcome) = classify_cloudcode_restriction(200, reason_code, reason_msg, &urls) {
+            return Some(outcome);
+        }
+    }
+    None
+}
+
+fn extract_onboard_operation_project(body: &str) -> (bool, Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return (false, None, None);
+    };
+    let done = val.get("done").and_then(Value::as_bool).unwrap_or(true);
+    let op_name = val
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let project_id = val
+        .get("response")
+        .and_then(|r| r.get("cloudaicompanionProject"))
+        .and_then(|p| match p {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Object(o) => o
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            _ => None,
+        });
+    (done, op_name, project_id)
+}
+
+/// 经由目标账号专属绑定节点精细探测 Google Cloud Code 账号状态、自动静默开通新号并拉取官方配额
+pub async fn probe_antigravity_cloudcode_state(
     connector: &UpstreamConnector,
     relay_node: Option<&ProxyNode>,
     landing_node: &ProxyNode,
     settings: &IsolationSettings,
     access_token: &str,
-) -> Option<AccountQuotaSnapshot> {
+) -> AgyCloudCodeProbeOutcome {
+    probe_antigravity_cloudcode_state_with_endpoints(
+        connector,
+        relay_node,
+        landing_node,
+        settings,
+        access_token,
+        CLOUDCODE_ENDPOINTS,
+        false,
+    )
+    .await
+}
+
+/// 支持自定义端点与本地环回 Mock HTTP 的底层探测实现（供生产调用及单元测试/集成测试复用）
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_antigravity_cloudcode_state_with_endpoints(
+    connector: &UpstreamConnector,
+    relay_node: Option<&ProxyNode>,
+    landing_node: &ProxyNode,
+    settings: &IsolationSettings,
+    access_token: &str,
+    endpoints: &[&str],
+    allow_loopback_http: bool,
+) -> AgyCloudCodeProbeOutcome {
     if access_token.trim().is_empty() {
-        return None;
+        return AgyCloudCodeProbeOutcome::Unavailable("缺少有效的 Access Token".to_string());
     }
     let (os, arch, platform) = cloudcode_os_arch();
     let auth_header = format!("Bearer {}", access_token.trim());
@@ -2429,15 +2870,13 @@ pub async fn fetch_antigravity_plan_and_quota(
     let cc_ua = format!(
         "antigravity/{AGY_CLOUDCODE_IDE_VERSION} (aidev_client; os_type={os}; arch={arch}; cl={AGY_CLOUDCODE_CL})"
     );
-    let load_body = json!({
-        "metadata": {
-            "ideName": "antigravity",
-            "ideType": "ANTIGRAVITY",
-            "ideVersion": AGY_CLOUDCODE_IDE_VERSION,
-            "platform": platform
-        }
-    })
-    .to_string();
+    let load_metadata = json!({
+        "ideName": "antigravity",
+        "ideType": "ANTIGRAVITY",
+        "ideVersion": AGY_CLOUDCODE_IDE_VERSION,
+        "platform": platform
+    });
+    let load_body = json!({ "metadata": load_metadata }).to_string();
 
     let load_headers = [
         ("Authorization", auth_header.as_str()),
@@ -2453,10 +2892,14 @@ pub async fn fetch_antigravity_plan_and_quota(
     let mut plan_label: Option<String> = None;
     let mut project_id: Option<String> = None;
     let mut active_endpoint: Option<&str> = None;
+    let mut auto_onboarded = false;
+    let mut deterministic_block: Option<AgyCloudCodeProbeOutcome> = None;
+    let mut last_err_detail: Option<String> = None;
 
-    for ep in CLOUDCODE_ENDPOINTS {
-        let url = format!("{ep}/v1internal:loadCodeAssist");
-        if let Ok((status, body)) = http_json_over_node_with_timeout(
+    for ep in endpoints {
+        let ep_clean = ep.trim_end_matches('/');
+        let url = format!("{ep_clean}/v1internal:loadCodeAssist");
+        match http_json_over_node_with_options(
             connector,
             relay_node,
             landing_node,
@@ -2466,27 +2909,161 @@ pub async fn fetch_antigravity_plan_and_quota(
             &load_headers,
             Some(("application/json", &load_body)),
             6,
+            allow_loopback_http,
         )
         .await
         {
-            if (200..300).contains(&status) {
-                let (t, l, p) = parse_cloudcode_load_assist(&body);
+            Ok((status, body)) if (200..300).contains(&status) => {
+                let (mut t, mut l, mut p) = parse_cloudcode_load_assist(&body);
+
+                // 若新号首次进入尚未开通（无 currentTier / project_id），尝试免打扰静默调用 onboardUser
+                if t.is_none() && p.is_none() {
+                    if let Some(tier_id) = parse_cloudcode_load_assist_onboarding_candidate(&body) {
+                        let onboard_url = format!("{ep_clean}/v1internal:onboardUser");
+                        let onboard_body = json!({
+                            "tierId": tier_id,
+                            "metadata": load_metadata
+                        })
+                        .to_string();
+                        if let Ok((ob_status, ob_body)) = http_json_over_node_with_options(
+                            connector,
+                            relay_node,
+                            landing_node,
+                            settings,
+                            "POST",
+                            &onboard_url,
+                            &load_headers,
+                            Some(("application/json", &onboard_body)),
+                            8,
+                            allow_loopback_http,
+                        )
+                        .await
+                        {
+                            if (200..300).contains(&ob_status) {
+                                let (mut done, op_name, mut ob_proj) =
+                                    extract_onboard_operation_project(&ob_body);
+                                if !done {
+                                    if let Some(op) = op_name.as_deref() {
+                                        let safe_op = op.trim_start_matches('/');
+                                        if !safe_op.is_empty() && !safe_op.contains("..") {
+                                            for _ in 0..2 {
+                                                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                                                let poll_url = format!("{ep_clean}/v1internal/{safe_op}");
+                                                if let Ok((ps, pb)) = http_json_over_node_with_options(
+                                                    connector,
+                                                    relay_node,
+                                                    landing_node,
+                                                    settings,
+                                                    "GET",
+                                                    &poll_url,
+                                                    &load_headers,
+                                                    None,
+                                                    5,
+                                                    allow_loopback_http,
+                                                )
+                                                .await
+                                                {
+                                                    if (200..300).contains(&ps) {
+                                                        let (d2, _, p2) = extract_onboard_operation_project(&pb);
+                                                        if p2.is_some() {
+                                                            ob_proj = p2;
+                                                        }
+                                                        if d2 {
+                                                            done = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if done || ob_proj.is_some() {
+                                    auto_onboarded = true;
+                                    if ob_proj.is_some() {
+                                        p = ob_proj;
+                                    }
+                                    if let Ok((rs, rb)) = http_json_over_node_with_options(
+                                        connector,
+                                        relay_node,
+                                        landing_node,
+                                        settings,
+                                        "POST",
+                                        &url,
+                                        &load_headers,
+                                        Some(("application/json", &load_body)),
+                                        6,
+                                        allow_loopback_http,
+                                    )
+                                    .await
+                                    {
+                                        if (200..300).contains(&rs) {
+                                            let (t2, l2, p2) = parse_cloudcode_load_assist(&rb);
+                                            if t2.is_some() {
+                                                t = t2;
+                                                l = l2;
+                                            }
+                                            if p2.is_some() {
+                                                p = p2;
+                                            }
+                                        }
+                                    }
+                                    if t.is_none() {
+                                        if let Some((nt, nl)) = normalize_google_plan_tier(Some(&tier_id), None) {
+                                            t = Some(nt);
+                                            l = Some(nl);
+                                        }
+                                    }
+                                }
+                            } else if let Some(block) = parse_cloudcode_error_outcome(ob_status, &ob_body) {
+                                deterministic_block = Some(block);
+                            }
+                        }
+                    } else if let Some(ineligible) = parse_cloudcode_load_assist_ineligible(&body) {
+                        return ineligible;
+                    }
+                }
+
                 plan_tier = t;
                 plan_label = l;
                 project_id = p;
-                active_endpoint = Some(ep);
+                active_endpoint = Some(ep_clean);
+                // 若 200 OK 成功拿到层级或项目，清除旧端点可能产生的误判阻断
+                if plan_tier.is_some() || project_id.is_some() {
+                    deterministic_block = None;
+                }
                 break;
+            }
+            Ok((status, body)) => {
+                if let Some(block) = parse_cloudcode_error_outcome(status, &body) {
+                    if deterministic_block.is_none() {
+                        deterministic_block = Some(block);
+                    }
+                } else {
+                    last_err_detail = Some(format!("loadCodeAssist HTTP {status}"));
+                }
+            }
+            Err(e) => {
+                last_err_detail = Some(e.to_string());
             }
         }
     }
 
-    let mut ordered_eps: Vec<&str> = Vec::with_capacity(CLOUDCODE_ENDPOINTS.len());
+    // 若 loadCodeAssist 全部未返回 200 且捕获到确定性的验证/地区/封禁响应，优先短路上报，避免继续无意义撞接口
+    if active_endpoint.is_none() {
+        if let Some(block) = deterministic_block {
+            return block;
+        }
+    }
+
+    let mut ordered_eps: Vec<&str> = Vec::with_capacity(endpoints.len());
     if let Some(ep) = active_endpoint {
         ordered_eps.push(ep);
     }
-    for ep in CLOUDCODE_ENDPOINTS {
-        if !ordered_eps.contains(ep) {
-            ordered_eps.push(ep);
+    for ep in endpoints {
+        let ep_clean = ep.trim_end_matches('/');
+        if !ordered_eps.contains(&ep_clean) {
+            ordered_eps.push(ep_clean);
         }
     }
 
@@ -2501,7 +3078,7 @@ pub async fn fetch_antigravity_plan_and_quota(
     let mut source_tag = "cloudcode_summary";
     for ep in &ordered_eps {
         let summary_url = format!("{ep}/v1internal:retrieveUserQuotaSummary");
-        if let Ok((status, body)) = http_json_over_node_with_timeout(
+        if let Ok((status, body)) = http_json_over_node_with_options(
             connector,
             relay_node,
             landing_node,
@@ -2511,6 +3088,7 @@ pub async fn fetch_antigravity_plan_and_quota(
             &cc_headers,
             Some(("application/json", &proj_body)),
             5,
+            allow_loopback_http,
         )
         .await
         {
@@ -2519,6 +3097,10 @@ pub async fn fetch_antigravity_plan_and_quota(
                 if !parsed.is_empty() {
                     buckets = parsed;
                     break;
+                }
+            } else if deterministic_block.is_none() {
+                if let Some(block) = parse_cloudcode_error_outcome(status, &body) {
+                    deterministic_block = Some(block);
                 }
             }
         }
@@ -2529,7 +3111,7 @@ pub async fn fetch_antigravity_plan_and_quota(
         source_tag = "cloudcode_models";
         for ep in &ordered_eps {
             let models_url = format!("{ep}/v1internal:fetchAvailableModels");
-            if let Ok((status, body)) = http_json_over_node_with_timeout(
+            if let Ok((status, body)) = http_json_over_node_with_options(
                 connector,
                 relay_node,
                 landing_node,
@@ -2539,6 +3121,7 @@ pub async fn fetch_antigravity_plan_and_quota(
                 &cc_headers,
                 Some(("application/json", &proj_body)),
                 5,
+                allow_loopback_http,
             )
             .await
             {
@@ -2548,23 +3131,61 @@ pub async fn fetch_antigravity_plan_and_quota(
                         buckets = parsed;
                         break;
                     }
+                } else if deterministic_block.is_none() {
+                    if let Some(block) = parse_cloudcode_error_outcome(status, &body) {
+                        deterministic_block = Some(block);
+                    }
                 }
             }
         }
     }
 
-    if plan_tier.is_none() && buckets.is_empty() {
-        return None;
+    // 若既无任何配额桶又触发了确定性 403 验证/地区/封禁阻断，直接返回该阻断结论（防止有旧 plan_tier 但配额接口已锁死）
+    if buckets.is_empty() {
+        if let Some(block) = deterministic_block {
+            return block;
+        }
     }
 
-    Some(AccountQuotaSnapshot {
-        plan_tier,
-        plan_label,
-        buckets,
-        source: source_tag.to_string(),
-        fetched_at: Some(chrono::Local::now().fixed_offset()),
-        error: None,
-    })
+    if plan_tier.is_none() && buckets.is_empty() {
+        return AgyCloudCodeProbeOutcome::Unavailable(
+            last_err_detail.unwrap_or_else(|| "Cloud Code 暂未返回套餐与配额数据".to_string()),
+        );
+    }
+
+    AgyCloudCodeProbeOutcome::Healthy {
+        snapshot: AccountQuotaSnapshot {
+            plan_tier,
+            plan_label,
+            buckets,
+            source: source_tag.to_string(),
+            fetched_at: Some(chrono::Local::now().fixed_offset()),
+            error: None,
+        },
+        auto_onboarded,
+    }
+}
+
+/// 经由目标账号专属绑定节点查询 Google Cloud Code 实时订阅等级（ULTRA/PRO/FREE）与官方分组配额（向后兼容包装）
+pub async fn fetch_antigravity_plan_and_quota(
+    connector: &UpstreamConnector,
+    relay_node: Option<&ProxyNode>,
+    landing_node: &ProxyNode,
+    settings: &IsolationSettings,
+    access_token: &str,
+) -> Option<AccountQuotaSnapshot> {
+    match probe_antigravity_cloudcode_state(
+        connector,
+        relay_node,
+        landing_node,
+        settings,
+        access_token,
+    )
+    .await
+    {
+        AgyCloudCodeProbeOutcome::Healthy { snapshot, .. } => Some(snapshot),
+        _ => None,
+    }
 }
 
 /// 从粘贴的完整回调 URL 或裸授权码中提取 (code, state_opt)
@@ -2942,5 +3563,154 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
         )
         .unwrap_err();
         assert!(err.contains("access_denied"));
+    }
+
+    #[test]
+    fn sanitize_google_validation_url_enforces_strict_google_https_whitelist() {
+        assert_eq!(
+            sanitize_google_validation_url(Some(
+                "https://accounts.google.com/v3/signin/challenge?id=abc"
+            )),
+            "https://accounts.google.com/v3/signin/challenge?id=abc"
+        );
+        assert_eq!(
+            sanitize_google_validation_url(Some("https://myaccount.google.com/verify")),
+            "https://myaccount.google.com/verify"
+        );
+
+        // 非 HTTPS / 伪造域名 / 命令注入 / 内嵌凭据全部安全回退默认官方入口
+        for bad in [
+            "http://accounts.google.com/verify",
+            "https://evil-google.com/phish",
+            "https://accounts.google.com.attacker.io/login",
+            "javascript:alert(1)",
+            "https://accounts.google.com/x\" --proxy-server=evil",
+            "https://user:pass@accounts.google.com/verify",
+            "https://accounts.google.com/line\nbreak",
+            "",
+        ] {
+            assert_eq!(
+                sanitize_google_validation_url(Some(bad)),
+                DEFAULT_GOOGLE_VERIFY_URL,
+                "should sanitize malicious url: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cloudcode_error_and_ineligible_classifies_verify_region_banned_and_onboarding() {
+        // 1. 403 ErrorInfo 含合法 validation_url
+        let verify_body = r#"{
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "status": "PERMISSION_DENIED",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {
+                        "validation_url": "https://accounts.google.com/v3/signin/verify?token=ok"
+                    }
+                }]
+            }
+        }"#;
+        match parse_cloudcode_error_outcome(403, verify_body).expect("verify outcome") {
+            AgyCloudCodeProbeOutcome::VerifyRequired {
+                reason_code,
+                validation_url,
+                ..
+            } => {
+                assert_eq!(reason_code, "VALIDATION_REQUIRED");
+                assert_eq!(
+                    validation_url,
+                    "https://accounts.google.com/v3/signin/verify?token=ok"
+                );
+            }
+            other => panic!("expected VerifyRequired, got {other:?}"),
+        }
+
+        // 2. 403 Help.links 含非法钓鱼 URL -> 必须清洗回退官方入口
+        let phish_body = r#"{
+            "error": {
+                "code": 403,
+                "message": "Phone verification required",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.Help",
+                    "links": [{"url": "https://phish-google.com/steal"}]
+                }]
+            }
+        }"#;
+        match parse_cloudcode_error_outcome(403, phish_body).expect("phish sanitized") {
+            AgyCloudCodeProbeOutcome::VerifyRequired { validation_url, .. } => {
+                assert_eq!(validation_url, DEFAULT_GOOGLE_VERIFY_URL);
+            }
+            other => panic!("expected VerifyRequired, got {other:?}"),
+        }
+
+        // 3. 403 REGION_NOT_SUPPORTED
+        let region_body = r#"{
+            "error": {
+                "code": 403,
+                "message": "Your location is not supported for Cloud Code.",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "REGION_NOT_SUPPORTED"
+                }]
+            }
+        }"#;
+        match parse_cloudcode_error_outcome(403, region_body).expect("region outcome") {
+            AgyCloudCodeProbeOutcome::RegionBlocked { reason_code, .. } => {
+                assert_eq!(reason_code, "REGION_NOT_SUPPORTED");
+            }
+            other => panic!("expected RegionBlocked, got {other:?}"),
+        }
+
+        // 4. 403 ACCOUNT_DISABLED
+        let banned_body = r#"{
+            "error": {
+                "code": 403,
+                "message": "This account has been disabled due to policy violation.",
+                "details": [{
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "ACCOUNT_DISABLED"
+                }]
+            }
+        }"#;
+        assert!(matches!(
+            parse_cloudcode_error_outcome(403, banned_body),
+            Some(AgyCloudCodeProbeOutcome::Banned { .. })
+        ));
+
+        // 5. 200 loadCodeAssist 未开通 allowedTiers -> 选出 isDefault 档位供自动 onboardUser
+        let onboard_body = r#"{
+            "allowedTiers": [
+                {"id": "legacy-tier", "isDefault": false},
+                {"id": "free-tier", "isDefault": true}
+            ]
+        }"#;
+        assert_eq!(
+            parse_cloudcode_load_assist_onboarding_candidate(onboard_body).as_deref(),
+            Some("free-tier")
+        );
+
+        // 6. 200 loadCodeAssist ineligibleTiers 需年龄/身份验证
+        let ineligible_body = r#"{
+            "ineligibleTiers": [{
+                "reasonCode": "AGE_VERIFICATION_REQUIRED",
+                "reasonMessage": "Please complete age verification",
+                "validationUrl": "https://myaccount.google.com/age-verification"
+            }]
+        }"#;
+        match parse_cloudcode_load_assist_ineligible(ineligible_body).expect("ineligible") {
+            AgyCloudCodeProbeOutcome::VerifyRequired {
+                reason_code,
+                validation_url,
+                ..
+            } => {
+                assert_eq!(reason_code, "AGE_VERIFICATION_REQUIRED");
+                assert_eq!(validation_url, "https://myaccount.google.com/age-verification");
+            }
+            other => panic!("expected VerifyRequired, got {other:?}"),
+        }
     }
 }

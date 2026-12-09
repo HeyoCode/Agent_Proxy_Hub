@@ -12,6 +12,7 @@ import {
 } from '../components/Icons';
 import { SegmentedTabs } from '../components/SegmentedTabs';
 import { MultiPlatformAccountPool } from '../components/MultiPlatformAccountPool';
+import type { AgyVerifyFocusTarget } from '../components/AntigravityAccountPool';
 import { maskIp } from '../privacy';
 
 interface Props {
@@ -19,6 +20,7 @@ interface Props {
   selectedSeatId?: string;
   onSelectSeat?: (seatId: string) => void;
   privacyMode?: boolean;
+  focusVerifyTarget?: AgyVerifyFocusTarget | null;
   onReload: () => Promise<void>;
   onApplyTakeover?: (seatId: string, updatedSeat?: AppSeat, seatTakeovers?: SeatTakeoverStatus[]) => void;
   onOpenSettings?: () => void;
@@ -30,6 +32,7 @@ export const AppsCliView: React.FC<Props> = ({
   selectedSeatId,
   onSelectSeat,
   privacyMode = false,
+  focusVerifyTarget,
   onReload,
   onApplyTakeover,
   onOpenSettings,
@@ -48,6 +51,12 @@ export const AppsCliView: React.FC<Props> = ({
       setFocusedSeatId(selectedSeatId);
     }
   }, [selectedSeatId, data.seats]);
+
+  useEffect(() => {
+    if (focusVerifyTarget) {
+      setSubView('accounts');
+    }
+  }, [focusVerifyTarget?.seq]);
 
   function focusSeat(seatId: string) {
     setFocusedSeatId(seatId);
@@ -364,6 +373,7 @@ export const AppsCliView: React.FC<Props> = ({
           selectedSeatId={focusedSeatId}
           onSelectSeat={focusSeat}
           privacyMode={privacyMode}
+          focusVerifyTarget={focusVerifyTarget}
           onReload={onReload}
           onOpenSettings={onOpenSettings}
           onToast={onToast}

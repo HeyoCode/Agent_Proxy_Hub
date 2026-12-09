@@ -21,7 +21,7 @@ pub struct ProjectMetadata;
 
 impl ProjectMetadata {
     pub const NAME: &'static str = "Agent Proxy Hub";
-    pub const VERSION: &'static str = "2.7.1";
+    pub const VERSION: &'static str = "2.8.0";
     pub const REPO_OWNER: &'static str = "HeyoCode";
     pub const REPO_NAME: &'static str = "Agent_Proxy_Hub";
     pub const REPO_SLUG: &'static str = "HeyoCode/Agent_Proxy_Hub";
@@ -1642,7 +1642,7 @@ pub struct ManagedAccount {
     /// 账号专属绑定的出口节点 ID（为空则跟随席位当前绑定线路）
     #[serde(default)]
     pub bound_node_id: Option<String>,
-    /// "active" | "valid" | "revoked" | "unverified"
+    /// "valid" | "verify_required" | "region_blocked" | "revoked" | "banned" | "unverified"
     #[serde(default = "default_account_status")]
     pub status: String,
     #[serde(default)]
@@ -1811,6 +1811,16 @@ impl ManagedAccount {
             bound_node_id: self.bound_node_id.clone(),
             status: self.status.clone(),
             last_error: self.last_error.clone(),
+            verify_url: self
+                .provider_meta
+                .get("verify_url")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            verify_reason: self
+                .provider_meta
+                .get("verify_reason")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             expiry_timestamp: self.expiry_timestamp,
             is_active,
             has_refresh_token: self
@@ -1856,6 +1866,12 @@ pub struct AccountPublicDto {
     pub bound_node_id: Option<String>,
     pub status: String,
     pub last_error: Option<String>,
+    /// 当 status == "verify_required" 时由协议层提取并经 *.google.com 白名单校验的官方验证链接
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_url: Option<String>,
+    /// 受限/待验证细分原因码（如 VALIDATION_REQUIRED / REGION_NOT_SUPPORTED / AGE_VERIFICATION）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_reason: Option<String>,
     pub expiry_timestamp: i64,
     pub is_active: bool,
     pub has_refresh_token: bool,

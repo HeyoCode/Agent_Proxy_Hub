@@ -1843,3 +1843,476 @@ async fn account_export_formats_security_and_encrypted_roundtrip_e2e() {
 
     ro_srv.shutdown();
 }
+
+#[tokio::test]
+async fn antigravity_verification_lifecycle_auto_onboard_switch_guard_and_recovery() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let tmp_hub = tempfile::tempdir().expect("tmp hub");
+    let tmp_home = tempfile::tempdir().expect("tmp home");
+    let (mock_oauth_base, mock_oauth_handle) = spawn_mock_google_oauth_server().await;
+
+    // 可编程 Mock Cloud Code 服务端：
+    // mode = "verify_required" | "onboard_then_healthy" | "region_blocked" | "healthy"
+    let cc_mode = Arc::new(Mutex::new("verify_required".to_string()));
+    let onboard_calls = Arc::new(AtomicUsize::new(0));
+    let cc_mode_load = Arc::clone(&cc_mode);
+    let cc_mode_onboard = Arc::clone(&cc_mode);
+    let onboard_calls_load = Arc::clone(&onboard_calls);
+    let onboard_calls_post = Arc::clone(&onboard_calls);
+    let cc_mode_quota = Arc::clone(&cc_mode);
+
+    let cc_app = Router::new()
+        .route(
+            "/v1internal:loadCodeAssist",
+            post(move || {
+                let mode = cc_mode_load.lock().unwrap().clone();
+                let onboarded = onboard_calls_load.load(Ordering::SeqCst) > 0;
+                async move {
+                    match mode.as_str() {
+                        "verify_required" => (
+                            axum::http::StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": {
+                                    "code": 403,
+                                    "message": "Please verify your Google account to use Cloud Code.",
+                                    "status": "PERMISSION_DENIED",
+                                    "details": [{
+                                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                        "reason": "VALIDATION_REQUIRED",
+                                        "metadata": {
+                                            "validation_url": "https://accounts.google.com/v3/signin/verify?id=demo123"
+                                        }
+                                    }]
+                                }
+                            })),
+                        ),
+                        "region_blocked" => (
+                            axum::http::StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": {
+                                    "code": 403,
+                                    "message": "Location is not supported.",
+                                    "details": [{
+                                        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                        "reason": "REGION_NOT_SUPPORTED"
+                                    }]
+                                }
+                            })),
+                        ),
+                        "onboard_then_healthy" if !onboarded => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "allowedTiers": [
+                                    { "id": "free-tier", "isDefault": true }
+                                ]
+                            })),
+                        ),
+                        _ => (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "currentTier": { "id": "pro-tier", "name": "Google AI Pro" },
+                                "cloudaicompanionProject": "proj-agy-demo"
+                            })),
+                        ),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1internal:onboardUser",
+            post(move || {
+                let _mode = cc_mode_onboard.lock().unwrap().clone();
+                onboard_calls_post.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "done": true,
+                            "response": {
+                                "cloudaicompanionProject": "proj-agy-demo"
+                            }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1internal:retrieveUserQuotaSummary",
+            post(move || {
+                let mode = cc_mode_quota.lock().unwrap().clone();
+                async move {
+                    if mode == "verify_required" || mode == "region_blocked" {
+                        (
+                            axum::http::StatusCode::FORBIDDEN,
+                            Json(json!({ "error": { "code": 403, "message": "Forbidden" } })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "buckets": [
+                                    { "bucketId": "gemini:5h", "remainingFraction": 0.85 },
+                                    { "bucketId": "gemini:weekly", "remainingFraction": 0.92 },
+                                    { "bucketId": "3p:5h", "remainingFraction": 0.70 },
+                                    { "bucketId": "3p:weekly", "remainingFraction": 0.80 }
+                                ]
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+
+    let cc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock cc");
+    let cc_port = cc_listener.local_addr().unwrap().port();
+    let cc_handle = tokio::spawn(async move {
+        let _ = axum::serve(cc_listener, cc_app).await;
+    });
+    let mock_cc_base = format!("http://127.0.0.1:{cc_port}");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: None,
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start hub server");
+
+    {
+        let mut ep = srv.coordinator.oauth_endpoint_override.lock().unwrap();
+        *ep = Some((
+            format!("{mock_oauth_base}/token"),
+            format!("{mock_oauth_base}/userinfo"),
+        ));
+        let mut cc_ep = srv.coordinator.cloudcode_endpoint_override.lock().unwrap();
+        *cc_ep = Some(mock_cc_base.clone());
+    }
+
+    let base = srv.base_url();
+    let client = Client::new();
+
+    // 1. 导入即自动识别 403 VALIDATION_REQUIRED，绝不再伪装成绿灯 valid
+    let raw_line = "verify.user@gmail.com----VerifyPass#99----rec@outlook.com----JBSWY3DPEHPK3PXP----1//0gVerifyFlowRT1234567890";
+    let imp: Value = client
+        .post(format!("{base}/api/accounts/antigravity/import-rt"))
+        .json(&json!({ "rawText": raw_line }))
+        .send()
+        .await
+        .expect("import verify acct")
+        .json()
+        .await
+        .expect("import json");
+    assert_eq!(imp["importedCount"], 1);
+    let accts = imp["accounts"].as_array().expect("accounts");
+    assert_eq!(accts.len(), 1);
+    let acct_id = accts[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(accts[0]["status"], "verify_required");
+    assert_eq!(
+        accts[0]["verifyUrl"],
+        "https://accounts.google.com/v3/signin/verify?id=demo123"
+    );
+    assert_eq!(accts[0]["verifyReason"], "VALIDATION_REQUIRED");
+
+    // 2. 导出接口 onlyValid=true 精准排除待验证号；onlyValid=false 完整保留状态供台账盘点
+    let exp_only_valid = client
+        .post(format!("{base}/api/accounts/export"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({
+            "scope": "platform",
+            "platform": "antigravity",
+            "onlyValid": true,
+            "format": "json",
+            "secretLevel": "redacted"
+        }))
+        .send()
+        .await
+        .expect("export onlyValid");
+    assert_eq!(exp_only_valid.status().as_u16(), 400);
+
+    let exp_all: Value = client
+        .post(format!("{base}/api/accounts/export"))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({
+            "scope": "platform",
+            "platform": "antigravity",
+            "onlyValid": false,
+            "format": "json",
+            "secretLevel": "redacted"
+        }))
+        .send()
+        .await
+        .expect("export all")
+        .json()
+        .await
+        .expect("export all json");
+    assert_eq!(exp_all["count"], 1);
+    assert!(exp_all["content"].as_str().unwrap().contains("verify_required"));
+
+    // 3. 切号前无损预检拦截：默认不带 forceSwitch 返回 412 且不覆盖本机凭据文件
+    let token_file = tmp_home
+        .path()
+        .join(".gemini")
+        .join("jetski-standalone-oauth-token");
+    let sw_blocked = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_id}/switch"))
+        .json(&json!({ "autoRestart": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .expect("switch blocked");
+    assert_eq!(sw_blocked.status().as_u16(), 412);
+    let sw_blocked_json: Value = sw_blocked.json().await.expect("blocked json");
+    assert_eq!(sw_blocked_json["verifyRequired"], true);
+    assert!(!token_file.exists());
+
+    // 4. /verify-browser 跨站请求严格返回 403
+    let cross_site = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_id}/verify-browser"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&json!({ "mode": "verify" }))
+        .send()
+        .await
+        .expect("cross-site verify-browser");
+    assert_eq!(cross_site.status().as_u16(), 403);
+
+    // 5. 模拟用户完成验证且账号需新号静默 onboardUser -> 刷新复检自动开通并转绿清空 verifyUrl
+    *cc_mode.lock().unwrap() = "onboard_then_healthy".to_string();
+    let ref_resp: Value = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_id}/refresh"))
+        .send()
+        .await
+        .expect("refresh after verify")
+        .json()
+        .await
+        .expect("refresh json");
+    assert_eq!(ref_resp["ok"], true);
+    assert_eq!(onboard_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ref_resp["account"]["status"], "valid");
+    assert!(ref_resp["account"]["verifyUrl"].is_null());
+    assert!(ref_resp["account"]["verifyReason"].is_null());
+    assert_eq!(
+        ref_resp["account"]["quota"]["buckets"]
+            .as_array()
+            .map(|b| b.len()),
+        Some(4)
+    );
+
+    // 6. 切号成功后模拟运行中途突然触发 REGION_NOT_SUPPORTED -> 智能准实时刷新秒级自动捕获
+    let sw_ok = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_id}/switch"))
+        .json(&json!({ "autoRestart": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .expect("switch ok");
+    assert_eq!(sw_ok.status().as_u16(), 200);
+    assert!(token_file.is_file());
+
+    // 将上次配额同步时间回调至 60 秒前以通过防抖窗口
+    {
+        let mut d = srv.coordinator.doc.lock().unwrap();
+        if let Some(a) = d.accounts.iter_mut().find(|a| a.id == acct_id) {
+            if let Some(ref mut q) = a.quota {
+                q.fetched_at = Some(chrono::Local::now().fixed_offset() - chrono::Duration::seconds(120));
+            }
+        }
+    }
+    *cc_mode.lock().unwrap() = "region_blocked".to_string();
+    let captured = aph_host::accounts_api::refresh_active_agy_account_smart(&srv.coordinator, 15).await;
+    assert!(captured, "smart watcher should capture mid-session region_blocked");
+
+    let after_smart: Value = client
+        .get(format!("{base}/api/accounts/antigravity"))
+        .send()
+        .await
+        .expect("list after smart")
+        .json()
+        .await
+        .expect("list json");
+    assert_eq!(after_smart["accounts"][0]["status"], "region_blocked");
+    assert_eq!(after_smart["accounts"][0]["verifyReason"], "REGION_NOT_SUPPORTED");
+
+    srv.shutdown();
+
+    // 7. 验证只读模式 (verify_port: Some(0)) 禁止拉起外部验证浏览器
+    let ro_srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+    })
+    .await
+    .expect("start ro hub");
+    let ro_resp = client
+        .post(format!("{}/api/accounts/antigravity/{acct_id}/verify-browser", ro_srv.base_url()))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&json!({ "mode": "verify" }))
+        .send()
+        .await
+        .expect("ro verify-browser");
+    assert_eq!(ro_resp.status().as_u16(), 403);
+
+    ro_srv.shutdown();
+    cc_handle.abort();
+    mock_oauth_handle.abort();
+}
+
+#[tokio::test]
+async fn ephemeral_verify_proxy_forwards_via_node_enforces_fail_close_and_blocks_loopback_ssrf() {
+    use aph_core::{IsolationSettings, ProxyNode, ProxyProtocol};
+    use aph_host::verify_browser::start_ephemeral_verify_proxy;
+    use aph_net::{CleanDnsResolver, PhysicalNicManager, UpstreamConnector};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    // 1. 启动 Mock 目标 TCP 回显服务
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    let echo_handle = tokio::spawn(async move {
+        if let Ok((mut s, _)) = echo_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf).await {
+                let _ = s.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    // 2. 启动 Mock 上游 HTTP CONNECT 代理节点
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream proxy");
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_handle = tokio::spawn(async move {
+        if let Ok((mut c, _)) = upstream_listener.accept().await {
+            let mut req_buf = vec![0u8; 512];
+            let n = c.read(&mut req_buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&req_buf[..n]);
+            let target = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            if let Ok(mut dst) = TcpStream::connect(&target).await {
+                let _ = c
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut c, &mut dst).await;
+            }
+        }
+    });
+
+    let nic = Arc::new(PhysicalNicManager::new(None));
+    let dns = Arc::new(CleanDnsResolver::new(Arc::clone(&nic)));
+    let connector = Arc::new(UpstreamConnector::new(nic, dns, None));
+    let iso = IsolationSettings::default();
+
+    // 场景 A：生产模式 (allow_loopback_target = false) 严格拦截对本机环回地址的 SSRF CONNECT
+    let online_node = ProxyNode {
+        id: "node_mock_up".to_string(),
+        name: "Mock 上游节点".to_string(),
+        protocol: ProxyProtocol::HTTP,
+        host: "127.0.0.1".to_string(),
+        port: upstream_port as i32,
+        ..ProxyNode::default()
+    };
+    let prod_proxy = start_ephemeral_verify_proxy(
+        Arc::clone(&connector),
+        online_node.clone(),
+        None,
+        iso.clone(),
+        false,
+    )
+    .await
+    .expect("start prod ephemeral proxy");
+    {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", prod_proxy.port))
+            .await
+            .expect("connect prod proxy");
+        s.write_all(b"CONNECT 127.0.0.1:17880 HTTP/1.1\r\nHost: 127.0.0.1:17880\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = vec![0u8; 256];
+        let n = s.read(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp[..n]);
+        assert!(resp_str.starts_with("HTTP/1.1 403"), "expected 403 SSRF block, got {resp_str}");
+    }
+    prod_proxy.shutdown();
+
+    // 场景 B：经在线 Mock 上游节点转发 CONNECT 隧道并成功回显数据
+    let tunnel_proxy = start_ephemeral_verify_proxy(
+        Arc::clone(&connector),
+        online_node,
+        None,
+        iso.clone(),
+        true,
+    )
+    .await
+    .expect("start tunnel proxy");
+    {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", tunnel_proxy.port))
+            .await
+            .expect("connect tunnel proxy");
+        let req = format!(
+            "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut head = vec![0u8; 256];
+        let n = s.read(&mut head).await.unwrap();
+        let head_str = String::from_utf8_lossy(&head[..n]);
+        assert!(
+            head_str.starts_with("HTTP/1.1 200"),
+            "expected 200 Connection Established, got {head_str}"
+        );
+        s.write_all(b"PING-VERIFY-TUNNEL").await.unwrap();
+        let mut echoed = vec![0u8; 64];
+        let en = s.read(&mut echoed).await.unwrap();
+        assert_eq!(&echoed[..en], b"PING-VERIFY-TUNNEL");
+    }
+    tunnel_proxy.shutdown();
+
+    // 场景 C：上游节点离线时严格 Fail-Close 返回 502 Bad Gateway，绝不直连
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("alloc dead port");
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+
+    let offline_node = ProxyNode {
+        id: "node_offline".to_string(),
+        name: "离线测试节点".to_string(),
+        protocol: ProxyProtocol::HTTP,
+        host: "127.0.0.1".to_string(),
+        port: dead_port as i32,
+        ..ProxyNode::default()
+    };
+    let fail_close_proxy = start_ephemeral_verify_proxy(
+        Arc::clone(&connector),
+        offline_node,
+        None,
+        iso,
+        true,
+    )
+    .await
+    .expect("start fail-close proxy");
+    {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", fail_close_proxy.port))
+            .await
+            .expect("connect fail-close proxy");
+        let req = format!(
+            "CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 256];
+        let n = s.read(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 502"),
+            "expected 502 Fail-Close when upstream node is dead, got {resp_str}"
+        );
+    }
+    fail_close_proxy.shutdown();
+
+    echo_handle.abort();
+    upstream_handle.abort();
+}

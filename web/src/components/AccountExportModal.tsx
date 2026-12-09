@@ -177,7 +177,13 @@ export const AccountExportModal: React.FC<Props> = ({
       base = allAccounts;
     }
     if (onlyValid) {
-      base = base.filter(i => i.account.status !== 'revoked' && i.account.status !== 'banned');
+      base = base.filter(
+        i =>
+          i.account.status !== 'revoked' &&
+          i.account.status !== 'banned' &&
+          i.account.status !== 'verify_required' &&
+          i.account.status !== 'region_blocked'
+      );
     }
     return base;
   }, [scope, allAccounts, currentPlatformAccounts, workingSelectedIds, onlyValid]);
@@ -186,7 +192,13 @@ export const AccountExportModal: React.FC<Props> = ({
   const pickerCandidates = useMemo(() => {
     const base = scope === 'platform' ? currentPlatformAccounts : allAccounts;
     return onlyValid
-      ? base.filter(i => i.account.status !== 'revoked' && i.account.status !== 'banned')
+      ? base.filter(
+          i =>
+            i.account.status !== 'revoked' &&
+            i.account.status !== 'banned' &&
+            i.account.status !== 'verify_required' &&
+            i.account.status !== 'region_blocked'
+        )
       : base;
   }, [scope, currentPlatformAccounts, allAccounts, onlyValid]);
 
@@ -410,7 +422,7 @@ export const AccountExportModal: React.FC<Props> = ({
                   checked={onlyValid}
                   onChange={e => setOnlyValid(e.target.checked)}
                 />
-                <span>仅导出有效号（排除失效/封禁）</span>
+                <span>仅导出有效号（排除待验证/失效/封禁）</span>
               </label>
               <button
                 type="button"

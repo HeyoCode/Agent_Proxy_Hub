@@ -18,7 +18,7 @@ import {
   UsageNavIcon
 } from './components/Icons';
 import { SegmentedTabs } from './components/SegmentedTabs';
-import { loadPrivacyMode, maskIp, savePrivacyMode } from './privacy';
+import { loadPrivacyMode, maskEmail, maskIp, maskSensitiveText, savePrivacyMode } from './privacy';
 import {
   ResolvedTheme,
   ThemePreference,
@@ -30,6 +30,7 @@ import {
 } from './theme';
 import { RightInspector } from './components/RightInspector';
 import { AppsCliView } from './views/AppsCliView';
+import type { AgyVerifyFocusTarget } from './components/AntigravityAccountPool';
 import { IsolationView } from './views/IsolationView';
 import { NodesView } from './views/NodesView';
 import { OverviewView } from './views/OverviewView';
@@ -113,6 +114,11 @@ export const App: React.FC = () => {
   const [logSearch, setLogSearch] = useState('');
   const [wsConnected, setWsConnected] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [focusVerifyTarget, setFocusVerifyTarget] = useState<AgyVerifyFocusTarget | null>(null);
+  const [dismissedActiveVerifyKey, setDismissedActiveVerifyKey] = useState<string>('');
+  const [dismissedStandbyVerifyCount, setDismissedStandbyVerifyCount] = useState<number>(0);
+  const [launchingGlobalVerify, setLaunchingGlobalVerify] = useState<boolean>(false);
+  const prevAgyStatusMapRef = useRef<Map<string, string> | null>(null);
   const overviewInFlightRef = useRef(false);
   const overviewPendingRef = useRef(false);
   const overviewSeqRef = useRef(0);
@@ -439,11 +445,97 @@ export const App: React.FC = () => {
   const totalSeatsCount = overview?.seats.length ?? 4;
   const bypassedCount = overview?.excludedVirtualNics.length ?? 0;
 
+  const agyAccounts = overview?.accountPool?.accounts ?? [];
+  const pendingVerifyAccounts = agyAccounts.filter(
+    a => a.status === 'verify_required' || a.status === 'region_blocked'
+  );
+  const activePendingVerifyAcct = pendingVerifyAccounts.find(a => a.isActive) ?? null;
+  const standbyPendingVerifyCount = pendingVerifyAccounts.filter(a => !a.isActive).length;
+  const activeVerifyBannerKey = activePendingVerifyAcct
+    ? `${activePendingVerifyAcct.id}:${activePendingVerifyAcct.status}`
+    : '';
+
+  // 全自动状态边沿监测：
+  // 1) 当账号从正常突变为 verify_required / region_blocked 时立即 Toast 提示，激活号额外温和点亮任务栏图标
+  // 2) 当待验证账号经伴随 8s 检测 / 关窗复检 / 换线自愈恢复为 valid 时，主动弹出成功报喜 Toast
+  useEffect(() => {
+    if (!overview) return;
+    const currentMap = new Map<string, string>();
+    for (const a of agyAccounts) {
+      currentMap.set(a.id, a.status);
+    }
+    const prevMap = prevAgyStatusMapRef.current;
+    prevAgyStatusMapRef.current = currentMap;
+    if (!prevMap) return;
+
+    for (const a of agyAccounts) {
+      const prev = prevMap.get(a.id);
+      if (!prev || prev === a.status) continue;
+      const nowPending = a.status === 'verify_required' || a.status === 'region_blocked';
+      const wasPending = prev === 'verify_required' || prev === 'region_blocked';
+      if (nowPending && !wasPending) {
+        if (a.isActive) {
+          setDismissedActiveVerifyKey('');
+          toast(
+            a.status === 'region_blocked'
+              ? `⚠ 当前 Antigravity 账号 (${maskEmail(a.email, privacyMode)}) 出口地区受限，请更换节点`
+              : `⚠ 当前 Antigravity 账号 (${maskEmail(a.email, privacyMode)}) 需完成 Google 安全验证，请点击顶部横幅一键过验`
+          );
+          if (isDesktopShell()) {
+            sendWindowCommand({ type: 'window:requestAttention' });
+          }
+        } else {
+          setDismissedStandbyVerifyCount(0);
+          toast(
+            a.status === 'region_blocked'
+              ? `⚠ 后台巡检发现待命账号 (${maskEmail(a.email, privacyMode)}) 出口地区受限`
+              : `⚠ 后台巡检发现待命账号 (${maskEmail(a.email, privacyMode)}) 需完成 Google 验证`
+          );
+        }
+      } else if (wasPending && a.status === 'valid') {
+        toast(`🎉 账号 ${maskEmail(a.email, privacyMode)} 已通过 Google 验证，配额已自动恢复！`);
+      }
+    }
+  }, [overview, agyAccounts, privacyMode, toast]);
+
+  function openVerifyAccountsPanel(opts?: { accountId?: string; openVault?: boolean; filterVerify?: boolean }) {
+    setSelectedSeatId('agy');
+    setTab('apps');
+    setFocusVerifyTarget({
+      accountId: opts?.accountId,
+      openVault: opts?.openVault,
+      filterVerify: opts?.filterVerify,
+      seq: Date.now()
+    });
+  }
+
+  async function handleGlobalQuickVerify(accountId: string, hasVault: boolean) {
+    if (launchingGlobalVerify) return;
+    setLaunchingGlobalVerify(true);
+    try {
+      const res = await api.launchAgyVerifyBrowser(accountId, { mode: 'verify' });
+      openVerifyAccountsPanel({ accountId, openVault: hasVault, filterVerify: false });
+      toast(maskSensitiveText(res.message, privacyMode));
+    } catch (err) {
+      toast(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '拉起专线隔离验证浏览器失败');
+      openVerifyAccountsPanel({ accountId, openVault: hasVault, filterVerify: false });
+    } finally {
+      setLaunchingGlobalVerify(false);
+    }
+  }
+
   const navItems: { key: TabKey; label: string; icon: React.ReactNode }[] = [
     { key: 'overview', label: '控制台', icon: <OverviewNavIcon /> },
     { key: 'usage', label: '用量统计', icon: <UsageNavIcon /> },
     { key: 'nodes', label: `独立线路 (${overview?.nodes.length ?? 0})`, icon: <NodesNavIcon /> },
-    { key: 'apps', label: '多账号与应用接管', icon: <AppsNavIcon /> },
+    {
+      key: 'apps',
+      label:
+        pendingVerifyAccounts.length > 0
+          ? `多账号与应用接管 · ${pendingVerifyAccounts.length} 个账号待验证`
+          : '多账号与应用接管',
+      icon: <AppsNavIcon />
+    },
     { key: 'isolation', label: '网卡隔离与熔断', icon: <IsolationNavIcon /> },
     { key: 'settings', label: '系统设置 (WebDAV / 偏好)', icon: <SettingsNavIcon /> }
   ];
@@ -480,6 +572,11 @@ export const App: React.FC = () => {
               onClick={() => setTab(item.key)}
             >
               {item.icon}
+              {item.key === 'apps' && pendingVerifyAccounts.length > 0 && (
+                <span className="rail-verify-badge num" aria-hidden="true">
+                  {pendingVerifyAccounts.length > 9 ? '9+' : pendingVerifyAccounts.length}
+                </span>
+              )}
               <span className="rail-tooltip">{item.label}</span>
             </button>
           ))}
@@ -617,6 +714,25 @@ export const App: React.FC = () => {
               <span className="top-metric-label">核心内存:</span>
               <span className="top-metric-val num">{overview?.memoryMb ?? '—'} MB</span>
             </span>
+            {activePendingVerifyAcct && (
+              <button
+                type="button"
+                className="pill-tag pill-tag--xs tag-amber"
+                style={{ border: 'none', cursor: 'pointer', flexShrink: 0 }}
+                title="当前正在使用的 Antigravity 账号需要验证或切换地区节点，点击立即前往处理"
+                onClick={() =>
+                  openVerifyAccountsPanel({
+                    accountId: activePendingVerifyAcct.id,
+                    openVault:
+                      activePendingVerifyAcct.hasPassword ||
+                      activePendingVerifyAcct.hasTotp ||
+                      activePendingVerifyAcct.hasRecoveryEmail
+                  })
+                }
+              >
+                {activePendingVerifyAcct.status === 'region_blocked' ? '⚠ 节点地区受限' : '⚠ 当前号需验证'}
+              </button>
+            )}
             {overview?.quotaSummary && (
               <button
                 type="button"
@@ -647,6 +763,95 @@ export const App: React.FC = () => {
         </header>
 
         <main className="canvas-scroll">
+          {overview && activePendingVerifyAcct && dismissedActiveVerifyKey !== activeVerifyBannerKey && (
+            <div className="global-verify-banner is-active-urgent" role="alert">
+              <div className="global-verify-banner-text">
+                <span className="agy-verify-badge">
+                  {activePendingVerifyAcct.status === 'region_blocked' ? '⚠ 出口地区受限' : '⚠ 当前使用中账号需验证'}
+                </span>
+                <span>
+                  Antigravity 当前账号{' '}
+                  <strong>{maskEmail(activePendingVerifyAcct.email, privacyMode)}</strong>{' '}
+                  {activePendingVerifyAcct.status === 'region_blocked'
+                    ? '当前绑定出口地区不受 Google 支持，切换美/日/新节点后自动复检恢复。'
+                    : '触发了 Google Cloud Code 安全验证，可能导致 IDE 对话中断。'}
+                </span>
+              </div>
+              <div className="global-verify-banner-actions">
+                {activePendingVerifyAcct.status === 'verify_required' && (
+                  <button
+                    type="button"
+                    className="btn-pill btn-amber-solid btn-xs"
+                    disabled={launchingGlobalVerify}
+                    onClick={() =>
+                      void handleGlobalQuickVerify(
+                        activePendingVerifyAcct.id,
+                        activePendingVerifyAcct.hasPassword ||
+                          activePendingVerifyAcct.hasTotp ||
+                          activePendingVerifyAcct.hasRecoveryEmail
+                      )
+                    }
+                  >
+                    {launchingGlobalVerify ? '启动中...' : '🛡 立即专线隔离验证'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-pill btn-soft btn-xs"
+                  onClick={() =>
+                    openVerifyAccountsPanel({
+                      accountId: activePendingVerifyAcct.id,
+                      openVault:
+                        activePendingVerifyAcct.hasPassword ||
+                        activePendingVerifyAcct.hasTotp ||
+                        activePendingVerifyAcct.hasRecoveryEmail
+                    })
+                  }
+                >
+                  {activePendingVerifyAcct.status === 'region_blocked' ? '去切换出口节点' : '去账号池切换备用号'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-pill btn-soft btn-xs"
+                  onClick={() => setDismissedActiveVerifyKey(activeVerifyBannerKey)}
+                >
+                  稍后
+                </button>
+              </div>
+            </div>
+          )}
+
+          {overview &&
+            !activePendingVerifyAcct &&
+            standbyPendingVerifyCount > 0 &&
+            tab !== 'apps' &&
+            dismissedStandbyVerifyCount !== standbyPendingVerifyCount && (
+              <div className="global-verify-banner is-standby-soft">
+                <div className="global-verify-banner-text">
+                  <span className="agy-verify-badge">⚠ 巡检提醒</span>
+                  <span>
+                    后台自动巡检检测到 <strong>{standbyPendingVerifyCount}</strong> 个待命 Antigravity 账号需完成 Google 验证或切换节点地区（不影响当前使用中的主号）。
+                  </span>
+                </div>
+                <div className="global-verify-banner-actions">
+                  <button
+                    type="button"
+                    className="btn-pill btn-amber-soft btn-xs"
+                    onClick={() => openVerifyAccountsPanel({ filterVerify: true })}
+                  >
+                    前往一键处理 →
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-pill btn-soft btn-xs"
+                    onClick={() => setDismissedStandbyVerifyCount(standbyPendingVerifyCount)}
+                  >
+                    忽略
+                  </button>
+                </div>
+              </div>
+            )}
+
           {!overview ? (
             <div className="surface-card surface-card-pad" style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>
               正在连接 Agent Proxy Hub 本地核心网关...
@@ -697,6 +902,7 @@ export const App: React.FC = () => {
                   selectedSeatId={selectedSeatId}
                   onSelectSeat={setSelectedSeatId}
                   privacyMode={privacyMode}
+                  focusVerifyTarget={focusVerifyTarget}
                   onReload={reloadOverview}
                   onApplyTakeover={applyTakeoverSnapshot}
                   onOpenSettings={() => setTab('settings')}

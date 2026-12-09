@@ -6,11 +6,12 @@ use crate::server::open_url_in_default_browser;
 use aph_apps::{
     build_google_oauth_authorize_url, decode_jwt_email_unverified,
     discover_local_antigravity_oauth_candidates, exchange_google_auth_code,
-    fetch_antigravity_plan_and_quota, fetch_google_userinfo, generate_totp_now,
-    is_canonical_agy_quota_snapshot, normalize_totp_secret, parse_account_import_batch,
-    parse_manual_oauth_callback, read_local_antigravity_credential, refresh_google_access_token,
-    resolve_oauth_client_candidates, write_local_antigravity_credential, AntigravityTokenBundle,
-    OAuthClientConfig, OAuthError, OAuthTokenResponse,
+    fetch_google_userinfo, generate_totp_now, is_canonical_agy_quota_snapshot,
+    normalize_totp_secret, parse_account_import_batch, parse_manual_oauth_callback,
+    probe_antigravity_cloudcode_state, probe_antigravity_cloudcode_state_with_endpoints,
+    read_local_antigravity_credential, refresh_google_access_token,
+    resolve_oauth_client_candidates, write_local_antigravity_credential, AgyCloudCodeProbeOutcome,
+    AntigravityTokenBundle, OAuthClientConfig, OAuthError, OAuthTokenResponse,
 };
 use aph_core::{
     new_short_hex, utc_now_fixed, AccountSecretsDto, HubEventLogger, IsolationSettings,
@@ -176,7 +177,63 @@ pub(crate) async fn exchange_code_auto_match(
     Err(last_err)
 }
 
-/// 解析目标账号或 agy 席位使用的 (landing_node, relay_node, isolation)
+/// 判断账号是否处于待验证/地区受限态
+pub(crate) fn is_verify_pending_status(status: &str) -> bool {
+    status.eq_ignore_ascii_case("verify_required") || status.eq_ignore_ascii_case("region_blocked")
+}
+
+/// 经由目标账号专属出口精细探测 Google Cloud Code 状态（支持测试期 Mock 端点覆写）
+pub(crate) async fn probe_agy_cloudcode_outcome(
+    coord: &HubCoordinator,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    access_token: Option<&str>,
+) -> AgyCloudCodeProbeOutcome {
+    let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return AgyCloudCodeProbeOutcome::Unavailable("缺少 Access Token".to_string());
+    };
+    let custom_cc_ep = coord
+        .cloudcode_endpoint_override
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(ep) = custom_cc_ep {
+        let eps = [ep.as_str()];
+        return tokio::time::timeout(
+            Duration::from_secs(12),
+            probe_antigravity_cloudcode_state_with_endpoints(
+                &coord.connector,
+                relay,
+                landing,
+                iso,
+                tok,
+                &eps,
+                true,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| AgyCloudCodeProbeOutcome::Unavailable("Cloud Code 探测超时".to_string()));
+    }
+
+    if coord
+        .oauth_endpoint_override
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some())
+    {
+        return AgyCloudCodeProbeOutcome::Unavailable("OAuth Mock 模式跳过公网 Cloud Code 探测".to_string());
+    }
+
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        probe_antigravity_cloudcode_state(&coord.connector, relay, landing, iso, tok),
+    )
+    .await
+    .unwrap_or_else(|_| AgyCloudCodeProbeOutcome::Unavailable("Cloud Code 探测超时".to_string()))
+}
+
+/// 解析目标账号或 agy 席位使用的 (landing_node, relay_node, isolation)（向后兼容配额快照包装）
 pub(crate) async fn best_effort_fetch_agy_quota(
     coord: &HubCoordinator,
     relay: Option<&ProxyNode>,
@@ -184,22 +241,116 @@ pub(crate) async fn best_effort_fetch_agy_quota(
     iso: &IsolationSettings,
     access_token: Option<&str>,
 ) -> Option<aph_core::AccountQuotaSnapshot> {
-    if coord
-        .oauth_endpoint_override
-        .lock()
-        .ok()
-        .is_some_and(|g| g.is_some())
-    {
-        return None;
+    match probe_agy_cloudcode_outcome(coord, relay, landing, iso, access_token).await {
+        AgyCloudCodeProbeOutcome::Healthy { snapshot, .. } => Some(snapshot),
+        _ => None,
     }
-    let tok = access_token.map(str::trim).filter(|s| !s.is_empty())?;
-    tokio::time::timeout(
-        Duration::from_secs(8),
-        fetch_antigravity_plan_and_quota(&coord.connector, relay, landing, iso, tok),
+}
+
+/// 将 Cloud Code 精细探测结果原子写回 ManagedAccount，返回是否处于健康态（true = Healthy）
+/// - Healthy：写回套餐/配额、恢复 status="valid"、清空 last_error 及 provider_meta 中的 verify_url / verify_reason
+/// - VerifyRequired / RegionBlocked / Banned：精准落盘状态与官方验证链接
+/// - Unavailable：若 `default_valid_on_unavailable` 为真且当前并非待验证/受限态，置回 "valid"；否则保留原状态不抖动
+pub(crate) fn apply_cloudcode_probe_to_account(
+    acct: &mut ManagedAccount,
+    outcome: AgyCloudCodeProbeOutcome,
+    default_valid_on_unavailable: bool,
+) -> bool {
+    let prev_status = acct.status.clone();
+    match outcome {
+        AgyCloudCodeProbeOutcome::Healthy {
+            snapshot,
+            auto_onboarded,
+        } => {
+            if snapshot.plan_tier.is_some() {
+                acct.plan_tier = snapshot.plan_tier.clone();
+            }
+            acct.quota = Some(snapshot);
+            acct.status = "valid".to_string();
+            acct.last_error = None;
+            acct.provider_meta.remove("verify_url");
+            acct.provider_meta.remove("verify_reason");
+            if auto_onboarded {
+                HubEventLogger::default_logger().info(
+                    "ACCOUNT",
+                    format!("已为 Antigravity 新账号 ({}) 静默完成 Google Cloud Code 开通并同步配额", acct.email),
+                );
+            }
+            true
+        }
+        AgyCloudCodeProbeOutcome::VerifyRequired {
+            reason_code,
+            message,
+            validation_url,
+        } => {
+            let safe_msg = HubEventLogger::redact_secrets(&message);
+            acct.status = "verify_required".to_string();
+            acct.last_error = Some(safe_msg.clone());
+            acct.provider_meta
+                .insert("verify_url".to_string(), validation_url);
+            acct.provider_meta
+                .insert("verify_reason".to_string(), reason_code);
+            if !prev_status.eq_ignore_ascii_case("verify_required") {
+                HubEventLogger::default_logger().warn(
+                    "ACCOUNT",
+                    format!("检测到 Antigravity 账号 ({}) 需完成 Google 安全验证：{safe_msg}", acct.email),
+                );
+            }
+            false
+        }
+        AgyCloudCodeProbeOutcome::RegionBlocked {
+            reason_code,
+            message,
+        } => {
+            let safe_msg = HubEventLogger::redact_secrets(&message);
+            acct.status = "region_blocked".to_string();
+            acct.last_error = Some(safe_msg.clone());
+            acct.provider_meta.remove("verify_url");
+            acct.provider_meta
+                .insert("verify_reason".to_string(), reason_code);
+            if !prev_status.eq_ignore_ascii_case("region_blocked") {
+                HubEventLogger::default_logger().warn(
+                    "ACCOUNT",
+                    format!("检测到 Antigravity 账号 ({}) 当前出口节点地区受限：{safe_msg}", acct.email),
+                );
+            }
+            false
+        }
+        AgyCloudCodeProbeOutcome::Banned { message } => {
+            let safe_msg = HubEventLogger::redact_secrets(&message);
+            acct.status = "banned".to_string();
+            acct.last_error = Some(safe_msg.clone());
+            acct.provider_meta.remove("verify_url");
+            acct.provider_meta
+                .insert("verify_reason".to_string(), "ACCOUNT_DISABLED".to_string());
+            if !prev_status.eq_ignore_ascii_case("banned") {
+                HubEventLogger::default_logger().warn(
+                    "ACCOUNT",
+                    format!("检测到 Antigravity 账号 ({}) 已被停用或封禁：{safe_msg}", acct.email),
+                );
+            }
+            false
+        }
+        AgyCloudCodeProbeOutcome::Unavailable(_) => {
+            if default_valid_on_unavailable
+                && !is_verify_pending_status(&acct.status)
+                && !acct.status.eq_ignore_ascii_case("banned")
+            {
+                acct.status = "valid".to_string();
+                acct.last_error = None;
+            }
+            false
+        }
+    }
+}
+
+fn is_deterministic_cloudcode_block(outcome: &AgyCloudCodeProbeOutcome) -> bool {
+    matches!(
+        outcome,
+        AgyCloudCodeProbeOutcome::VerifyRequired { .. }
+            | AgyCloudCodeProbeOutcome::RegionBlocked { .. }
+            | AgyCloudCodeProbeOutcome::Banned { .. }
     )
-    .await
-    .ok()
-    .flatten()
 }
 
 pub(crate) fn resolve_route_for_seat(
@@ -521,10 +672,15 @@ pub(crate) fn upsert_account_locked(
             && !incoming.status.eq_ignore_ascii_case("revoked")
             && !incoming_verified_quota;
         if !preserve_banned {
+            let next_status = incoming.status.clone();
             a.status = incoming.status;
             a.last_error = incoming
                 .last_error
                 .map(|m| HubEventLogger::redact_secrets(&m));
+            if next_status.eq_ignore_ascii_case("valid") {
+                a.provider_meta.remove("verify_url");
+                a.provider_meta.remove("verify_reason");
+            }
         }
         a.last_refreshed_at = incoming.last_refreshed_at.or(a.last_refreshed_at);
         a.clone()
@@ -1113,7 +1269,7 @@ pub async fn api_import_agy_rt(
             _ => None,
         };
 
-        let quota_snap = best_effort_fetch_agy_quota(
+        let probe_outcome = probe_agy_cloudcode_outcome(
             &coord,
             relay.as_ref(),
             &landing,
@@ -1122,7 +1278,7 @@ pub async fn api_import_agy_rt(
         )
         .await;
 
-        let acct = ManagedAccount {
+        let mut acct = ManagedAccount {
             id: format!("acct_{}", new_short_hex(8)),
             platform: "antigravity".to_string(),
             auth_mode: "oauth".to_string(),
@@ -1130,8 +1286,8 @@ pub async fn api_import_agy_rt(
             display_name,
             label: merged_label,
             source: "rt".to_string(),
-            plan_tier: quota_snap.as_ref().and_then(|q| q.plan_tier.clone()),
-            quota: quota_snap,
+            plan_tier: None,
+            quota: None,
             provider_meta: std::collections::BTreeMap::new(),
             refresh_token: Some(rt),
             access_token,
@@ -1157,6 +1313,7 @@ pub async fn api_import_agy_rt(
             },
             last_switched_at: None,
         };
+        apply_cloudcode_probe_to_account(&mut acct, probe_outcome, false);
 
         let saved = {
             let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1165,12 +1322,20 @@ pub async fn api_import_agy_rt(
             s
         };
         imported += 1;
+        let import_note = if saved.status.eq_ignore_ascii_case("verify_required") {
+            "已加密入库（检测到需完成 Google 安全验证）"
+        } else if saved.status.eq_ignore_ascii_case("region_blocked") {
+            "已加密入库（当前节点地区受限，请更换支持地区节点）"
+        } else {
+            "已加密入库"
+        };
         results.push(json!({
             "lineNumber": item.line_number,
             "ok": true,
             "id": saved.id,
             "email": saved.email,
-            "message": "已加密入库",
+            "status": saved.status,
+            "message": import_note,
         }));
     }
 
@@ -1258,7 +1423,7 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
     let mut access_token = bundle.access_token.clone();
     let mut id_token = bundle.id_token.clone();
     let mut expiry_timestamp = bundle.expiry_timestamp;
-    let mut quota_snap = None;
+    let mut captured_probe_outcome: Option<AgyCloudCodeProbeOutcome> = None;
 
     if let Ok((landing, relay, iso)) = resolve_account_route(&coord, agy_node_id.as_deref()) {
         let userinfo_cfg = userinfo_only_oauth_cfg(&coord);
@@ -1324,7 +1489,7 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
                     userinfo_ok = true;
                 }
             }
-            quota_snap = best_effort_fetch_agy_quota(
+            let mut probe_outcome = probe_agy_cloudcode_outcome(
                 &coord,
                 relay.as_ref(),
                 &landing,
@@ -1333,8 +1498,9 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
             )
             .await;
 
-            // 3. 若本地 access_token 实际已失效（例如被提前吊销/时间戳缺失），补做一次续期后重查 userinfo + 配额
-            if (!userinfo_ok || quota_snap.is_none())
+            // 3. 若本地 access_token 实际已失效（例如被提前吊销/时间戳缺失）且未命中确定性 403 验证阻断，补做一次续期后重查 userinfo + 配额
+            if (!userinfo_ok
+                || matches!(probe_outcome, AgyCloudCodeProbeOutcome::Unavailable(_)))
                 && !refreshed_once
                 && !bundle.refresh_token.trim().is_empty()
             {
@@ -1383,8 +1549,8 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
                                 }
                             }
                         }
-                        if quota_snap.is_none() {
-                            quota_snap = best_effort_fetch_agy_quota(
+                        if matches!(probe_outcome, AgyCloudCodeProbeOutcome::Unavailable(_)) {
+                            probe_outcome = probe_agy_cloudcode_outcome(
                                 &coord,
                                 relay.as_ref(),
                                 &landing,
@@ -1396,6 +1562,7 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
                     }
                 }
             }
+            captured_probe_outcome = Some(probe_outcome);
         }
     }
 
@@ -1403,15 +1570,15 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
         email = format!("local-{}@antigravity.local", new_short_hex(6));
     }
 
-    let incoming = ManagedAccount {
+    let mut incoming = ManagedAccount {
         id: format!("acct_{}", new_short_hex(8)),
         platform: "antigravity".to_string(),
         email: email.clone(),
         display_name,
         label: Some("本机捕获账号".to_string()),
         source: "local".to_string(),
-        plan_tier: quota_snap.as_ref().and_then(|q| q.plan_tier.clone()),
-        quota: quota_snap,
+        plan_tier: None,
+        quota: None,
         refresh_token: Some(bundle.refresh_token),
         access_token: if access_token.trim().is_empty() {
             None
@@ -1425,6 +1592,9 @@ pub async fn api_import_local_agy_account(State(coord): State<Arc<HubCoordinator
         last_refreshed_at: Some(Local::now().fixed_offset()),
         ..ManagedAccount::default()
     };
+    if let Some(outcome) = captured_probe_outcome {
+        apply_cloudcode_probe_to_account(&mut incoming, outcome, false);
+    }
 
     let (saved, summary) = {
         let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1600,6 +1770,8 @@ pub async fn api_delete_agy_account(
         return err_json(StatusCode::NOT_FOUND, "未找到指定账号");
     }
     let _ = coord.store.save(&d);
+    drop(d);
+    crate::verify_browser::remove_verify_profile_dir_for_account(&coord, &id);
     coord.bump_revision();
     ok_json(json!({ "removed": 1 }))
 }
@@ -1662,7 +1834,7 @@ pub async fn api_refresh_agy_account(
             )
             .await
             {
-                let quota_snap = best_effort_fetch_agy_quota(
+                let probe_outcome = probe_agy_cloudcode_outcome(
                     &coord,
                     relay.as_ref(),
                     &landing,
@@ -1674,12 +1846,6 @@ pub async fn api_refresh_agy_account(
                 let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) else {
                     return err_json(StatusCode::NOT_FOUND, "账号已被删除");
                 };
-                if let Some(q) = quota_snap {
-                    if q.plan_tier.is_some() {
-                        acct.plan_tier = q.plan_tier.clone();
-                    }
-                    acct.quota = Some(q);
-                }
                 let mut resolved_email = None;
                 if !is_placeholder_agy_email(&u.email) {
                     acct.email = u.email.clone();
@@ -1688,8 +1854,7 @@ pub async fn api_refresh_agy_account(
                 if u.display_name.is_some() {
                     acct.display_name = u.display_name;
                 }
-                acct.status = "valid".to_string();
-                acct.last_error = None;
+                apply_cloudcode_probe_to_account(acct, probe_outcome, true);
                 acct.last_refreshed_at = Some(Local::now().fixed_offset());
                 let _ = deduplicate_accounts_locked(&mut d.accounts);
                 let surviving = d
@@ -1737,7 +1902,7 @@ pub async fn api_refresh_agy_account(
             )
             .await
             .ok();
-            let quota_snap = best_effort_fetch_agy_quota(
+            let probe_outcome = probe_agy_cloudcode_outcome(
                 &coord,
                 relay.as_ref(),
                 &landing,
@@ -1754,12 +1919,6 @@ pub async fn api_refresh_agy_account(
                 acct.id_token = tok.id_token;
             }
             acct.expiry_timestamp = exp;
-            if let Some(q) = quota_snap {
-                if q.plan_tier.is_some() {
-                    acct.plan_tier = q.plan_tier.clone();
-                }
-                acct.quota = Some(q);
-            }
             let mut resolved_email = None;
             if let Some(u) = ui {
                 if !is_placeholder_agy_email(&u.email) {
@@ -1770,8 +1929,7 @@ pub async fn api_refresh_agy_account(
                     acct.display_name = u.display_name;
                 }
             }
-            acct.status = "valid".to_string();
-            acct.last_error = None;
+            apply_cloudcode_probe_to_account(acct, probe_outcome, true);
             acct.last_refreshed_at = Some(Local::now().fixed_offset());
             let _ = deduplicate_accounts_locked(&mut d.accounts);
             let surviving = d
@@ -1835,6 +1993,124 @@ fn legacy_migration_attempt_map() -> &'static std::sync::Mutex<std::collections:
 
 const LEGACY_MIGRATION_COOLDOWN_SECS: i64 = 30 * 60;
 const AGY_DORMANT_KEEPALIVE_SECS: i64 = 7 * 24 * 3600;
+/// 非使用中健康待命号每日低频错峰自检周期（24 小时，零批量关联风控且当天即可自动发现异常）
+const AGY_STANDBY_HEALTH_CHECK_SECS: i64 = 24 * 3600;
+/// 已被标为待验证/地区受限账号的退避自愈复检周期（6 小时，避免高频撞 403 同时支持外部过验后自动转绿）
+const AGY_VERIFY_BACKOFF_RECHECK_SECS: i64 = 6 * 3600;
+
+/// 供专线隔离验证浏览器守护协程调用的轻量静默探测与落盘（支持 8 秒伴随检测与关窗兜底复检）
+/// 返回 `Ok(true)` 表示目标账号当前已通过验证并处于 Healthy 绿灯状态
+pub(crate) async fn probe_and_update_agy_account_quiet(
+    coord: &Arc<HubCoordinator>,
+    id: &str,
+) -> Result<bool, String> {
+    if coord.shutdown_token.is_cancelled() {
+        return Ok(false);
+    }
+    let _acct_guard = coord.account_refresh_lock(id).lock_owned().await;
+    let (rt_opt, existing_at, exp_ts, bound_node_id) = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(acct) = d
+            .accounts
+            .iter()
+            .find(|a| a.id == id && a.platform.eq_ignore_ascii_case("antigravity"))
+        else {
+            return Err("目标账号已不存在".to_string());
+        };
+        (
+            acct.refresh_token.clone().filter(|s| !s.trim().is_empty()),
+            acct.access_token.clone(),
+            acct.expiry_timestamp,
+            acct.bound_node_id.clone(),
+        )
+    };
+
+    let (landing, relay, iso) = resolve_account_route(coord, bound_node_id.as_deref())?;
+    let now_ts = Utc::now().timestamp();
+    let mut active_token = existing_at.filter(|s| !s.trim().is_empty() && exp_ts > now_ts + 120);
+    let mut refreshed_token: Option<(String, Option<String>, i64)> = None;
+
+    let mut outcome = if let Some(ref at) = active_token {
+        probe_agy_cloudcode_outcome(coord, relay.as_ref(), &landing, &iso, Some(at)).await
+    } else {
+        AgyCloudCodeProbeOutcome::Unavailable("本地 Access Token 已过期".to_string())
+    };
+
+    if matches!(outcome, AgyCloudCodeProbeOutcome::Unavailable(_)) {
+        if let (Some(rt), Ok(cands)) = (rt_opt.as_deref(), resolve_oauth_candidates(coord)) {
+            match refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, &cands, rt).await {
+                Ok((tok, _cfg)) => {
+                    let new_exp = Utc::now().timestamp() + tok.expires_in;
+                    active_token = Some(tok.access_token.clone());
+                    refreshed_token = Some((tok.access_token.clone(), tok.id_token, new_exp));
+                    outcome = probe_agy_cloudcode_outcome(
+                        coord,
+                        relay.as_ref(),
+                        &landing,
+                        &iso,
+                        active_token.as_deref(),
+                    )
+                    .await;
+                }
+                Err(OAuthError::Revoked(msg)) => {
+                    let safe_msg = HubEventLogger::redact_secrets(&msg);
+                    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
+                        acct.status = "revoked".to_string();
+                        acct.last_error = Some(safe_msg);
+                        let _ = coord.store.save(&d);
+                    }
+                    drop(d);
+                    coord.bump_revision();
+                    return Ok(false);
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+    }
+
+    let is_healthy_now = matches!(outcome, AgyCloudCodeProbeOutcome::Healthy { .. });
+    let should_persist = is_healthy_now
+        || is_deterministic_cloudcode_block(&outcome)
+        || refreshed_token.is_some();
+
+    if should_persist {
+        let mut changed = false;
+        {
+            let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
+                let prev_status = acct.status.clone();
+                let prev_verify_url = acct.provider_meta.get("verify_url").cloned();
+                if let Some((at, idt, new_exp)) = refreshed_token {
+                    acct.access_token = Some(at);
+                    if idt.is_some() {
+                        acct.id_token = idt;
+                    }
+                    acct.expiry_timestamp = new_exp;
+                    acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                    changed = true;
+                }
+                if apply_cloudcode_probe_to_account(acct, outcome, false) {
+                    acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                    changed = true;
+                } else if acct.status != prev_status
+                    || acct.provider_meta.get("verify_url") != prev_verify_url.as_ref()
+                {
+                    acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                    changed = true;
+                }
+                if changed {
+                    let _ = coord.store.save(&d);
+                }
+            }
+        }
+        if changed {
+            coord.bump_revision();
+        }
+    }
+
+    Ok(is_healthy_now)
+}
 
 /// 计算单账号的常规后台配额刷新间隔（秒）。
 /// - 当前使用中账号：按 `active_mins`（1~120 分钟；0 表示关闭）。
@@ -1893,6 +2169,33 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                 continue;
             };
             let is_active = active_id.as_deref() == Some(a.id.as_str());
+            let is_verify_pending = is_verify_pending_status(&a.status);
+
+            // 已被识别为待验证 / 地区受限的账号：禁止每分钟或每 30m 撞 403，降频为每 6 小时退避自愈复检
+            if is_verify_pending {
+                if mins <= 0 {
+                    continue;
+                }
+                let last_check = a
+                    .last_refreshed_at
+                    .map(|dt| dt.timestamp())
+                    .unwrap_or_else(|| a.created_at.timestamp())
+                    .max(attempt_map.get(&a.id).copied().unwrap_or(0));
+                if now_ts - last_check >= AGY_VERIFY_BACKOFF_RECHECK_SECS {
+                    due.push((
+                        is_active,
+                        false,
+                        false,
+                        false,
+                        a.id.clone(),
+                        rt,
+                        a.access_token.clone(),
+                        a.expiry_timestamp,
+                        a.bound_node_id.clone(),
+                    ));
+                }
+                continue;
+            }
 
             let needs_identity_heal = is_placeholder_agy_email(&a.email);
 
@@ -1920,7 +2223,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                 }
             }
 
-            // 休眠号 7 天低频保活心跳：即使未勾选刷新全部账号，也定期为闲置号轻刷一次防 RT 闲置过期
+            // 休眠号 7 天低频保活心跳：定期为闲置号轻刷一次 RT 防闲置过期
             let last_ref_ts = a
                 .last_refreshed_at
                 .map(|dt| dt.timestamp())
@@ -1943,9 +2246,17 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                 continue;
             }
 
-            let Some(target_wait) =
-                resolve_account_refresh_wait_secs(is_active, mins, all, inactive_mins)
-            else {
+            // 常规刷新周期：非使用中待命号若未配置高频待命周期且总自动刷新开启（mins > 0），
+            // 默认每 24 小时错峰低频静默自检一次，确保备用号中途被 Google 抽查验证当天即可自动发现并提示
+            let effective_wait = resolve_account_refresh_wait_secs(is_active, mins, all, inactive_mins)
+                .or_else(|| {
+                    if !is_active && mins > 0 {
+                        Some(AGY_STANDBY_HEALTH_CHECK_SECS)
+                    } else {
+                        None
+                    }
+                });
+            let Some(target_wait) = effective_wait else {
                 continue;
             };
             let last_sync = a
@@ -1953,6 +2264,7 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                 .as_ref()
                 .and_then(|q| q.fetched_at)
                 .map(|dt| dt.timestamp())
+                .or_else(|| a.last_refreshed_at.map(|dt| dt.timestamp()))
                 .unwrap_or(0);
             if now_ts - last_sync < target_wait {
                 continue;
@@ -2019,23 +2331,26 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
         };
         let mut new_token_info: Option<(String, Option<String>, i64)> = None;
 
-        // 优先复用未过期的 Access Token 直接拉取 Cloud Code 配额，零额外 OAuth 刷新开销
-        let mut quota_snap = if let Some(ref at) = active_token {
-            best_effort_fetch_agy_quota(coord, relay.as_ref(), &landing, &iso, Some(at)).await
+        // 优先复用未过期的 Access Token 直接探测 Cloud Code 状态与配额，零额外 OAuth 刷新开销
+        let mut probe_outcome = if let Some(ref at) = active_token {
+            probe_agy_cloudcode_outcome(coord, relay.as_ref(), &landing, &iso, Some(at)).await
         } else {
-            None
+            AgyCloudCodeProbeOutcome::Unavailable("本地 Access Token 需续期".to_string())
         };
 
-        // 若 Access Token 已过期、需休眠保活或需要续期，再走专属节点刷新一次 OAuth Token
+        // 若 Access Token 已过期、需休眠保活或探测暂不可用（非确定性 403 验证阻断），再走专属节点刷新一次 OAuth Token
         let mut refresh_err: Option<OAuthError> = None;
-        if is_keepalive || quota_snap.is_none() || (needs_identity_heal && active_token.is_none()) {
+        if is_keepalive
+            || matches!(probe_outcome, AgyCloudCodeProbeOutcome::Unavailable(_))
+            || (needs_identity_heal && active_token.is_none())
+        {
             if let Some(ref cands) = oauth_candidates {
                 match refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, cands, &rt).await {
                     Ok((tok, _cfg)) => {
                         let new_exp = Utc::now().timestamp() + tok.expires_in;
                         active_token = Some(tok.access_token.clone());
                         new_token_info = Some((tok.access_token.clone(), tok.id_token, new_exp));
-                        quota_snap = best_effort_fetch_agy_quota(
+                        probe_outcome = probe_agy_cloudcode_outcome(
                             coord,
                             relay.as_ref(),
                             &landing,
@@ -2135,7 +2450,10 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
             }
         }
 
-        if quota_snap.is_some() || new_token_info.is_some() || healed_identity.is_some() {
+        let has_probe_update = matches!(probe_outcome, AgyCloudCodeProbeOutcome::Healthy { .. })
+            || is_deterministic_cloudcode_block(&probe_outcome);
+
+        if has_probe_update || new_token_info.is_some() || healed_identity.is_some() {
             let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
                 if let Some((at, idt, new_exp)) = new_token_info {
@@ -2144,8 +2462,6 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                         acct.id_token = idt;
                     }
                     acct.expiry_timestamp = new_exp;
-                    acct.status = "valid".to_string();
-                    acct.last_error = None;
                     acct.last_refreshed_at = Some(Local::now().fixed_offset());
                 }
                 let mut email_healed = false;
@@ -2156,14 +2472,19 @@ pub async fn refresh_due_agy_accounts_background(coord: &Arc<HubCoordinator>) ->
                         acct.display_name = real_name;
                     }
                 }
-                if let Some(q) = quota_snap {
-                    if q.plan_tier.is_some() {
-                        acct.plan_tier = q.plan_tier.clone();
-                    }
-                    if is_migration && is_canonical_agy_quota_snapshot(&q) {
+                let is_healthy_probe = apply_cloudcode_probe_to_account(acct, probe_outcome, true);
+                if is_healthy_probe {
+                    acct.last_refreshed_at = Some(Local::now().fixed_offset());
+                    if is_migration
+                        && acct
+                            .quota
+                            .as_ref()
+                            .is_some_and(is_canonical_agy_quota_snapshot)
+                    {
                         migrated_cnt += 1;
                     }
-                    acct.quota = Some(q);
+                } else if has_probe_update {
+                    acct.last_refreshed_at = Some(Local::now().fixed_offset());
                 }
                 if email_healed {
                     let _ = deduplicate_accounts_locked(&mut d.accounts);
@@ -2226,7 +2547,10 @@ pub async fn refresh_active_agy_account_smart(
         };
         let now_ts = Utc::now().timestamp();
         d.accounts.iter().find(|a| a.id == aid).and_then(|a| {
-            if a.status.eq_ignore_ascii_case("revoked") || a.status.eq_ignore_ascii_case("banned") {
+            if a.status.eq_ignore_ascii_case("revoked")
+                || a.status.eq_ignore_ascii_case("banned")
+                || is_verify_pending_status(&a.status)
+            {
                 return None;
             }
             a.refresh_token.as_deref().filter(|s| !s.trim().is_empty())?;
@@ -2260,6 +2584,7 @@ pub async fn refresh_active_agy_account_smart(
         };
         if latest.status.eq_ignore_ascii_case("revoked")
             || latest.status.eq_ignore_ascii_case("banned")
+            || is_verify_pending_status(&latest.status)
         {
             return false;
         }
@@ -2294,13 +2619,13 @@ pub async fn refresh_active_agy_account_smart(
     let mut active_token = existing_at.filter(|s| !s.trim().is_empty() && exp_ts > now_ts + 300);
     let mut new_token_info: Option<(String, Option<String>, i64)> = None;
 
-    let mut quota_snap = if let Some(ref at) = active_token {
-        best_effort_fetch_agy_quota(coord, relay.as_ref(), &landing, &iso, Some(at)).await
+    let mut probe_outcome = if let Some(ref at) = active_token {
+        probe_agy_cloudcode_outcome(coord, relay.as_ref(), &landing, &iso, Some(at)).await
     } else {
-        None
+        AgyCloudCodeProbeOutcome::Unavailable("本地 Access Token 需续期".to_string())
     };
 
-    if quota_snap.is_none() {
+    if matches!(probe_outcome, AgyCloudCodeProbeOutcome::Unavailable(_)) {
         if let Ok(cands) = resolve_oauth_candidates(coord) {
             match refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, &cands, &rt).await
             {
@@ -2308,7 +2633,7 @@ pub async fn refresh_active_agy_account_smart(
                     let new_exp = Utc::now().timestamp() + tok.expires_in;
                     active_token = Some(tok.access_token.clone());
                     new_token_info = Some((tok.access_token.clone(), tok.id_token, new_exp));
-                    quota_snap = best_effort_fetch_agy_quota(
+                    probe_outcome = probe_agy_cloudcode_outcome(
                         coord,
                         relay.as_ref(),
                         &landing,
@@ -2334,7 +2659,10 @@ pub async fn refresh_active_agy_account_smart(
         }
     }
 
-    if quota_snap.is_some() || new_token_info.is_some() {
+    let has_probe_update = matches!(probe_outcome, AgyCloudCodeProbeOutcome::Healthy { .. })
+        || is_deterministic_cloudcode_block(&probe_outcome);
+
+    if has_probe_update || new_token_info.is_some() {
         let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(acct) = d.accounts.iter_mut().find(|a| a.id == id) {
             if let Some((at, idt, new_exp)) = new_token_info {
@@ -2343,15 +2671,11 @@ pub async fn refresh_active_agy_account_smart(
                     acct.id_token = idt;
                 }
                 acct.expiry_timestamp = new_exp;
-                acct.status = "valid".to_string();
-                acct.last_error = None;
                 acct.last_refreshed_at = Some(Local::now().fixed_offset());
             }
-            if let Some(q) = quota_snap {
-                if q.plan_tier.is_some() {
-                    acct.plan_tier = q.plan_tier.clone();
-                }
-                acct.quota = Some(q);
+            apply_cloudcode_probe_to_account(acct, probe_outcome, true);
+            if has_probe_update {
+                acct.last_refreshed_at = Some(Local::now().fixed_offset());
             }
             let _ = coord.store.save(&d);
         }
@@ -2535,6 +2859,82 @@ pub async fn api_switch_agy_account(
             }
         }
     };
+
+    // Step 2.5: 关闭当前运行中的 Antigravity IDE 窗口前，先对目标账号执行一次无损 Cloud Code 预检
+    // 若目标账号需完成 Google 安全验证或节点地区受限且用户未显式强制切入，立即中止并保持当前 IDE 不断线
+    let force_switch = req.force_switch.unwrap_or(false);
+    let preflight_probe = probe_agy_cloudcode_outcome(
+        &coord,
+        relay.as_ref(),
+        &landing,
+        &iso,
+        Some(&fresh_bundle.access_token),
+    )
+    .await;
+    match preflight_probe {
+        AgyCloudCodeProbeOutcome::Healthy {
+            snapshot,
+            auto_onboarded,
+        } => {
+            apply_cloudcode_probe_to_account(
+                &mut target_acct,
+                AgyCloudCodeProbeOutcome::Healthy {
+                    snapshot,
+                    auto_onboarded,
+                },
+                false,
+            );
+            steps.push(json!({
+                "step": "verify_preflight",
+                "ok": true,
+                "detail": if auto_onboarded {
+                    "已自动完成新号 Cloud Code 开通并确认账号可用"
+                } else {
+                    "Cloud Code 可用性预检通过"
+                }
+            }));
+        }
+        block @ (AgyCloudCodeProbeOutcome::VerifyRequired { .. }
+        | AgyCloudCodeProbeOutcome::RegionBlocked { .. }
+        | AgyCloudCodeProbeOutcome::Banned { .. }) => {
+            apply_cloudcode_probe_to_account(&mut target_acct, block, false);
+            {
+                let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(a) = d.accounts.iter_mut().find(|a| a.id == id) {
+                    a.status = target_acct.status.clone();
+                    a.last_error = target_acct.last_error.clone();
+                    a.provider_meta = target_acct.provider_meta.clone();
+                    a.access_token = target_acct.access_token.clone();
+                    a.expiry_timestamp = target_acct.expiry_timestamp;
+                    a.last_refreshed_at = Some(Local::now().fixed_offset());
+                    let _ = coord.store.save(&d);
+                }
+            }
+            coord.bump_revision();
+            if !force_switch {
+                let reason_text = target_acct
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "目标账号需完成 Google 验证后方可使用".to_string());
+                return (
+                    StatusCode::PRECONDITION_FAILED,
+                    Json(json!({
+                        "message": format!("切号已保护中止（未关闭当前窗口）：{reason_text}"),
+                        "verifyRequired": target_acct.status.eq_ignore_ascii_case("verify_required"),
+                        "regionBlocked": target_acct.status.eq_ignore_ascii_case("region_blocked"),
+                        "accountId": id,
+                        "status": target_acct.status,
+                    })),
+                );
+            }
+            steps.push(json!({
+                "step": "verify_preflight",
+                "ok": false,
+                "detail": "目标账号存在待验证/受限提示，已按用户确认强制切入"
+            }));
+        }
+        AgyCloudCodeProbeOutcome::Unavailable(_) => {}
+    }
 
     // Step 3: 备份当前本机在用凭据快照（仅当该账号在池中确实未收录时归档，严格按 RT + 真实邮箱 + AT 去重防账号分裂）
     let write_keyring = coord.custom_user_home.is_none();
@@ -2964,7 +3364,7 @@ async fn complete_oauth_exchange_inner(
         .and_then(|u| u.display_name)
         .or_else(|| jwt_hint.and_then(|(_, n)| n));
 
-    let quota_snap = best_effort_fetch_agy_quota(
+    let probe_outcome = probe_agy_cloudcode_outcome(
         &coord,
         relay.as_ref(),
         &landing,
@@ -2973,15 +3373,15 @@ async fn complete_oauth_exchange_inner(
     )
     .await;
 
-    let incoming = ManagedAccount {
+    let mut incoming = ManagedAccount {
         id: format!("acct_{}", new_short_hex(8)),
         platform: "antigravity".to_string(),
         email: email.clone(),
         display_name,
         label,
         source: "oauth".to_string(),
-        plan_tier: quota_snap.as_ref().and_then(|q| q.plan_tier.clone()),
-        quota: quota_snap,
+        plan_tier: None,
+        quota: None,
         refresh_token: Some(rt),
         access_token: Some(tok.access_token),
         id_token: tok.id_token,
@@ -2991,6 +3391,7 @@ async fn complete_oauth_exchange_inner(
         last_refreshed_at: Some(Local::now().fixed_offset()),
         ..ManagedAccount::default()
     };
+    apply_cloudcode_probe_to_account(&mut incoming, probe_outcome, false);
 
     let dto = {
         let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
@@ -3154,42 +3555,33 @@ async fn accept_optional_listener(
     }
 }
 
-pub async fn api_oauth_start(
-    State(coord): State<Arc<HubCoordinator>>,
-    Json(req): Json<AccountOAuthStartRequest>,
-) -> ApiResult {
-    let oauth_cfg = match resolve_oauth_cfg(&coord) {
-        Ok(c) => c,
-        Err(e) => return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string()),
-    };
-
-    let listeners = match bind_oauth_dual_stack_loopback().await {
-        Ok(b) => b,
-        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
+/// 启动本地双栈 OAuth 环回监听会话并返回 `(session_id, auth_url, redirect_uri)`
+/// 供常规 OAuth 授权与「专线隔离沙箱浏览器重授权」共用；可选附带 `login_hint_email` 预填 Google 登录邮箱
+pub(crate) async fn start_agy_oauth_session_internal(
+    coord: Arc<HubCoordinator>,
+    bound_node_id: Option<String>,
+    label: Option<String>,
+    login_hint_email: Option<&str>,
+) -> Result<(String, String, String), String> {
+    let oauth_cfg = resolve_oauth_cfg(&coord).map_err(|e| e.to_string())?;
+    let listeners = bind_oauth_dual_stack_loopback().await?;
     let redirect_uri = listeners.redirect_uri.clone();
     let listen_port = listeners.port;
 
     let session_id = format!("oauth_{}", new_short_hex(12));
     // 32 字节（64 位十六进制）高熵随机 CSRF state
     let state_token = format!("{}{}", new_short_hex(32), new_short_hex(32));
-    let auth_url = match build_google_oauth_authorize_url(&oauth_cfg.client_id, &redirect_uri, &state_token) {
-        Ok(u) => u,
-        Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-
-    let browser_err = if req.open_browser.unwrap_or(false) {
-        open_url_in_default_browser(&auth_url).err()
-    } else {
-        None
-    };
-    let initial_msg = if let Some(ref e) = browser_err {
-        format!("自动唤起浏览器失败（{e}），请点击「复制授权链接」手动在浏览器打开。")
-    } else if req.open_browser.unwrap_or(false) {
-        "已唤起默认浏览器，等待 Google 回调中（10 分钟内有效）...".to_string()
-    } else {
-        "本地一次性环回监听已就绪（10 分钟内有效），请打开或复制授权链接。".to_string()
-    };
+    let mut auth_url =
+        build_google_oauth_authorize_url(&oauth_cfg.client_id, &redirect_uri, &state_token)?;
+    if let Some(hint) = login_hint_email
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !is_placeholder_agy_email(e))
+    {
+        if let Ok(mut parsed) = url::Url::parse(&auth_url) {
+            parsed.query_pairs_mut().append_pair("login_hint", hint);
+            auth_url = parsed.to_string();
+        }
+    }
 
     let cancel_token = CancellationToken::new();
     let rec = OAuthSessionRecord {
@@ -3203,20 +3595,18 @@ pub async fn api_oauth_start(
         user_code: None,
         verification_url: None,
         device_auth_id: None,
-        bound_node_id: req
-            .bound_node_id
+        bound_node_id: bound_node_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        label: req
-            .label
+        label: label
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         status: "pending".to_string(),
-        message: Some(initial_msg.clone()),
+        message: Some("本地一次性环回监听已就绪（10 分钟内有效），等待 Google 授权回调...".to_string()),
         account: None,
         cancel_token: cancel_token.clone(),
         created_at: Instant::now(),
@@ -3224,7 +3614,6 @@ pub async fn api_oauth_start(
 
     {
         let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // 自动取消之前的 pending 会话，释放旧监听端口并防止重复发起导致的 state 错配
         for prev in sessions.values_mut() {
             if prev.status == "pending" {
                 prev.status = "cancelled".to_string();
@@ -3232,12 +3621,10 @@ pub async fn api_oauth_start(
                 prev.cancel_token.cancel();
             }
         }
-        // 清理 15 分钟以上旧会话防内存累积
         sessions.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(900));
         sessions.insert(session_id.clone(), rec);
     }
 
-    // 启动后台双栈监听任务（10 分钟自动超时回收，收到回调立即响应浏览器再异步换码）
     let bg_coord = Arc::clone(&coord);
     let bg_sid = session_id.clone();
     let bg_state = state_token.clone();
@@ -3288,6 +3675,50 @@ pub async fn api_oauth_start(
             }
         }
     });
+
+    Ok((session_id, auth_url, redirect_uri))
+}
+
+pub async fn api_oauth_start(
+    State(coord): State<Arc<HubCoordinator>>,
+    Json(req): Json<AccountOAuthStartRequest>,
+) -> ApiResult {
+    let (session_id, auth_url, redirect_uri) = match start_agy_oauth_session_internal(
+        Arc::clone(&coord),
+        req.bound_node_id.clone(),
+        req.label.clone(),
+        None,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            let status = if e.contains("OAuth") || e.contains("Client") {
+                StatusCode::PRECONDITION_REQUIRED
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return err_json(status, e);
+        }
+    };
+
+    let browser_err = if req.open_browser.unwrap_or(false) {
+        open_url_in_default_browser(&auth_url).err()
+    } else {
+        None
+    };
+    let initial_msg = if let Some(ref e) = browser_err {
+        format!("自动唤起浏览器失败（{e}），请点击「复制授权链接」手动在浏览器打开。")
+    } else if req.open_browser.unwrap_or(false) {
+        "已唤起默认浏览器，等待 Google 回调中（10 分钟内有效）...".to_string()
+    } else {
+        "本地一次性环回监听已就绪（10 分钟内有效），请打开或复制授权链接。".to_string()
+    };
+    if let Ok(mut sessions) = coord.oauth_sessions.lock() {
+        if let Some(rec) = sessions.get_mut(&session_id) {
+            rec.message = Some(initial_msg.clone());
+        }
+    }
 
     ok_json(json!({
         "sessionId": session_id,
