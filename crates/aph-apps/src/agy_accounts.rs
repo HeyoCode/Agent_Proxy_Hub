@@ -3293,9 +3293,12 @@ pub async fn probe_antigravity_cloudcode_state_with_endpoints(
     // 1. 优先拉取 v1internal:retrieveUserQuotaSummary（官方权威 5h + 7d 分组配额：gemini + 3p/claude）
     let mut buckets = Vec::new();
     let mut source_tag = "cloudcode_summary";
+    // 仅当上游明确返回 404/405/501（接口下线/不支持）或 200 空数据时，才允许降级至 fetchAvailableModels；
+    // 若遇代理瞬时超时、TLS 抖动或 5xx，严禁降级拉取缺少 7d 周配额的残缺 5h 模型快照覆盖旧缓存。
+    let mut summary_allows_models_fallback = false;
     for ep in &ordered_eps {
         let summary_url = format!("{ep}/v1internal:retrieveUserQuotaSummary");
-        if let Ok((status, body)) = http_json_over_node_with_options(
+        match http_json_over_node_with_options(
             connector,
             relay_node,
             landing_node,
@@ -3309,22 +3312,32 @@ pub async fn probe_antigravity_cloudcode_state_with_endpoints(
         )
         .await
         {
-            if (200..300).contains(&status) {
-                let parsed = parse_cloudcode_quota_summary(&body, now_ts);
-                if !parsed.is_empty() {
-                    buckets = parsed;
-                    break;
+            Ok((status, body)) => {
+                if (200..300).contains(&status) {
+                    let parsed = parse_cloudcode_quota_summary(&body, now_ts);
+                    if !parsed.is_empty() {
+                        buckets = parsed;
+                        break;
+                    }
+                    summary_allows_models_fallback = true;
+                } else if matches!(status, 404 | 405 | 501) {
+                    summary_allows_models_fallback = true;
+                } else if deterministic_block.is_none() {
+                    if let Some(block) = parse_cloudcode_error_outcome(status, &body) {
+                        deterministic_block = Some(block);
+                    } else {
+                        last_err_detail = Some(format!("retrieveUserQuotaSummary HTTP {status}"));
+                    }
                 }
-            } else if deterministic_block.is_none() {
-                if let Some(block) = parse_cloudcode_error_outcome(status, &body) {
-                    deterministic_block = Some(block);
-                }
+            }
+            Err(e) => {
+                last_err_detail = Some(format!("retrieveUserQuotaSummary 失败: {e}"));
             }
         }
     }
 
-    // 2. 仅在 retrieveUserQuotaSummary 未返回数据时，回退到 v1internal:fetchAvailableModels
-    if buckets.is_empty() {
+    // 2. 仅在 retrieveUserQuotaSummary 明确不支持或返回空数据时，才回退到 v1internal:fetchAvailableModels
+    if buckets.is_empty() && summary_allows_models_fallback {
         source_tag = "cloudcode_models";
         for ep in &ordered_eps {
             let models_url = format!("{ep}/v1internal:fetchAvailableModels");

@@ -165,5 +165,35 @@ async fn host_rest_api_and_security_guard_end_to_end() {
     let index_html = index_resp.text().await.unwrap();
     assert!(index_html.contains("<!doctype html>") || index_html.contains("<!DOCTYPE html>"));
 
+    // 9. 验证 /api/system/version-jump 动态从 CHANGELOG.md 提取当前版本亮点（不再返回写死的旧文案）
+    {
+        let mut doc = srv.coordinator.doc.lock().unwrap();
+        doc.preferences.last_run_version = Some("2.8.2".to_string());
+    }
+    let vj1: Value = client
+        .get(format!("{base}/api/system/version-jump"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vj1["jumped"], true);
+    assert_eq!(vj1["previousVersion"], "2.8.2");
+    assert_eq!(vj1["currentVersion"], aph_core::ProjectMetadata::VERSION);
+    let hl = vj1["highlights"].as_array().expect("highlights array");
+    assert!(!hl.is_empty());
+    assert!(hl.iter().all(|v| !v.as_str().unwrap_or("").contains("38px 通栏")));
+    // 二次查询不再重复弹窗
+    let vj2: Value = client
+        .get(format!("{base}/api/system/version-jump"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vj2["jumped"], false);
+
     srv.shutdown();
 }

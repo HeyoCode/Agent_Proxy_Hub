@@ -68,6 +68,34 @@ const TAB_TITLES: Record<TabKey, string> = {
   settings: '系统设置'
 };
 
+type ToastTone = 'success' | 'error' | 'warn' | 'info';
+
+interface ToastItem {
+  id: number;
+  message: string;
+  tone: ToastTone;
+  durationMs: number;
+  paused: boolean;
+}
+
+function classifyToast(msg: string): { tone: ToastTone; durationMs: number } {
+  const m = msg.trim();
+  const isError = /失败|错误|异常|超时|吊销|无效|未找到|拒绝|中断|无法|拦截|报错|出错|请先|不支持/.test(m);
+  if (isError) {
+    return { tone: 'error', durationMs: 8500 };
+  }
+  const isWarn = /⚠|待验证|受限|暂停|离线|偏低|跳过|回滚|未检测到|已取消|暂不|注意/.test(m);
+  if (isWarn) {
+    return { tone: 'warn', durationMs: 7000 };
+  }
+  const isSuccess = /🎉|成功|完成|已接管|已还原|已开启|已关闭|已启用|已保存|已复制|已切换|已刷新|已同步|已恢复|已更新|已移除|已清除|已加密|已打开|已启动|已写入|已是最新/.test(m);
+  const longText = m.length > 34;
+  if (isSuccess) {
+    return { tone: 'success', durationMs: longText ? 6500 : 5000 };
+  }
+  return { tone: 'info', durationMs: longText ? 6500 : 5200 };
+}
+
 export const App: React.FC = () => {
   const query = new URLSearchParams(window.location.search);
   const initialTab = (query.get('view') as TabKey) || 'overview';
@@ -113,7 +141,10 @@ export const App: React.FC = () => {
   const [logLevel, setLogLevel] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL');
   const [logSearch, setLogSearch] = useState('');
   const [wsConnected, setWsConnected] = useState(false);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+  const toastMetaRef = useRef<Map<number, { remainingMs: number; startedAt: number; paused: boolean }>>(new Map());
+  const toastSeqRef = useRef(0);
   const [focusVerifyTarget, setFocusVerifyTarget] = useState<AgyVerifyFocusTarget | null>(null);
   const [dismissedActiveVerifyKey, setDismissedActiveVerifyKey] = useState<string>('');
   const [dismissedStandbyVerifyCount, setDismissedStandbyVerifyCount] = useState<number>(0);
@@ -143,20 +174,105 @@ export const App: React.FC = () => {
     return subscribeMaximizedState(setMaximized);
   }, []);
 
-  const toastTimerRef = useRef<number | null>(null);
   const dismissedUpdateVerRef = useRef(dismissedUpdateVer);
   dismissedUpdateVerRef.current = dismissedUpdateVer;
 
-  const toast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
     }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToastMsg(null);
-      toastTimerRef.current = null;
-    }, 2600);
+    toastMetaRef.current.delete(id);
+    setToasts(prev => prev.filter(item => item.id !== id));
   }, []);
+
+  const scheduleToastDismiss = useCallback((id: number, delayMs: number) => {
+    const prevTimer = toastTimersRef.current.get(id);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+    }
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      toastMetaRef.current.delete(id);
+      setToasts(prev => prev.filter(item => item.id !== id));
+    }, Math.max(800, delayMs));
+    toastTimersRef.current.set(id, timer);
+  }, []);
+
+  const pauseToast = useCallback((id: number) => {
+    const meta = toastMetaRef.current.get(id);
+    if (!meta || meta.paused) return;
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    const elapsed = Math.max(0, Date.now() - meta.startedAt);
+    meta.remainingMs = Math.max(1200, meta.remainingMs - elapsed);
+    meta.paused = true;
+    setToasts(prev => prev.map(item => (item.id === id ? { ...item, paused: true } : item)));
+  }, []);
+
+  const resumeToast = useCallback((id: number) => {
+    const meta = toastMetaRef.current.get(id);
+    if (!meta || !meta.paused) return;
+    meta.paused = false;
+    meta.startedAt = Date.now();
+    scheduleToastDismiss(id, meta.remainingMs);
+    setToasts(prev => prev.map(item => (item.id === id ? { ...item, paused: false } : item)));
+  }, [scheduleToastDismiss]);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    const metas = toastMetaRef.current;
+    return () => {
+      timers.forEach(t => window.clearTimeout(t));
+      timers.clear();
+      metas.clear();
+    };
+  }, []);
+
+  const toast = useCallback((msg: string) => {
+    const text = (msg ?? '').trim();
+    if (!text) return;
+    const { tone, durationMs } = classifyToast(text);
+    const id = ++toastSeqRef.current;
+    toastMetaRef.current.set(id, { remainingMs: durationMs, startedAt: Date.now(), paused: false });
+    setToasts(prev => {
+      // 同文案去重并保留最多 3 条堆叠，避免长文本或并发提醒互相吞没
+      const filtered = prev.filter(item => {
+        if (item.message === text) {
+          const oldTimer = toastTimersRef.current.get(item.id);
+          if (oldTimer !== undefined) {
+            window.clearTimeout(oldTimer);
+            toastTimersRef.current.delete(item.id);
+          }
+          toastMetaRef.current.delete(item.id);
+          return false;
+        }
+        return true;
+      });
+      const next = [
+        ...filtered,
+        { id, message: text, tone, durationMs, paused: false }
+      ];
+      if (next.length > 3) {
+        const dropped = next.slice(0, next.length - 3);
+        for (const d of dropped) {
+          const t = toastTimersRef.current.get(d.id);
+          if (t !== undefined) {
+            window.clearTimeout(t);
+            toastTimersRef.current.delete(d.id);
+          }
+          toastMetaRef.current.delete(d.id);
+        }
+        return next.slice(-3);
+      }
+      return next;
+    });
+    scheduleToastDismiss(id, durationMs);
+  }, [scheduleToastDismiss]);
 
   const reloadOverview = useCallback(async () => {
     // 若已有轮询/刷新在途，不再静默丢弃，而是标记补刷，确保接管/切换后一定拿到最新快照
@@ -947,7 +1063,7 @@ export const App: React.FC = () => {
       {/* 升级后首次启动版本跃迁更新日志弹窗 */}
       {versionJump && (
         <div className="modal-backdrop" onClick={() => setVersionJump(null)}>
-          <div className="modal-surface narrow" style={{ maxWidth: 480 }} onClick={e => e.stopPropagation()}>
+          <div className="modal-surface narrow" style={{ maxWidth: 520 }} onClick={e => e.stopPropagation()}>
             <div style={{ padding: '18px 22px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <strong style={{ fontSize: 15 }}>已成功升级至 v{versionJump.currentVersion}</strong>
@@ -962,7 +1078,7 @@ export const App: React.FC = () => {
             <div className="soft-divider" />
             <div style={{ padding: '14px 22px 18px', display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>本版本核心升级亮点：</div>
-              <ul style={{ margin: 0, paddingLeft: 18, display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>
+              <ul style={{ margin: 0, paddingLeft: 18, maxHeight: '55vh', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>
                 {versionJump.highlights.map((h, i) => <li key={i}>{h}</li>)}
               </ul>
             </div>
@@ -1233,7 +1349,38 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {toastMsg && <div className="toast-float">{toastMsg}</div>}
+      {toasts.length > 0 && (
+        <div className="toast-stack" role="status" aria-live="polite">
+          {toasts.map(item => (
+            <div
+              key={item.id}
+              className={`toast-card tone-${item.tone} ${item.paused ? 'is-paused' : ''}`}
+              onMouseEnter={() => pauseToast(item.id)}
+              onMouseLeave={() => resumeToast(item.id)}
+            >
+              <span className="toast-icon" aria-hidden="true">
+                {item.tone === 'success' ? '✓' : item.tone === 'error' ? '!' : item.tone === 'warn' ? '!' : 'i'}
+              </span>
+              <span className="toast-text">{item.message}</span>
+              <button
+                type="button"
+                className="toast-close"
+                aria-label="关闭提示"
+                title="关闭提示（鼠标悬停可暂停自动消失）"
+                onClick={() => dismissToast(item.id)}
+              >
+                ×
+              </button>
+              <span className="toast-progress-track" aria-hidden="true">
+                <span
+                  className="toast-progress-fill"
+                  style={{ animationDuration: `${item.durationMs}ms` }}
+                />
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };

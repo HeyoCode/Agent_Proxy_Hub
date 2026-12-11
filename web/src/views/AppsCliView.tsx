@@ -572,11 +572,11 @@ export const AppsCliView: React.FC<Props> = ({
                         <button
                           type="button"
                           disabled={isBusy}
-                          className={`btn-pill btn-sm ${takeover?.isTakenOver ? 'btn-soft' : 'btn-indigo'}`}
+                          className={`btn-pill apps-takeover-btn ${takeover?.isTakenOver ? 'is-taken' : 'is-ready'}`}
                           onClick={() => handleToggleTakeover(seat.id, !(takeover?.isTakenOver ?? false))}
                         >
-                          <PlugTakeoverIcon size={12} />
-                          <span>{takeover?.isTakenOver ? '还原默认' : '一键接管'}</span>
+                          <PlugTakeoverIcon size={13} />
+                          <span>{takeover?.isTakenOver ? '已接管 · 还原' : '一键接管'}</span>
                         </button>
                         {!isAntigravity && (
                           <button

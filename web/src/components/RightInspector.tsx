@@ -596,7 +596,7 @@ export const RightInspector: React.FC<Props> = ({
   const geminiIsModeA = Boolean(takeover?.modeSummary?.includes('模式 A'));
 
   let takeoverDotClass = 'idle';
-  let takeoverHintText = '仅端口监听 · 点击下方「一键接管」接入流量';
+  let takeoverHintText = '仅端口监听 · 点击上方「一键接管」接入流量';
   if (isGeminiDesktopSeat) {
     if (takeover?.isTakenOver) {
       takeoverDotClass = 'ok';
@@ -793,6 +793,29 @@ export const RightInspector: React.FC<Props> = ({
                 </div>
               );
             })()}
+
+            {/* 第一屏高显眼「一键接管 / 已接管」独立通栏操作条（替代原埋在参数表中的 24px 小按钮） */}
+            <button
+              type="button"
+              disabled={togglingTakeover}
+              className={`takeover-cta-bar ${takeover?.isTakenOver ? 'is-on' : 'is-off'}`}
+              title={takeover?.statusHint ?? '一键无损写入或还原该应用的独立代理配置'}
+              onClick={handleToggleTakeover}
+            >
+              <span className="takeover-cta-left">
+                <PlugTakeoverIcon size={14} />
+                <span className="takeover-cta-label">
+                  {togglingTakeover
+                    ? '正在处理代理接管...'
+                    : (takeover?.isTakenOver
+                        ? `已接管 ${seat.name} 代理配置`
+                        : `一键接管 ${seat.name} 代理配置`)}
+                </span>
+              </span>
+              <span className="takeover-cta-pill">
+                {togglingTakeover ? '...' : (takeover?.isTakenOver ? '点击还原' : '立即接管')}
+              </span>
+            </button>
 
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
@@ -1218,22 +1241,6 @@ export const RightInspector: React.FC<Props> = ({
                   </span>
                 </div>
               )}
-
-              <div className="spec-row">
-                <span className="spec-key">应用接管</span>
-                <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 6 }}>
-                  <button
-                    type="button"
-                    disabled={togglingTakeover}
-                    className={`inspector-mini-btn ${takeover?.isTakenOver ? 'on' : 'off'}`}
-                    title={takeover?.statusHint ?? '一键无损写入或还原该应用的独立代理配置'}
-                    onClick={handleToggleTakeover}
-                  >
-                    <PlugTakeoverIcon size={11} />
-                    <span>{togglingTakeover ? '处理中' : (takeover?.isTakenOver ? '已接管' : '一键接管')}</span>
-                  </button>
-                </div>
-              </div>
 
               <div className="spec-row">
                 <span className="spec-key">真实出口 IP</span>

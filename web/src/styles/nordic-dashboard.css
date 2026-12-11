@@ -319,6 +319,22 @@ textarea:focus-visible {
   }
 }
 
+@keyframes toastDropIn {
+  from {
+    opacity: 0;
+    transform: translateY(-12px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes toastProgressShrink {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
 @keyframes spinLoop {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
@@ -1980,21 +1996,160 @@ html[data-theme="dark"] .nordic-slider {
   gap: 10px;
 }
 
-.toast-float {
+/* 顶部居中高显眼语义通知卡片栈（自动配色 / 5s~8.5s 停留 / 悬停暂停 / 可手动关闭 / 最多 3 条堆叠） */
+.toast-stack {
   position: fixed;
-  bottom: 22px;
+  top: 58px;
   left: 50%;
   transform: translateX(-50%);
-  background: #171D38;
-  color: #FFFFFF;
-  padding: 8px 16px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  box-shadow: 0 12px 28px rgba(10, 14, 30, 0.35);
-  z-index: 110;
-  animation: toastSlideUp 0.2s var(--ease-out-expo);
+  width: min(520px, calc(100vw - 40px));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  z-index: 260;
+  pointer-events: none;
 }
+
+.toast-card {
+  position: relative;
+  pointer-events: auto;
+  width: 100%;
+  min-height: 46px;
+  padding: 11px 12px 13px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(14px);
+  color: #161E36;
+  border: 1px solid rgba(25, 35, 74, 0.14);
+  border-left: 4px solid var(--accent-indigo);
+  box-shadow: 0 18px 42px rgba(15, 23, 52, 0.2), 0 4px 12px rgba(15, 23, 52, 0.08);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  overflow: hidden;
+  animation: toastDropIn 0.22s var(--ease-out-expo);
+}
+.toast-card.tone-success {
+  border-color: rgba(16, 185, 129, 0.36);
+  border-left-color: #10B981;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.09) 0%, rgba(255, 255, 255, 0.98) 28%);
+}
+.toast-card.tone-error {
+  border-color: rgba(239, 68, 68, 0.42);
+  border-left-color: #EF4444;
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.1) 0%, rgba(255, 255, 255, 0.98) 32%);
+}
+.toast-card.tone-warn {
+  border-color: rgba(245, 158, 11, 0.44);
+  border-left-color: #F59E0B;
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.11) 0%, rgba(255, 255, 255, 0.98) 30%);
+}
+.toast-card.tone-info {
+  border-color: rgba(74, 86, 226, 0.36);
+  border-left-color: #4A56E2;
+  background: linear-gradient(90deg, rgba(74, 86, 226, 0.09) 0%, rgba(255, 255, 255, 0.98) 28%);
+}
+
+html[data-theme="dark"] .toast-card {
+  background: rgba(34, 43, 76, 0.98);
+  color: #F4F7FF;
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.56), 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+html[data-theme="dark"] .toast-card.tone-success {
+  border-color: rgba(52, 211, 153, 0.44);
+  border-left-color: #34D399;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.2) 0%, rgba(34, 43, 76, 0.98) 32%);
+}
+html[data-theme="dark"] .toast-card.tone-error {
+  border-color: rgba(248, 113, 113, 0.52);
+  border-left-color: #F87171;
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.24) 0%, rgba(34, 43, 76, 0.98) 36%);
+}
+html[data-theme="dark"] .toast-card.tone-warn {
+  border-color: rgba(251, 191, 36, 0.48);
+  border-left-color: #FBBF24;
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.22) 0%, rgba(34, 43, 76, 0.98) 34%);
+}
+html[data-theme="dark"] .toast-card.tone-info {
+  border-color: rgba(129, 140, 248, 0.45);
+  border-left-color: #818CF8;
+  background: linear-gradient(90deg, rgba(99, 102, 241, 0.22) 0%, rgba(34, 43, 76, 0.98) 32%);
+}
+
+.toast-icon {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 800;
+  color: #FFFFFF;
+}
+.toast-card.tone-success .toast-icon { background: #10B981; }
+.toast-card.tone-error .toast-icon { background: #EF4444; }
+.toast-card.tone-warn .toast-icon { background: #F59E0B; }
+.toast-card.tone-info .toast-icon { background: #4A56E2; }
+
+.toast-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.48;
+  word-break: break-word;
+}
+
+.toast-close {
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 17px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.toast-close:hover {
+  background: rgba(100, 111, 142, 0.16);
+  color: var(--text-primary);
+}
+
+.toast-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(100, 111, 142, 0.12);
+}
+.toast-progress-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  animation-name: toastProgressShrink;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+.toast-card.is-paused .toast-progress-fill {
+  animation-play-state: paused;
+}
+.toast-card.tone-success .toast-progress-fill { background: #10B981; }
+.toast-card.tone-error .toast-progress-fill { background: #EF4444; }
+.toast-card.tone-warn .toast-progress-fill { background: #F59E0B; }
+.toast-card.tone-info .toast-progress-fill { background: #4A56E2; }
 
 @media (max-width: 1280px) {
   .top-bar {
@@ -3229,6 +3384,123 @@ html[data-mini='1'] #root {
 .smart-cta-icon-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+/* 右栏第一屏高显眼「一键接管 / 已接管」通栏操作条 */
+.takeover-cta-bar {
+  width: 100%;
+  min-height: 36px;
+  padding: 5px 8px 5px 11px;
+  border-radius: 10px;
+  font-family: var(--font-sans);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.takeover-cta-bar:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+}
+.takeover-cta-bar:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.takeover-cta-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.takeover-cta-label {
+  font-size: 12.2px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.takeover-cta-pill {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 6px;
+  letter-spacing: 0.01em;
+}
+.takeover-cta-bar.is-off {
+  background: linear-gradient(135deg, rgba(74, 86, 226, 0.13) 0%, rgba(99, 102, 241, 0.06) 100%);
+  border: 1.5px solid rgba(74, 86, 226, 0.52);
+  color: #3540C4;
+  box-shadow: 0 4px 12px rgba(74, 86, 226, 0.12);
+}
+.takeover-cta-bar.is-off:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(74, 86, 226, 0.2) 0%, rgba(99, 102, 241, 0.11) 100%);
+  border-color: var(--accent-indigo);
+  box-shadow: 0 6px 16px rgba(74, 86, 226, 0.2);
+}
+.takeover-cta-bar.is-off .takeover-cta-pill {
+  background: var(--accent-indigo);
+  color: #FFFFFF;
+  box-shadow: 0 2px 6px rgba(74, 86, 226, 0.34);
+}
+.takeover-cta-bar.is-on {
+  background: rgba(16, 185, 129, 0.11);
+  border: 1.5px solid rgba(16, 185, 129, 0.42);
+  color: var(--accent-emerald-text);
+}
+.takeover-cta-bar.is-on:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.17);
+  border-color: rgba(16, 185, 129, 0.65);
+}
+.takeover-cta-bar.is-on .takeover-cta-pill {
+  background: rgba(16, 185, 129, 0.18);
+  color: var(--accent-emerald-text);
+}
+html[data-theme="dark"] .takeover-cta-bar.is-off {
+  background: linear-gradient(135deg, rgba(108, 120, 255, 0.24) 0%, rgba(74, 86, 226, 0.12) 100%);
+  border-color: rgba(129, 140, 248, 0.65);
+  color: #E0E7FF;
+  box-shadow: 0 6px 16px rgba(74, 86, 226, 0.25);
+}
+html[data-theme="dark"] .takeover-cta-bar.is-off:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(108, 120, 255, 0.34) 0%, rgba(74, 86, 226, 0.18) 100%);
+  border-color: #818CF8;
+}
+html[data-theme="dark"] .takeover-cta-bar.is-on {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.46);
+  color: #6EE7B7;
+}
+html[data-theme="dark"] .takeover-cta-bar.is-on .takeover-cta-pill {
+  background: rgba(52, 211, 153, 0.22);
+  color: #A7F3D0;
+}
+
+/* 应用接管页更醒目饱满的主接管按钮 */
+.apps-takeover-btn {
+  height: 32px;
+  padding: 0 13px;
+  font-size: 12.5px;
+  font-weight: 700;
+  gap: 5px;
+}
+.apps-takeover-btn.is-ready {
+  background: var(--accent-indigo);
+  color: #FFFFFF;
+  box-shadow: 0 4px 12px rgba(74, 86, 226, 0.32);
+}
+.apps-takeover-btn.is-ready:hover:not(:disabled) {
+  background: var(--accent-indigo-hover);
+  transform: translateY(-0.5px);
+}
+.apps-takeover-btn.is-taken {
+  background: var(--accent-emerald-soft);
+  color: var(--accent-emerald-text);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+}
+.apps-takeover-btn.is-taken:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.22);
 }
 
 /* ==================== Antigravity 多账号池 & 加密凭据档案 ==================== */

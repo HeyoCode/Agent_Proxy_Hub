@@ -2752,10 +2752,11 @@ async fn antigravity_switch_persists_preflight_quota_and_transient_failure_prese
     });
     let mock_oauth_base = format!("http://127.0.0.1:{oauth_port}");
 
-    // mode: "full_100" | "real_43_6" | "empty_buckets" | "down_503"
+    // mode: "full_100" | "real_43_6" | "empty_buckets" | "down_503" | "summary_503_models_ok" | "summary_404_models_ok"
     let cc_mode = Arc::new(Mutex::new("full_100".to_string()));
     let cc_mode_load = Arc::clone(&cc_mode);
     let cc_mode_quota = Arc::clone(&cc_mode);
+    let cc_mode_models = Arc::clone(&cc_mode);
     let cc_app = Router::new()
         .route(
             "/v1internal:loadCodeAssist",
@@ -2822,6 +2823,10 @@ async fn antigravity_switch_persists_preflight_quota_and_transient_failure_prese
                             axum::http::StatusCode::OK,
                             Json(json!({ "groups": [] })),
                         ),
+                        "summary_404_models_ok" => (
+                            axum::http::StatusCode::NOT_FOUND,
+                            Json(json!({ "error": { "code": 404, "message": "not found" } })),
+                        ),
                         _ => (
                             axum::http::StatusCode::SERVICE_UNAVAILABLE,
                             Json(json!({ "error": { "code": 503, "message": "upstream timeout" } })),
@@ -2832,11 +2837,32 @@ async fn antigravity_switch_persists_preflight_quota_and_transient_failure_prese
         )
         .route(
             "/v1internal:fetchAvailableModels",
-            post(|| async {
-                (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": { "code": 503, "message": "models unavailable" } })),
-                )
+            post(move || {
+                let mode = cc_mode_models.lock().unwrap().clone();
+                async move {
+                    if mode == "summary_503_models_ok" || mode == "summary_404_models_ok" {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({
+                                "models": {
+                                    "gemini-4-neon-high": {
+                                        "displayName": "Gemini 4 Neon (High)",
+                                        "quotaInfo": { "remainingFraction": 1.0, "resetTime": "2026-12-09T18:00:00Z" }
+                                    },
+                                    "claude-opus-5-5-high": {
+                                        "displayName": "Claude Opus 5.5 (High)",
+                                        "quotaInfo": { "remainingFraction": 1.0, "resetTime": "2026-12-09T18:00:00Z" }
+                                    }
+                                }
+                            })),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": { "code": 503, "message": "models unavailable" } })),
+                        )
+                    }
+                }
             }),
         );
     let cc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cc");
@@ -2975,6 +3001,38 @@ async fn antigravity_switch_persists_preflight_quota_and_transient_failure_prese
         list_after_down["accounts"][0]["quota"]["fetchedAt"].as_str(),
         Some(saved_fetched_at.as_str())
     );
+
+    // 5. 模拟 retrieveUserQuotaSummary 返回 503 或 404，而 fetchAvailableModels 返回仅含 2 个 5h 槽位的残缺数据
+    //    -> 绝不允许把已有的完整 cloudcode_summary（含 weekly 43% + 5h 6%）降级覆写成仅 2 个 5h 100% 槽位！
+    for degraded_mode in ["summary_503_models_ok", "summary_404_models_ok"] {
+        *cc_mode.lock().unwrap() = degraded_mode.to_string();
+        let ref_deg = client
+            .post(format!("{base}/api/accounts/antigravity/{acct_id}/refresh"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ref_deg.status().as_u16(), 200);
+        let list_deg: Value = client
+            .get(format!("{base}/api/accounts/antigravity"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let deg_quota = &list_deg["accounts"][0]["quota"];
+        assert_eq!(deg_quota["source"].as_str(), Some("cloudcode_summary"));
+        assert_eq!(deg_quota["fetchedAt"].as_str(), Some(saved_fetched_at.as_str()));
+        let deg_buckets = deg_quota["buckets"].as_array().unwrap();
+        assert_eq!(
+            deg_buckets.iter().find(|b| b["key"] == "gemini:5h").unwrap()["remainingPercent"],
+            6
+        );
+        assert_eq!(
+            deg_buckets.iter().find(|b| b["key"] == "gemini:weekly").unwrap()["remainingPercent"],
+            43
+        );
+    }
 
     oauth_handle.abort();
     cc_handle.abort();

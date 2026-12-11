@@ -265,10 +265,27 @@ pub(crate) fn apply_cloudcode_probe_to_account(
             if snapshot.plan_tier.is_some() {
                 acct.plan_tier = snapshot.plan_tier.clone();
             }
-            // 若本次仅 loadCodeAssist 成功但配额接口瞬时返回空桶，且账号已有非空旧配额缓存，
-            // 严禁把旧有效槽位与 fetched_at 擦空，仅补充更新套餐标签。
-            if snapshot.buckets.is_empty()
-                && acct.quota.as_ref().is_some_and(|q| !q.buckets.is_empty())
+            // 双重反降级守卫：
+            // 1) 若本次仅 loadCodeAssist 成功但配额接口瞬时返回空桶，且账号已有非空旧配额缓存，绝不擦空；
+            // 2) 若账号已有含 7d 周配额的完整 cloudcode_summary，而本次降级返回了无周配额的残缺 cloudcode_models（仅 2 个 5h 槽位），
+            //    绝不允许残缺快照覆盖掉完整 4 槽位与原 fetched_at，仅同步补齐套餐标签。
+            let existing_has_summary_weekly = acct.quota.as_ref().is_some_and(|q| {
+                q.source == "cloudcode_summary"
+                    && q.buckets
+                        .iter()
+                        .any(|b| b.period.as_deref() == Some("weekly") || b.key.ends_with(":weekly"))
+            });
+            let incoming_has_weekly = snapshot
+                .buckets
+                .iter()
+                .any(|b| b.period.as_deref() == Some("weekly") || b.key.ends_with(":weekly"));
+            let is_degraded_models_downgrade = existing_has_summary_weekly
+                && snapshot.source == "cloudcode_models"
+                && !incoming_has_weekly;
+
+            if (snapshot.buckets.is_empty()
+                && acct.quota.as_ref().is_some_and(|q| !q.buckets.is_empty()))
+                || is_degraded_models_downgrade
             {
                 if let Some(ref mut existing) = acct.quota {
                     if snapshot.plan_tier.is_some() {

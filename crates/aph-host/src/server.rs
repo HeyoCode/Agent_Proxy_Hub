@@ -3589,6 +3589,232 @@ async fn api_update_check(
     ok_json(report)
 }
 
+/// 编译期嵌入仓库根目录 CHANGELOG.md，作为升级成功弹窗「本版本核心升级亮点」的单一事实源
+const EMBEDDED_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+
+fn normalize_semver_tag(ver: &str) -> String {
+    ver.trim()
+        .trim_start_matches(['v', 'V'])
+        .to_ascii_lowercase()
+}
+
+fn clean_changelog_inline(raw: &str) -> String {
+    // 1. 将 Markdown 链接 [label](url) 收敛为纯文本 label
+    let mut no_links = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(lb) = rest.find('[') {
+        no_links.push_str(&rest[..lb]);
+        let after_lb = &rest[lb + 1..];
+        if let Some(rb) = after_lb.find("](") {
+            let label = &after_lb[..rb];
+            let after_mid = &after_lb[rb + 2..];
+            if let Some(rp) = after_mid.find(')') {
+                no_links.push_str(label);
+                rest = &after_mid[rp + 1..];
+                continue;
+            }
+        }
+        no_links.push('[');
+        rest = after_lb;
+    }
+    no_links.push_str(rest);
+
+    // 2. 去除粗体与行内代码标记并压缩空白
+    let stripped = no_links.replace("**", "").replace("__", "").replace('`', "");
+    stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn first_clause_summary(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // 优先在首句句号或分号处自然截断，保持弹窗紧凑易读
+    let primary = trimmed
+        .split(['。', '；'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let mut chars = primary.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn parse_changelog_sections(changelog: &str) -> Vec<(String, Vec<&str>)> {
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    for line in changelog.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix("## [") {
+            if let Some(end) = after.find(']') {
+                let ver = normalize_semver_tag(&after[..end]);
+                if !ver.is_empty() {
+                    sections.push((ver, Vec::new()));
+                    continue;
+                }
+            }
+        }
+        if let Some((_, lines)) = sections.last_mut() {
+            lines.push(line);
+        }
+    }
+    sections
+}
+
+fn extract_section_highlights(lines: &[&str], max_items: usize, compact: bool) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() && items.len() < max_items {
+        let line = lines[idx];
+        // 顶层列表项（无缩进的 "- "）
+        if let Some(body) = line.strip_prefix("- ") {
+            let cleaned_head = clean_changelog_inline(body);
+            let is_group_heading = cleaned_head.ends_with('：') || cleaned_head.ends_with(':');
+            let head_title = cleaned_head
+                .trim_end_matches(['：', ':'])
+                .trim()
+                .to_string();
+
+            // 向前收集紧随其后的第一条缩进子项（若有）
+            let mut first_sub: Option<String> = None;
+            let mut next = idx + 1;
+            while next < lines.len() {
+                let nl = lines[next];
+                let nt = nl.trim();
+                if nt.is_empty() || nt == "---" {
+                    next += 1;
+                    continue;
+                }
+                if nl.starts_with("- ") || nt.starts_with("### ") || nt.starts_with("## ") {
+                    break;
+                }
+                if first_sub.is_none() {
+                    if let Some(sub_body) = nt.strip_prefix("- ") {
+                        let c = clean_changelog_inline(sub_body);
+                        if !c.is_empty() {
+                            first_sub = Some(c);
+                        }
+                    }
+                }
+                next += 1;
+            }
+            idx = next;
+
+            if head_title.is_empty() {
+                continue;
+            }
+            let entry = if is_group_heading {
+                if compact {
+                    head_title
+                } else if let Some(sub) = first_sub {
+                    let brief = first_clause_summary(&sub, 72);
+                    if brief.is_empty() {
+                        head_title
+                    } else {
+                        format!("{head_title}：{brief}")
+                    }
+                } else {
+                    head_title
+                }
+            } else if compact {
+                first_clause_summary(&head_title, 72)
+            } else {
+                first_clause_summary(&head_title, 110)
+            };
+            items.push(entry);
+            continue;
+        }
+        idx += 1;
+    }
+
+    // 若该版本区块仅有 ### 小节标题而无顶层列表项，回退提取小节标题
+    if items.is_empty() {
+        for line in lines {
+            if items.len() >= max_items {
+                break;
+            }
+            if let Some(h) = line.trim().strip_prefix("### ") {
+                let cleaned = clean_changelog_inline(h)
+                    .trim_start_matches(|c: char| !c.is_alphanumeric() && c as u32 > 127)
+                    .trim()
+                    .to_string();
+                if !cleaned.is_empty() {
+                    items.push(cleaned);
+                }
+            }
+        }
+    }
+    items
+}
+
+/// 从 CHANGELOG.md 提取版本跃迁亮点：
+/// - 单版本升级（如 v2.8.2 -> v2.8.3）：精准提取当前版本最多 5 条真实变更亮点
+/// - 跨多版本升级（如 v2.8.0 -> v2.8.3）：自动聚合区间 `(previous, current]` 内各版本核心亮点并标注版本号
+pub fn extract_changelog_highlights(
+    changelog: &str,
+    previous_version: Option<&str>,
+    current_version: &str,
+) -> Vec<String> {
+    let sections = parse_changelog_sections(changelog);
+    let cur = normalize_semver_tag(current_version);
+    let prev = previous_version
+        .map(normalize_semver_tag)
+        .filter(|s| !s.is_empty() && s != &cur);
+
+    if let Some(cur_idx) = sections.iter().position(|(v, _)| v == &cur) {
+        let end_idx = prev
+            .as_deref()
+            .and_then(|p| {
+                sections
+                    .iter()
+                    .enumerate()
+                    .skip(cur_idx + 1)
+                    .find(|(_, (v, _))| v == p)
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or(cur_idx + 1);
+
+        let span = &sections[cur_idx..end_idx];
+        if span.len() == 1 {
+            let list = extract_section_highlights(&span[0].1, 5, false);
+            if !list.is_empty() {
+                return list;
+            }
+        } else {
+            let mut merged = Vec::new();
+            let per_ver = if span.len() <= 2 { 3 } else { 2 };
+            for (ver, lines) in span {
+                for item in extract_section_highlights(lines, per_ver, true) {
+                    merged.push(format!("[v{ver}] {item}"));
+                    if merged.len() >= 6 {
+                        return merged;
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                return merged;
+            }
+        }
+    } else if let Some((latest_ver, lines)) = sections.first() {
+        let list = extract_section_highlights(lines, 4, false);
+        if !list.is_empty() {
+            return list
+                .into_iter()
+                .map(|s| format!("[v{latest_ver}] {s}"))
+                .collect();
+        }
+    }
+
+    vec![format!("已完成升级至 v{cur}，包含最新功能优化与稳定性修复")]
+}
+
 async fn api_version_jump(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
     let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
     let current = ProjectMetadata::VERSION.to_string();
@@ -3608,15 +3834,13 @@ async fn api_version_jump(State(coord): State<Arc<HubCoordinator>>) -> ApiResult
             let prev_str = p.to_string();
             d.preferences.last_run_version = Some(current.clone());
             let _ = coord.store.save(&d);
+            let highlights =
+                extract_changelog_highlights(EMBEDDED_CHANGELOG, Some(&prev_str), &current);
             ok_json(json!({
                 "jumped": true,
                 "previousVersion": prev_str,
                 "currentVersion": current,
-                "highlights": [
-                    "新增 Antigravity 多账号池：支持 Google OAuth 2.0 授权、RT 批量导入、一键捕获本机号、专属节点防撞 IP 绑定与一键切号专线重启",
-                    "支持自动解析并 DPAPI/AES 加密托管导入附带的登录密码、辅助邮箱与 2FA 密钥，账号卡片按需解密并内置实时 6 位 TOTP 动态码",
-                    "右侧栏升级 38px 通栏 4 态智能主操作按钮（未运行专线启动 / 运行中一键唤起置顶窗口 + 受控重启 / CLI 新开专线终端），完整保留原有监控项并修复顶栏新版徽章截断"
-                ]
+                "highlights": highlights
             }))
         }
         Some(p) => ok_json(json!({
@@ -3797,5 +4021,45 @@ fn hex_v(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod version_jump_tests {
+    use super::*;
+
+    #[test]
+    fn changelog_highlights_extracts_single_and_multi_version_spans() {
+        // 1. 当前发版版本必须在真实 CHANGELOG.md 中解析出非空亮点，且不再包含历史硬编码旧文案
+        let current_list =
+            extract_changelog_highlights(EMBEDDED_CHANGELOG, None, ProjectMetadata::VERSION);
+        assert!(
+            !current_list.is_empty(),
+            "当前版本 v{} 应能从 CHANGELOG.md 解析出非空亮点",
+            ProjectMetadata::VERSION
+        );
+        assert!(
+            current_list.iter().all(|s| !s.contains("38px 通栏")),
+            "绝不应再返回早期写死的硬编码亮点: {current_list:?}"
+        );
+
+        // 2. 单版本升级（v2.8.2 -> v2.8.3）精准提取 v2.8.3 亮点
+        let single = extract_changelog_highlights(EMBEDDED_CHANGELOG, Some("2.8.2"), "2.8.3");
+        assert_eq!(single.len(), 3);
+        assert!(single[0].contains("锁定 Antigravity 唯一权威配额端点"));
+        assert!(single[1].contains("切号预检配额未落盘"));
+        assert!(single[2].contains("对齐同步时间口径"));
+
+        // 3. 跨多版本升级（v2.8.0 -> v2.8.3）聚合区间内多个版本的真实亮点并带版本号前缀
+        let multi = extract_changelog_highlights(EMBEDDED_CHANGELOG, Some("2.8.0"), "2.8.3");
+        assert!(multi.iter().any(|s| s.starts_with("[v2.8.3]")));
+        assert!(multi.iter().any(|s| s.starts_with("[v2.8.2]")));
+        assert!(multi.iter().any(|s| s.starts_with("[v2.8.1]")));
+        assert!(multi.iter().all(|s| !s.starts_with("[v2.8.0]")));
+
+        // 4. 空文档兜底
+        let fallback = extract_changelog_highlights("", Some("2.8.2"), "2.8.3");
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].contains("v2.8.3"));
     }
 }
