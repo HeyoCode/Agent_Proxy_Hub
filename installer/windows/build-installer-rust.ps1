@@ -1,5 +1,5 @@
 ﻿param(
-  [string]$Version = "2.8.3",
+  [string]$Version = "2.8.4",
   [switch]$SkipWebBuild,
   [switch]$SkipInstaller
 )
