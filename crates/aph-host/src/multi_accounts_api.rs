@@ -4183,10 +4183,17 @@ pub async fn api_platform_oauth_start(
                     continue;
                 }
             };
+            let pref_lang = bg_coord
+                .doc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .preferences
+                .language
+                .clone();
             let handled = tokio::select! {
                 _ = bg_ct.cancelled() => break,
                 _ = bg_coord.shutdown_token.cancelled() => break,
-                out = read_and_respond_callback(&mut stream, &bg_platform, listen_port, &expected_path, &bg_state) => out,
+                out = read_and_respond_callback(&mut stream, &bg_platform, listen_port, &expected_path, &bg_state, &pref_lang) => out,
             };
             if let Some(outcome) = handled {
                 // 收到有效回调后立即释放本地环回监听端口，避免换码期间占用固定端口
@@ -4228,6 +4235,7 @@ async fn read_and_respond_callback(
     port: u16,
     expected_path: &str,
     expected_state: &str,
+    pref_lang: &str,
 ) -> Option<Result<(String, Option<String>), String>> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
@@ -4247,6 +4255,8 @@ async fn read_and_respond_callback(
         return None;
     }
     let raw = String::from_utf8_lossy(&buf);
+    let accept_lang = crate::accounts_api::extract_raw_http_accept_language(&raw);
+    let locale = aph_core::resolve_ui_locale(pref_lang, accept_lang);
     let req_line = raw.lines().next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -4275,22 +4285,21 @@ async fn read_and_respond_callback(
     match parsed_res {
         Ok((code, state)) => {
             if !expected_state.is_empty() && state.as_deref() != Some(expected_state) {
-                let html = "<!doctype html><meta charset='utf-8'><body style='background:#0d1117;color:#f87171;font-family:sans-serif;text-align:center;padding:50px;'><h2>❌ State 校验失败</h2><p>请返回 Agent Proxy Hub 重新发起授权。</p></body>";
-                let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+                let (title, detail) = crate::accounts_api::oauth_localized_copy(locale, "csrf_err");
+                let resp = crate::accounts_api::oauth_html_page(locale, false, title, detail, false);
                 let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.flush().await;
                 return Some(Err("CSRF state 校验失败".to_string()));
             }
-            let html = "<!doctype html><meta charset='utf-8'><body style='background:#0d1117;color:#4ade80;font-family:sans-serif;text-align:center;padding:50px;'><h2>✅ 授权成功！</h2><p style='color:#cbd5e1;'>您可以关闭此窗口返回 Agent Proxy Hub。</p><script>setTimeout(function(){window.close();},1800);</script></body>";
-            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+            let (title, detail) = crate::accounts_api::oauth_localized_copy(locale, "ok_generic");
+            let resp = crate::accounts_api::oauth_html_page(locale, true, title, detail, true);
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.flush().await;
             Some(Ok((code, state)))
         }
         Err(e) => {
-            let safe_e = crate::accounts_api::html_escape(&e);
-            let html = format!("<!doctype html><meta charset='utf-8'><body style='background:#0d1117;color:#f87171;font-family:sans-serif;text-align:center;padding:50px;'><h2>❌ 授权未完成</h2><p style='color:#cbd5e1;'>{safe_e}</p></body>");
-            let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len());
+            let (title, _) = crate::accounts_api::oauth_localized_copy(locale, "incomplete");
+            let resp = crate::accounts_api::oauth_html_page(locale, false, title, &e, false);
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.flush().await;
             Some(Err(e))

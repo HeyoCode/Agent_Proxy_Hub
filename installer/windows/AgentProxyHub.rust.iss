@@ -50,23 +50,57 @@ OutputBaseFilename=AgentProxyHub-Setup-v{#AppVersion}-win-x64
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Messages]
-SetupWindowTitle=安装 — %1
-UninstallAppTitle=卸载 — %1
-ButtonBack=< 上一步(&B)
-ButtonNext=下一步(&N) >
-ButtonInstall=立即安装(&I)
-ButtonFinish=完成(&F)
-ButtonCancel=取消
-ButtonYes=是(&Y)
-ButtonNo=否(&N)
-WelcomeLabel1=欢迎安装 [name]
-WelcomeLabel2=即将在您的计算机上安装 [name/ver]（Tauri v2 + Rust 原生高性能引擎，无需 .NET 运行时）。%n%n• 零额外运行时依赖，极致轻量低内存常驻%n• 100% 向下兼容 v0.8.x 配置与 DPAPI 加密凭据保险库%n• 物理网卡硬件级直绑，彻底绕过 Clash / Wintun 隧道干扰%n%n点击“下一步”继续安装。
+chinesesimplified.SetupWindowTitle=安装 — %1
+chinesesimplified.UninstallAppTitle=卸载 — %1
+chinesesimplified.ButtonBack=< 上一步(&B)
+chinesesimplified.ButtonNext=下一步(&N) >
+chinesesimplified.ButtonInstall=立即安装(&I)
+chinesesimplified.ButtonFinish=完成(&F)
+chinesesimplified.ButtonCancel=取消
+chinesesimplified.ButtonYes=是(&Y)
+chinesesimplified.ButtonNo=否(&N)
+chinesesimplified.WelcomeLabel1=欢迎安装 [name]
+chinesesimplified.WelcomeLabel2=即将在您的计算机上安装 [name/ver]（Tauri v2 + Rust 原生高性能引擎，无需 .NET 运行时）。%n%n• 零额外运行时依赖，极致轻量低内存常驻%n• 100% 向下兼容 v0.8.x 配置与 DPAPI 加密凭据保险库%n• 物理网卡硬件级直绑，彻底绕过 Clash / Wintun 隧道干扰%n%n点击“下一步”继续安装。
+english.WelcomeLabel1=Welcome to the [name] Setup Wizard
+english.WelcomeLabel2=This will install [name/ver] (native Tauri v2 + Rust engine, no .NET Runtime required) on your computer.%n%n• Zero extra runtime dependencies with an ultra-lightweight footprint%n• 100% backward compatible with v0.8.x state and DPAPI encrypted vault%n• Hardware-level physical NIC binding that bypasses Clash / Wintun interference%n%nClick Next to continue.
+russian.WelcomeLabel1=Добро пожаловать в мастер установки [name]
+russian.WelcomeLabel2=Будет установлена программа [name/ver] (нативный движок Tauri v2 + Rust, без .NET Runtime).%n%n• Без лишних зависимостей и с минимальным потреблением памяти%n• 100% обратная совместимость с настройками v0.8.x и хранилищем DPAPI%n• Аппаратная привязка к физической сетевой карте в обход Clash / Wintun%n%nНажмите «Далее» для продолжения.
+
+[CustomMessages]
+chinesesimplified.TaskDesktopIcon=在桌面创建“Agent Proxy Hub”快捷方式
+chinesesimplified.TaskDesktopGroup=桌面与快捷入口:
+chinesesimplified.TaskAutostart=登录 Windows 时静默启动并驻留系统托盘 (--minimized)
+chinesesimplified.TaskAutostartGroup=后台保活选项:
+chinesesimplified.IconComment=AI 专用独立出口代理与双源用量统计网关
+chinesesimplified.RunLaunchNow=立即启动 Agent Proxy Hub 控制台
+chinesesimplified.WebView2MissingLine1=未检测到 Microsoft Edge WebView2 运行时（Windows 11 通常已自带）。
+chinesesimplified.WebView2MissingLine2=是否先打开微软官方 WebView2 下载页面？（选择“否”仍可继续完成安装）
+
+english.TaskDesktopIcon=Create a desktop shortcut for "Agent Proxy Hub"
+english.TaskDesktopGroup=Desktop & Shortcuts:
+english.TaskAutostart=Launch silently to system tray at Windows sign-in (--minimized)
+english.TaskAutostartGroup=Background Startup:
+english.IconComment=Dedicated AI Exit Proxy & Dual-Source Usage Telemetry Gateway
+english.RunLaunchNow=Launch Agent Proxy Hub Console now
+english.WebView2MissingLine1=Microsoft Edge WebView2 Runtime was not detected (usually preinstalled on Windows 11).
+english.WebView2MissingLine2=Open the official Microsoft WebView2 download page now? (Choose "No" to continue installing anyway.)
+
+russian.TaskDesktopIcon=Создать ярлык «Agent Proxy Hub» на рабочем столе
+russian.TaskDesktopGroup=Ярлыки и рабочий стол:
+russian.TaskAutostart=Тихий автозапуск в системный трей при входе в Windows (--minimized)
+russian.TaskAutostartGroup=Фоновый автозапуск:
+russian.IconComment=Выделенный прокси-шлюз для ИИ и учёт расхода токенов
+russian.RunLaunchNow=Запустить консоль Agent Proxy Hub сейчас
+russian.WebView2MissingLine1=Не обнаружена среда выполнения Microsoft Edge WebView2 (обычно предустановлена в Windows 11).
+russian.WebView2MissingLine2=Открыть официальную страницу загрузки Microsoft WebView2? (Нажмите «Нет», чтобы продолжить установку.)
 
 [Tasks]
-Name: "desktopicon"; Description: "在桌面创建“Agent Proxy Hub”快捷方式"; GroupDescription: "桌面与快捷入口:"
-Name: "autostart"; Description: "登录 Windows 时静默启动并驻留系统托盘 (--minimized)"; GroupDescription: "后台保活选项:"
+Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:TaskDesktopGroup}"
+Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:TaskAutostartGroup}"
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\wwwroot"
@@ -83,14 +117,14 @@ Type: files; Name: "{app}\*.runtimeconfig.json"
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Excludes: "*.pdb"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Agent Proxy Hub"; Filename: "{app}\AgentProxyHub.exe"; IconFilename: "{app}\AgentProxyHub.exe"; Comment: "AI 专用独立出口代理与双源用量统计网关"; Check: not IsPortableMode
-Name: "{autodesktop}\Agent Proxy Hub"; Filename: "{app}\AgentProxyHub.exe"; IconFilename: "{app}\AgentProxyHub.exe"; Tasks: desktopicon; Comment: "AI 专用独立出口代理与双源用量统计网关"; Check: not IsPortableMode
+Name: "{autoprograms}\Agent Proxy Hub"; Filename: "{app}\AgentProxyHub.exe"; IconFilename: "{app}\AgentProxyHub.exe"; Comment: "{cm:IconComment}"; Check: not IsPortableMode
+Name: "{autodesktop}\Agent Proxy Hub"; Filename: "{app}\AgentProxyHub.exe"; IconFilename: "{app}\AgentProxyHub.exe"; Tasks: desktopicon; Comment: "{cm:IconComment}"; Check: not IsPortableMode
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AgentProxyHub"; ValueData: """{app}\AgentProxyHub.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart; Check: not IsPortableMode
 
 [Run]
-Filename: "{app}\AgentProxyHub.exe"; Description: "立即启动 Agent Proxy Hub 控制台"; Flags: nowait postinstall skipifsilent; Check: not IsPortableMode
+Filename: "{app}\AgentProxyHub.exe"; Description: "{cm:RunLaunchNow}"; Flags: nowait postinstall skipifsilent; Check: not IsPortableMode
 Filename: "{app}\AgentProxyHub.exe"; Flags: nowait postinstall skipifnotsilent; Check: ShouldRelaunchAfterSilentUpgrade
 
 [Code]
@@ -139,8 +173,8 @@ begin
 
   if not HasWebView2Runtime() then
   begin
-    if MsgBox('未检测到 Microsoft Edge WebView2 运行时（Windows 11 通常已自带）。' + #13#10 +
-              '是否先打开微软官方 WebView2 下载页面？（选择“否”仍可继续完成安装）',
+    if MsgBox(CustomMessage('WebView2MissingLine1') + #13#10 +
+              CustomMessage('WebView2MissingLine2'),
               mbConfirmation, MB_YESNO) = IDYES then
     begin
       ShellExec('open', 'https://developer.microsoft.com/en-us/microsoft-edge/webview2/', '', '', SW_SHOWNORMAL, ewNoWait, ErrCode);

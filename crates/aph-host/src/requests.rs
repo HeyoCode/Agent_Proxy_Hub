@@ -181,6 +181,15 @@ pub struct PreferencesUpdateRequest {
     pub inactive_account_quota_refresh_minutes: Option<i32>,
     #[serde(default)]
     pub account_quota_smart_realtime: Option<bool>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionJumpQuery {
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

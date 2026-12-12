@@ -165,13 +165,13 @@ async fn host_rest_api_and_security_guard_end_to_end() {
     let index_html = index_resp.text().await.unwrap();
     assert!(index_html.contains("<!doctype html>") || index_html.contains("<!DOCTYPE html>"));
 
-    // 9. 验证 /api/system/version-jump 动态从 CHANGELOG.md 提取当前版本亮点（不再返回写死的旧文案）
+    // 9. 验证 /api/system/version-jump 动态从 CHANGELOG.md 提取当前版本亮点，并支持 en / ru / zh-CN 三语
     {
         let mut doc = srv.coordinator.doc.lock().unwrap();
         doc.preferences.last_run_version = Some("2.8.2".to_string());
     }
     let vj1: Value = client
-        .get(format!("{base}/api/system/version-jump"))
+        .get(format!("{base}/api/system/version-jump?lang=zh-CN"))
         .send()
         .await
         .unwrap()
@@ -186,7 +186,7 @@ async fn host_rest_api_and_security_guard_end_to_end() {
     assert!(hl.iter().all(|v| !v.as_str().unwrap_or("").contains("38px 通栏")));
     // 二次查询不再重复弹窗
     let vj2: Value = client
-        .get(format!("{base}/api/system/version-jump"))
+        .get(format!("{base}/api/system/version-jump?lang=zh-CN"))
         .send()
         .await
         .unwrap()
@@ -194,6 +194,74 @@ async fn host_rest_api_and_security_guard_end_to_end() {
         .await
         .unwrap();
     assert_eq!(vj2["jumped"], false);
+
+    // 验证英语与俄语版本亮点接口与语言偏好持久化
+    {
+        let mut doc = srv.coordinator.doc.lock().unwrap();
+        doc.preferences.last_run_version = Some("2.8.3".to_string());
+    }
+    let vj_en: Value = client
+        .get(format!("{base}/api/system/version-jump?lang=en"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vj_en["jumped"], true);
+    let hl_en = vj_en["highlights"].as_array().unwrap();
+    assert!(!hl_en.is_empty());
+    assert!(hl_en[0].as_str().unwrap().is_ascii() || hl_en[0].as_str().unwrap().contains("7d"));
+
+    {
+        let mut doc = srv.coordinator.doc.lock().unwrap();
+        doc.preferences.last_run_version = Some("2.8.3".to_string());
+    }
+    let vj_ru: Value = client
+        .get(format!("{base}/api/system/version-jump?lang=ru"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(vj_ru["jumped"], true);
+    let hl_ru = vj_ru["highlights"].as_array().unwrap();
+    assert!(!hl_ru.is_empty());
+    assert!(hl_ru[0].as_str().unwrap().chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)));
+
+    // 10. 验证界面语言偏好默认值与持久化更新（system -> ru -> zh-CN）
+    let pref0: Value = client
+        .get(format!("{base}/api/preferences"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pref0["language"], "system");
+
+    let pref_ru: Value = client
+        .put(format!("{base}/api/preferences"))
+        .json(&json!({ "language": "ru" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pref_ru["language"], "ru");
+
+    // 验证旧版 state.json（存在 lastRunVersion 但无 language）平滑迁移为 zh-CN
+    let legacy_dir = TempDir::new().unwrap();
+    let legacy_store = aph_core::HubStateStore::new(Some(legacy_dir.path())).unwrap();
+    std::fs::write(
+        legacy_store.state_path(),
+        r#"{"preferences":{"lastRunVersion":"2.8.4"}}"#,
+    )
+    .unwrap();
+    let migrated = legacy_store.load_or_create_default().unwrap();
+    assert_eq!(migrated.preferences.language, "zh-CN");
 
     srv.shutdown();
 }

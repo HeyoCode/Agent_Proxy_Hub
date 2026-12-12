@@ -3515,9 +3515,34 @@ pub(crate) fn html_escape(raw: &str) -> String {
     out
 }
 
-fn oauth_html_page(ok: bool, title: &str, detail: &str, auto_close: bool) -> String {
+pub(crate) fn extract_raw_http_accept_language(raw_req: &str) -> Option<&str> {
+    for line in raw_req.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("accept-language") {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn oauth_html_page(
+    locale: &str,
+    ok: bool,
+    title: &str,
+    detail: &str,
+    auto_close: bool,
+) -> String {
     let icon = if ok { "✅" } else { "❌" };
     let color = if ok { "#4ade80" } else { "#f87171" };
+    let html_lang = match locale {
+        "zh-CN" => "zh-CN",
+        "ru" => "ru",
+        _ => "en",
+    };
     let safe_title = html_escape(title);
     let safe_detail = html_escape(detail);
     let script = if auto_close {
@@ -3526,7 +3551,7 @@ fn oauth_html_page(ok: bool, title: &str, detail: &str, auto_close: bool) -> Str
         ""
     };
     let html = format!(
-        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>Agent Proxy Hub OAuth</title>\
+        "<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'><title>Agent Proxy Hub OAuth</title>\
          <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0d1117;color:#f1f4fa;display:grid;place-items:center;min-height:100vh;margin:0;}}\
          .box{{background:#161b22;border:1px solid rgba(108,120,255,.35);border-radius:14px;padding:28px 34px;max-width:460px;text-align:center;line-height:1.6;}}\
          h2{{color:{color};margin:0 0 10px;font-size:20px;}}p{{margin:0;color:#cbd5e1;font-size:14px;}}</style></head>\
@@ -3539,6 +3564,60 @@ fn oauth_html_page(ok: bool, title: &str, detail: &str, auto_close: bool) -> Str
         html.len(),
         html
     )
+}
+
+pub(crate) fn oauth_localized_copy(locale: &str, kind: &str) -> (&'static str, &'static str) {
+    match (locale, kind) {
+        ("ru", "read_err") => (
+            "Ошибка чтения колбэка",
+            "Вернитесь в Agent Proxy Hub и повторите попытку.",
+        ),
+        ("en", "read_err") => (
+            "Failed to Read Callback",
+            "Please return to Agent Proxy Hub and try again.",
+        ),
+        (_, "read_err") => ("回调读取失败", "请返回 Agent Proxy Hub 重试。"),
+
+        ("ru", "csrf_err") => (
+            "Ошибка проверки CSRF State",
+            "Состояние авторизации не совпадает. Вернитесь в Agent Proxy Hub и начните заново.",
+        ),
+        ("en", "csrf_err") => (
+            "CSRF State Verification Failed",
+            "Authorization state mismatch. Please return to Agent Proxy Hub and start again.",
+        ),
+        (_, "csrf_err") => (
+            "CSRF State 校验失败",
+            "授权状态不匹配，请返回 Agent Proxy Hub 重新发起授权。",
+        ),
+
+        ("ru", "ok_agy") => (
+            "Авторизация получена",
+            "Вы можете закрыть эту вкладку и вернуться в Agent Proxy Hub — аккаунт сохраняется по выделенному маршруту.",
+        ),
+        ("en", "ok_agy") => (
+            "Authorization Received",
+            "You can close this window and return to Agent Proxy Hub. Your credentials are being encrypted and saved via the dedicated route.",
+        ),
+        (_, "ok_agy") => (
+            "授权回调已接收",
+            "您可以关闭此窗口返回 Agent Proxy Hub，应用正在经由专属线路完成加密入库。",
+        ),
+
+        ("ru", "ok_generic") => (
+            "Авторизация выполнена!",
+            "Вы можете закрыть это окно и вернуться в Agent Proxy Hub.",
+        ),
+        ("en", "ok_generic") => (
+            "Authorization Successful!",
+            "You can close this window and return to Agent Proxy Hub.",
+        ),
+        (_, "ok_generic") => ("授权成功！", "您可以关闭此窗口返回 Agent Proxy Hub。"),
+
+        ("ru", "incomplete") => ("Авторизация не завершена", ""),
+        ("en", "incomplete") => ("Authorization Incomplete", ""),
+        _ => ("授权未完成", ""),
+    }
 }
 
 async fn read_oauth_http_request(stream: &mut tokio::net::TcpStream) -> Result<Option<String>, String> {
@@ -3571,17 +3650,23 @@ async fn handle_single_oauth_http_conn(
     mut stream: tokio::net::TcpStream,
     port: u16,
     expected_state: &str,
+    pref_lang: &str,
 ) -> Option<Result<(String, Option<String>), String>> {
     let raw_req = match read_oauth_http_request(&mut stream).await {
         Ok(Some(r)) => r,
         Ok(None) => return None,
         Err(err) => {
-            let resp = oauth_html_page(false, "回调读取失败", "请返回 Agent Proxy Hub 重试。", false);
+            let locale = aph_core::resolve_ui_locale(pref_lang, None);
+            let (title, detail) = oauth_localized_copy(locale, "read_err");
+            let resp = oauth_html_page(locale, false, title, detail, false);
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.flush().await;
             return Some(Err(err));
         }
     };
+
+    let accept_lang = extract_raw_http_accept_language(&raw_req);
+    let locale = aph_core::resolve_ui_locale(pref_lang, accept_lang);
 
     let req_line = raw_req.lines().next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
@@ -3614,28 +3699,21 @@ async fn handle_single_oauth_http_conn(
     match parse_manual_oauth_callback(&full_url) {
         Ok((code, state)) => {
             if state.as_deref() != Some(expected_state) {
-                let resp = oauth_html_page(
-                    false,
-                    "CSRF State 校验失败",
-                    "授权状态不匹配，请返回 Agent Proxy Hub 重新发起授权。",
-                    false,
-                );
+                let (title, detail) = oauth_localized_copy(locale, "csrf_err");
+                let resp = oauth_html_page(locale, false, title, detail, false);
                 let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.flush().await;
                 return Some(Err("CSRF state 校验失败，请重新发起授权".to_string()));
             }
-            let resp = oauth_html_page(
-                true,
-                "授权回调已接收",
-                "您可以关闭此窗口返回 Agent Proxy Hub，应用正在经由专属线路完成加密入库。",
-                true,
-            );
+            let (title, detail) = oauth_localized_copy(locale, "ok_agy");
+            let resp = oauth_html_page(locale, true, title, detail, true);
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.flush().await;
             Some(Ok((code, state)))
         }
         Err(e) => {
-            let resp = oauth_html_page(false, "授权未完成", &e, false);
+            let (title, _) = oauth_localized_copy(locale, "incomplete");
+            let resp = oauth_html_page(locale, false, title, &e, false);
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.flush().await;
             Some(Err(e))
@@ -3747,10 +3825,17 @@ pub(crate) async fn start_agy_oauth_session_internal(
                     continue;
                 }
             };
+            let pref_lang = bg_coord
+                .doc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .preferences
+                .language
+                .clone();
             let handled = tokio::select! {
                 _ = bg_ct.cancelled() => break,
                 _ = bg_coord.shutdown_token.cancelled() => break,
-                out = handle_single_oauth_http_conn(stream, listen_port, &bg_state) => out,
+                out = handle_single_oauth_http_conn(stream, listen_port, &bg_state, &pref_lang) => out,
             };
             if let Some(outcome) = handled {
                 drop(listeners);

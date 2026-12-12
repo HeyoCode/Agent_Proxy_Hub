@@ -10,6 +10,7 @@ import {
   api
 } from '../api';
 import { maskEmail, maskSensitiveText } from '../privacy';
+import { useI18n } from '../i18n';
 import { TierBadge } from './TierBadge';
 
 interface Props {
@@ -53,6 +54,13 @@ interface FlatAccountItem {
   platformName: string;
 }
 
+type PassphraseErrorCode = 'short' | 'mismatch' | 'confirm';
+type PreviewErrorState =
+  | { kind: 'empty' }
+  | { kind: 'passphrase'; code: PassphraseErrorCode }
+  | { kind: 'api'; message: string }
+  | { kind: 'failed' };
+
 export const AccountExportModal: React.FC<Props> = ({
   open,
   onClose,
@@ -64,6 +72,7 @@ export const AccountExportModal: React.FC<Props> = ({
   privacyMode = false,
   onToast
 }) => {
+  const { t, tp, translateBackend } = useI18n();
   // 汇总全部 20 平台账号（按 ID 去重）
   const allAccounts = useMemo<FlatAccountItem[]>(() => {
     const seen = new Set<string>();
@@ -110,7 +119,7 @@ export const AccountExportModal: React.FC<Props> = ({
 
   const [previewResp, setPreviewResp] = useState<AccountExportResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<PreviewErrorState | null>(null);
   const [revealPlaintext, setRevealPlaintext] = useState(false);
 
   const [savingDisk, setSavingDisk] = useState(false);
@@ -229,21 +238,21 @@ export const AccountExportModal: React.FC<Props> = ({
     setSavedBanner(null);
   }
 
-  const passphraseValidationError = useMemo(() => {
+  const passphraseErrorCode = useMemo<PassphraseErrorCode | null>(() => {
     if (format !== 'aphbak') return null;
     if (!passphrase.trim() || passphrase.length < 4) {
-      return '请输入至少 4 位加密口令以生成 .aphbak 加密备份包';
+      return 'short';
     }
     if (confirmPassphrase && passphrase !== confirmPassphrase) {
-      return '两次输入的加密口令不一致';
+      return 'mismatch';
     }
     if (!confirmPassphrase) {
-      return '请再次输入确认口令，防止遗忘导致备份无法解密';
+      return 'confirm';
     }
     return null;
   }, [format, passphrase, confirmPassphrase]);
 
-  const canExport = baseScopeItems.length > 0 && !passphraseValidationError;
+  const canExport = baseScopeItems.length > 0 && !passphraseErrorCode;
   const selectedIdsKey = useMemo(
     () => Array.from(workingSelectedIds).sort().join(','),
     [workingSelectedIds]
@@ -258,8 +267,10 @@ export const AccountExportModal: React.FC<Props> = ({
       setPreviewResp(null);
       setPreviewError(
         baseScopeItems.length === 0
-          ? '当前范围内没有可导出的账号，请调整范围或勾选账号。'
-          : passphraseValidationError
+          ? { kind: 'empty' }
+          : passphraseErrorCode
+            ? { kind: 'passphrase', code: passphraseErrorCode }
+            : null
       );
       return;
     }
@@ -290,7 +301,9 @@ export const AccountExportModal: React.FC<Props> = ({
       } catch (err) {
         if (reqSeqRef.current !== seq) return;
         setPreviewResp(null);
-        setPreviewError(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '生成导出预览失败');
+        setPreviewError(
+          err instanceof Error ? { kind: 'api', message: err.message } : { kind: 'failed' }
+        );
       } finally {
         if (reqSeqRef.current === seq) {
           setPreviewLoading(false);
@@ -315,7 +328,7 @@ export const AccountExportModal: React.FC<Props> = ({
     confirmPassphrase,
     privacyMode,
     baseScopeItems.length,
-    passphraseValidationError
+    passphraseErrorCode
   ]);
 
   async function handleCopyContent() {
@@ -337,9 +350,13 @@ export const AccountExportModal: React.FC<Props> = ({
       });
       setPreviewResp(fresh);
       await navigator.clipboard?.writeText(fresh.content);
-      onToast(`已复制 ${fresh.count} 个账号的导出内容到剪贴板`);
+      onToast(tp('accountsAgy.export.copiedToast', fresh.count));
     } catch (err) {
-      onToast(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '复制导出内容失败');
+      onToast(
+        err instanceof Error
+          ? maskSensitiveText(translateBackend(err.message), privacyMode)
+          : t('accountsAgy.export.copyFailed')
+      );
     }
   }
 
@@ -367,10 +384,14 @@ export const AccountExportModal: React.FC<Props> = ({
           savedPath: res.savedPath,
           count: res.count
         });
-        onToast(`已安全保存 ${res.count} 个账号至本机：${res.fileName}`);
+        onToast(tp('accountsAgy.export.savedToast', res.count, { fileName: res.fileName }));
       }
     } catch (err) {
-      onToast(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '保存导出文件失败');
+      onToast(
+        err instanceof Error
+          ? maskSensitiveText(translateBackend(err.message), privacyMode)
+          : t('accountsAgy.export.saveFailed')
+      );
     } finally {
       setSavingDisk(false);
     }
@@ -381,11 +402,25 @@ export const AccountExportModal: React.FC<Props> = ({
     try {
       await api.revealExportedAccountFile(savedBanner.fileName);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '打开文件所在目录失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('accountsAgy.export.revealFailed'));
     }
   }
 
   if (!open) return null;
+
+  const previewErrorText = (() => {
+    if (!previewError) return null;
+    if (previewError.kind === 'empty') return t('accountsAgy.export.emptyScopeError');
+    if (previewError.kind === 'passphrase') {
+      if (previewError.code === 'short') return t('accountsAgy.export.passphraseShort');
+      if (previewError.code === 'mismatch') return t('accountsAgy.export.passphraseMismatch');
+      return t('accountsAgy.export.passphraseConfirmRequired');
+    }
+    if (previewError.kind === 'api') {
+      return maskSensitiveText(translateBackend(previewError.message), privacyMode);
+    }
+    return t('accountsAgy.export.previewFailed');
+  })();
 
   const displayedPreviewText =
     revealPlaintext && !privacyMode && previewResp
@@ -399,22 +434,22 @@ export const AccountExportModal: React.FC<Props> = ({
           <div>
             <div className="agy-modal-title">
               {singleCardMode && scope === 'selected' && baseScopeItems.length <= 1
-                ? '导出单个账号信息'
-                : '导出多平台账号信息与安全备份'}
+                ? t('accountsAgy.export.titleSingle')
+                : t('accountsAgy.export.titleMulti')}
             </div>
             <div className="agy-modal-sub">
-              支持无损 JSON 跨机迁移、TXT 快捷分发、Excel 资产台账与 AES-256-GCM 口令加密包，100% 对称回导。
+              {t('accountsAgy.export.subtitle')}
             </div>
           </div>
           <button type="button" className="btn-pill btn-soft btn-xs" onClick={handleClose}>
-            关闭
+            {t('common.actions.close')}
           </button>
         </div>
 
         {/* 1. 导出范围 */}
         <div className="agy-field">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <label className="agy-field-label">① 导出范围</label>
+            <label className="agy-field-label">{t('accountsAgy.export.scopeLabel')}</label>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
               <label className="agy-inline-switch" style={{ fontSize: 11.5 }}>
                 <input
@@ -422,14 +457,16 @@ export const AccountExportModal: React.FC<Props> = ({
                   checked={onlyValid}
                   onChange={e => setOnlyValid(e.target.checked)}
                 />
-                <span>仅导出有效号（排除待验证/失效/封禁）</span>
+                <span>{t('accountsAgy.export.onlyValidLabel')}</span>
               </label>
               <button
                 type="button"
                 className="btn-pill btn-soft btn-xs"
                 onClick={() => setPickerExpanded(v => !v)}
               >
-                {pickerExpanded ? '收起账号微调 ▴' : `勾选微调 (${baseScopeItems.length}) ▾`}
+                {pickerExpanded
+                  ? t('accountsAgy.export.pickerCollapseBtn')
+                  : t('accountsAgy.export.pickerExpandBtn', { count: baseScopeItems.length })}
               </button>
             </div>
           </div>
@@ -441,7 +478,7 @@ export const AccountExportModal: React.FC<Props> = ({
               disabled={workingSelectedIds.size === 0 && scope !== 'selected'}
               onClick={() => setScope('selected')}
             >
-              <span>已勾选账号</span>
+              <span>{t('accountsAgy.export.scopeSelected')}</span>
               <span className="mono export-pill-cnt">{workingSelectedIds.size}</span>
             </button>
             <button
@@ -449,7 +486,7 @@ export const AccountExportModal: React.FC<Props> = ({
               className={`export-scope-pill ${scope === 'platform' ? 'active' : ''}`}
               onClick={() => setScope('platform')}
             >
-              <span>当前平台 · {currentPlatformName}</span>
+              <span>{t('accountsAgy.export.scopePlatform', { platform: currentPlatformName })}</span>
               <span className="mono export-pill-cnt">{currentPlatformAccounts.length}</span>
             </button>
             <button
@@ -457,7 +494,7 @@ export const AccountExportModal: React.FC<Props> = ({
               className={`export-scope-pill ${scope === 'all' ? 'active' : ''}`}
               onClick={() => setScope('all')}
             >
-              <span>全部 20 平台全量</span>
+              <span>{t('accountsAgy.export.scopeAll')}</span>
               <span className="mono export-pill-cnt">{allAccounts.length}</span>
             </button>
           </div>
@@ -466,14 +503,17 @@ export const AccountExportModal: React.FC<Props> = ({
             <div className="export-picker-box">
               <div className="export-picker-head">
                 <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                  点击复选框可精确微调本次导出账号（已选中 {effectiveSelectedIdSet.size} / {pickerCandidates.length}）
+                  {t('accountsAgy.export.pickerHint', {
+                    selected: effectiveSelectedIdSet.size,
+                    total: pickerCandidates.length
+                  })}
                 </span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <button type="button" className="vault-tiny-btn" onClick={() => selectAllPickerCandidates(true)}>
-                    全选
+                    {t('accountsAgy.export.pickerSelectAll')}
                   </button>
                   <button type="button" className="vault-tiny-btn" onClick={() => selectAllPickerCandidates(false)}>
-                    清空
+                    {t('common.actions.clear')}
                   </button>
                 </div>
               </div>
@@ -493,14 +533,18 @@ export const AccountExportModal: React.FC<Props> = ({
                         {maskEmail(item.account.email, privacyMode)}
                       </span>
                       <TierBadge tier={item.account.planTier || item.account.quota?.planTier} provider={item.platform} size="sm" />
-                      {item.account.status === 'revoked' && <span className="agy-pill coral">失效</span>}
-                      {item.account.status === 'banned' && <span className="agy-pill coral">封禁</span>}
+                      {item.account.status === 'revoked' && (
+                        <span className="agy-pill coral">{t('accountsAgy.export.statusRevoked')}</span>
+                      )}
+                      {item.account.status === 'banned' && (
+                        <span className="agy-pill coral">{t('accountsAgy.export.statusBanned')}</span>
+                      )}
                     </label>
                   );
                 })}
                 {pickerCandidates.length === 0 && (
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '10px 4px', textAlign: 'center' }}>
-                    暂无可选账号
+                    {t('accountsAgy.export.pickerEmpty')}
                   </div>
                 )}
               </div>
@@ -510,13 +554,13 @@ export const AccountExportModal: React.FC<Props> = ({
 
         {/* 2. 导出格式 */}
         <div className="agy-field">
-          <label className="agy-field-label">② 导出格式</label>
+          <label className="agy-field-label">{t('accountsAgy.export.formatLabel')}</label>
           <div className="export-format-grid">
             {[
-              { id: 'json' as const, title: '标准无损 JSON', sub: '跨机迁移首选 · 100% 导回' },
-              { id: 'txt' as const, title: '单行文本 TXT', sub: '邮箱----密码----2FA----RT' },
-              { id: 'csv' as const, title: 'Excel 台账 CSV', sub: 'UTF-8 BOM + 防公式注入' },
-              { id: 'aphbak' as const, title: '加密备份 .aphbak', sub: 'PBKDF2 + AES-256-GCM' }
+              { id: 'json' as const, title: t('accountsAgy.export.formatJsonTitle'), sub: t('accountsAgy.export.formatJsonSub') },
+              { id: 'txt' as const, title: t('accountsAgy.export.formatTxtTitle'), sub: t('accountsAgy.export.formatTxtSub') },
+              { id: 'csv' as const, title: t('accountsAgy.export.formatCsvTitle'), sub: t('accountsAgy.export.formatCsvSub') },
+              { id: 'aphbak' as const, title: t('accountsAgy.export.formatAphbakTitle'), sub: t('accountsAgy.export.formatAphbakSub') }
             ].map(card => {
               const isSelected = format === card.id || (card.id === 'txt' && format === 'txt_tokens');
               return (
@@ -542,25 +586,25 @@ export const AccountExportModal: React.FC<Props> = ({
           {(format === 'txt' || format === 'txt_tokens') && (
             <div className="export-sub-options">
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>文本模式：</span>
+                <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{t('accountsAgy.export.txtModeLabel')}</span>
                 <button
                   type="button"
                   className={`btn-pill btn-xs ${format === 'txt' ? 'btn-primary' : 'btn-soft'}`}
                   onClick={() => setFormat('txt')}
                 >
-                  复合列 (账号+凭据)
+                  {t('accountsAgy.export.txtModeComposite')}
                 </button>
                 <button
                   type="button"
                   className={`btn-pill btn-xs ${format === 'txt_tokens' ? 'btn-primary' : 'btn-soft'}`}
                   onClick={() => setFormat('txt_tokens')}
                 >
-                  纯令牌 / Key 列表
+                  {t('accountsAgy.export.txtModeTokens')}
                 </button>
               </div>
               {format === 'txt' && (
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>分隔符：</span>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{t('accountsAgy.export.txtDelimiterLabel')}</span>
                   <button
                     type="button"
                     className={`btn-pill btn-xs mono ${txtDelimiter === '----' ? 'btn-primary' : 'btn-soft'}`}
@@ -583,21 +627,21 @@ export const AccountExportModal: React.FC<Props> = ({
           {format === 'aphbak' && (
             <div className="export-passphrase-grid">
               <div className="agy-field">
-                <label className="agy-field-label">设置加密口令（至少 4 位）</label>
+                <label className="agy-field-label">{t('accountsAgy.export.passphraseLabel')}</label>
                 <input
                   type="password"
                   className="nordic-input mono"
-                  placeholder="导入此 .aphbak 文件时需输入相同口令"
+                  placeholder={t('accountsAgy.export.passphrasePlaceholder')}
                   value={passphrase}
                   onChange={e => setPassphrase(e.target.value)}
                 />
               </div>
               <div className="agy-field">
-                <label className="agy-field-label">确认加密口令</label>
+                <label className="agy-field-label">{t('accountsAgy.export.confirmPassphraseLabel')}</label>
                 <input
                   type="password"
                   className="nordic-input mono"
-                  placeholder="再次输入口令确认"
+                  placeholder={t('accountsAgy.export.confirmPassphrasePlaceholder')}
                   value={confirmPassphrase}
                   onChange={e => setConfirmPassphrase(e.target.value)}
                 />
@@ -608,28 +652,28 @@ export const AccountExportModal: React.FC<Props> = ({
 
         {/* 3. 凭据敏感度级别 */}
         <div className="agy-field">
-          <label className="agy-field-label">③ 凭据包含级别</label>
+          <label className="agy-field-label">{t('accountsAgy.export.secretLevelLabel')}</label>
           <div className="export-scope-row">
             <button
               type="button"
               className={`export-scope-pill ${secretLevel === 'full' ? 'active' : ''}`}
               onClick={() => setSecretLevel('full')}
             >
-              <span>完整迁移（含令牌 + 密码/辅邮/2FA）</span>
+              <span>{t('accountsAgy.export.secretFull')}</span>
             </button>
             <button
               type="button"
               className={`export-scope-pill ${secretLevel === 'tokens_only' ? 'active' : ''}`}
               onClick={() => setSecretLevel('tokens_only')}
             >
-              <span>仅认证令牌（不含登录密码/2FA）</span>
+              <span>{t('accountsAgy.export.secretTokensOnly')}</span>
             </button>
             <button
               type="button"
               className={`export-scope-pill ${secretLevel === 'redacted' ? 'active' : ''}`}
               onClick={() => setSecretLevel('redacted')}
             >
-              <span>安全脱敏台账（零凭据泄露）</span>
+              <span>{t('accountsAgy.export.secretRedacted')}</span>
             </button>
           </div>
 
@@ -641,7 +685,7 @@ export const AccountExportModal: React.FC<Props> = ({
                   checked={includeAccessToken}
                   onChange={e => setIncludeAccessToken(e.target.checked)}
                 />
-                <span>附带短期 Access Token（Cursor / Copilot / Zed / Trae / Windsurf 等长效令牌平台已自动保留）</span>
+                <span>{t('accountsAgy.export.includeAccessTokenLabel')}</span>
               </label>
             )}
             {secretLevel === 'redacted' && (
@@ -651,7 +695,7 @@ export const AccountExportModal: React.FC<Props> = ({
                   checked={maskEmails}
                   onChange={e => setMaskEmails(e.target.checked)}
                 />
-                <span>同时将账号邮箱打码（如 al***@gmail.com）</span>
+                <span>{t('accountsAgy.export.maskEmailsLabel')}</span>
               </label>
             )}
           </div>
@@ -661,15 +705,15 @@ export const AccountExportModal: React.FC<Props> = ({
         <div className="agy-field">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <label className="agy-field-label">
-              ④ 内容预览
+              {t('accountsAgy.export.previewLabel')}
               {previewResp && (
                 <span className="mono" style={{ marginLeft: 8, color: 'var(--accent-indigo)' }}>
-                  共 {previewResp.count} 个账号 · {previewResp.fileName}
+                  {tp('accountsAgy.export.previewCountFile', previewResp.count, { fileName: previewResp.fileName })}
                 </span>
               )}
               {previewLoading && (
                 <span style={{ marginLeft: 8, fontSize: 11, color: 'var(--text-muted)' }}>
-                  更新中...
+                  {t('accountsAgy.export.previewUpdating')}
                 </span>
               )}
             </label>
@@ -679,26 +723,26 @@ export const AccountExportModal: React.FC<Props> = ({
                 className="vault-tiny-btn"
                 onClick={() => setRevealPlaintext(v => !v)}
               >
-                {revealPlaintext ? '恢复防窥遮罩' : '👁 显示明文预览'}
+                {revealPlaintext ? t('accountsAgy.export.restoreMaskBtn') : t('accountsAgy.export.revealPlaintextBtn')}
               </button>
             )}
             {privacyMode && secretLevel !== 'redacted' && format !== 'aphbak' && (
-              <span className="agy-pill indigo">隐私模式已强制遮罩预览</span>
+              <span className="agy-pill indigo">{t('accountsAgy.export.privacyForcedMask')}</span>
             )}
           </div>
 
-          {previewError ? (
+          {previewErrorText ? (
             <div className="export-preview-empty">
               <div className="agy-err-banner">
-                <span className="agy-err-badge">提示</span>
-                <span>{previewError}</span>
+                <span className="agy-err-badge">{t('accountsAgy.export.tipBadge')}</span>
+                <span>{previewErrorText}</span>
               </div>
             </div>
           ) : (
             <pre className="export-preview-box mono">
               {previewLoading && !previewResp
-                ? '正在安全生成导出内容...'
-                : displayedPreviewText || '等待生成导出预览...'}
+                ? t('accountsAgy.export.generatingPreview')
+                : displayedPreviewText || t('accountsAgy.export.waitingPreview')}
             </pre>
           )}
         </div>
@@ -707,25 +751,31 @@ export const AccountExportModal: React.FC<Props> = ({
           <div className="export-saved-banner">
             <div style={{ minWidth: 0 }}>
               <div style={{ fontWeight: 700, fontSize: 12, color: 'var(--accent-emerald-text)' }}>
-                ✓ 已安全保存 {savedBanner.count} 个账号至本机受控目录
+                {tp('accountsAgy.export.savedBannerTitle', savedBanner.count)}
               </div>
               <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', wordBreak: 'break-all', marginTop: 2 }}>
                 {savedBanner.savedPath}
               </div>
             </div>
             <button type="button" className="btn-pill btn-emerald-soft btn-xs" onClick={() => void handleRevealFolder()}>
-              📂 打开所在文件夹
+              {t('accountsAgy.export.openFolderBtn')}
             </button>
           </div>
         )}
 
         <div className="agy-security-note">
-          🔒 导出接口强制本机同源校验与 <code>Cache-Control: no-store</code>；保存文件原子写入系统下载目录（Unix 权限 <code>0600</code>），请妥善保管含密导出文件或优先选用 <code>.aphbak</code> 口令加密包。
+          {t('accountsAgy.export.securityNotePart1')}
+          <code>Cache-Control: no-store</code>
+          {t('accountsAgy.export.securityNotePart2')}
+          <code>0600</code>
+          {t('accountsAgy.export.securityNotePart3')}
+          <code>.aphbak</code>
+          {t('accountsAgy.export.securityNotePart4')}
         </div>
 
         <div className="agy-modal-footer">
           <button type="button" className="btn-pill btn-soft btn-sm" onClick={handleClose}>
-            取消
+            {t('common.actions.cancel')}
           </button>
           <button
             type="button"
@@ -733,7 +783,7 @@ export const AccountExportModal: React.FC<Props> = ({
             disabled={!canExport || previewLoading}
             onClick={() => void handleCopyContent()}
           >
-            ⧉ 复制导出内容
+            {t('accountsAgy.export.copyBtn')}
           </button>
           <button
             type="button"
@@ -741,7 +791,9 @@ export const AccountExportModal: React.FC<Props> = ({
             disabled={!canExport || savingDisk}
             onClick={() => void handleSaveToDisk()}
           >
-            {savingDisk ? '正在安全保存...' : `⇡ 保存至下载目录 (${baseScopeItems.length})`}
+            {savingDisk
+              ? t('accountsAgy.export.savingBtn')
+              : t('accountsAgy.export.saveBtn', { count: baseScopeItems.length })}
           </button>
         </div>
       </div>

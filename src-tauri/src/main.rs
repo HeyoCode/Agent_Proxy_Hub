@@ -435,15 +435,19 @@ async fn desktop_bridge_command(
         }
         "window:preferencesSync" => {
             if let Some(rt) = app.try_state::<Arc<DesktopRuntimeState>>() {
-                let mini_on = rt
-                    .server
-                    .coordinator
-                    .doc
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .preferences
-                    .mini_card_enabled;
+                let (mini_on, pref_lang) = {
+                    let d = rt
+                        .server
+                        .coordinator
+                        .doc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (d.preferences.mini_card_enabled, d.preferences.language.clone())
+                };
                 toggle_mini_card(&app, Some(mini_on));
+                if let Some(tray) = app.tray_by_id("main-tray") {
+                    let _ = tray.set_tooltip(Some(format_tray_tooltip(&pref_lang)));
+                }
             }
         }
         "window:openUrl" => {
@@ -497,6 +501,62 @@ async fn desktop_bridge_command(
     Ok(())
 }
 
+/// 解析操作系统默认 UI 语言（用于偏好为 system 时的桌面原生托盘提示）
+fn detect_os_ui_locale() -> &'static str {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // Win32 LANGID 低 10 位为主语言 ID：0x04=Chinese, 0x19=Russian
+        let primary = unsafe { GetUserDefaultUILanguage() } & 0x03ff;
+        match primary {
+            0x04 => "zh-CN",
+            0x19 => "ru",
+            _ => "en",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(key) {
+                let low = val.trim().to_ascii_lowercase();
+                if low.starts_with("zh") {
+                    return "zh-CN";
+                }
+                if low.starts_with("ru") {
+                    return "ru";
+                }
+                if low.starts_with("en") {
+                    return "en";
+                }
+            }
+        }
+        "en"
+    }
+}
+
+fn format_tray_tooltip(pref_lang: &str) -> String {
+    let locale = match aph_core::normalize_language_pref(pref_lang) {
+        "zh-CN" => "zh-CN",
+        "en" => "en",
+        "ru" => "ru",
+        _ => detect_os_ui_locale(),
+    };
+    let subtitle = match locale {
+        "zh-CN" => "物理直出独立代理",
+        "ru" => "Прямой изолированный прокси",
+        _ => "Direct Physical Isolated Proxy",
+    };
+    format!(
+        "{} v{} · {}",
+        ProjectMetadata::NAME,
+        ProjectMetadata::VERSION,
+        subtitle
+    )
+}
+
 fn build_tauri_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
@@ -519,13 +579,16 @@ fn main() {
             let server = tauri::async_runtime::block_on(start_hub_server(opts))
                 .map_err(std::io::Error::other)?;
             let base_url = server.base_url();
-            let mini_enabled_at_start = {
+            let (mini_enabled_at_start, initial_lang_pref) = {
                 let d = server
                     .coordinator
                     .doc
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                d.preferences.mini_card_enabled
+                (
+                    d.preferences.mini_card_enabled,
+                    d.preferences.language.clone(),
+                )
             };
 
             let runtime = Arc::new(DesktopRuntimeState {
@@ -602,11 +665,7 @@ fn main() {
 
             // 构建系统托盘图标：左键按偏好响应（快捷面板/拉起主窗/悬浮监控窗），右键固定弹出托盘快捷面板（不再被原生 3 项菜单拦截）
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-                .tooltip(format!(
-                    "{} v{} · 物理直出独立代理",
-                    ProjectMetadata::NAME,
-                    ProjectMetadata::VERSION
-                ))
+                .tooltip(format_tray_tooltip(&initial_lang_pref))
                 .on_tray_icon_event(|tray, ev| {
                     let app = tray.app_handle();
                     match ev {

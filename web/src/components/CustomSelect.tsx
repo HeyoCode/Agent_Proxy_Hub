@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import ReactDOM from 'react-dom';
+import { useI18n } from '../i18n';
 import { CheckTinyIcon, ChevronDownIcon } from './Icons';
 
 export interface SelectOption {
@@ -31,12 +32,14 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
   variant = 'light',
   size = 'md',
   prefixIcon,
-  placeholder = '请选择',
+  placeholder,
   ariaLabel,
   className = '',
   style,
   minMenuWidth
 }) => {
+  const { t } = useI18n();
+  const effectivePlaceholder = placeholder ?? t('common.actions.selectPlaceholder');
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [menuPos, setMenuPos] = useState<{
@@ -229,7 +232,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
           {!prefixIcon && selected?.dotColor ? (
             <span className="cselect-dot" style={{ backgroundColor: selected.dotColor }} />
           ) : null}
-          <span className="cselect-value-text">{selected?.label ?? placeholder}</span>
+          <span className="cselect-value-text">{selected?.label ?? effectivePlaceholder}</span>
         </span>
         <ChevronDownIcon size={13} className={`cselect-chevron ${open ? 'open' : ''}`} />
       </button>

@@ -1,19 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppSeat, OverviewResponse, api, formatBytes, formatRate } from '../api';
+import { useI18n } from '../i18n';
 import { loadPrivacyMode, maskEmail, maskEndpoint, maskIp } from '../privacy';
 import { applyResolvedTheme, loadThemePreference, resolveTheme } from '../theme';
 import { isDesktopShell, sendWindowCommand, subscribeTrayVisibility } from '../windowBridge';
 import { CheckTinyIcon, GitHubIcon, RefreshSpinIcon } from './Icons';
 
-const TRAY_SEAT_TITLES: Record<string, string> = {
-  claude: 'Claude (Desktop + Code)',
-  chatgpt: 'ChatGPT (Desktop + Codex)',
-  agy: 'Antigravity (IDE + Agent)',
-  antigravity: 'Antigravity (IDE + Agent)',
-  cursor: 'Cursor (AI 代码编辑器)'
-};
-
 export const TrayQuickPanel: React.FC = () => {
+  const { t, translateBackend, translateNodeName } = useI18n();
+  const traySeatTitles: Record<string, string> = {
+    claude: 'Claude (Desktop + Code)',
+    chatgpt: 'ChatGPT (Desktop + Codex)',
+    agy: 'Antigravity (IDE + Agent)',
+    antigravity: 'Antigravity (IDE + Agent)',
+    cursor: t('common.tray.cursorTitle')
+  };
   const rootRef = useRef<HTMLDivElement>(null);
   const inFlightRef = useRef(false);
   const [visible, setVisible] = useState<boolean>(
@@ -115,7 +116,11 @@ export const TrayQuickPanel: React.FC = () => {
     try {
       const res = await api.setSeatTakeover(seat.id, !(takeover?.isTakenOver ?? false));
       await reload();
-      flashNote(res.ok ? `${seat.name} ${takeover?.isTakenOver ? '已还原' : '已接管'}` : res.message);
+      flashNote(
+        res.ok
+          ? `${seat.name} ${takeover?.isTakenOver ? t('common.tray.restoredStatus') : t('common.tray.takenOver')}`
+          : translateBackend(res.message)
+      );
     } finally {
       setBusySeatId(null);
     }
@@ -142,7 +147,7 @@ export const TrayQuickPanel: React.FC = () => {
     try {
       const res = await api.syncStatsNow();
       setSyncedDone(true);
-      flashNote(`已同步 ${res.parsedEntries} 条会话记录`);
+      flashNote(t('common.tray.syncedEntriesNote', { count: res.parsedEntries }));
       window.setTimeout(() => setSyncedDone(false), 1800);
     } finally {
       setSyncing(false);
@@ -153,8 +158,8 @@ export const TrayQuickPanel: React.FC = () => {
   const nodes = overview?.nodes ?? [];
   const anyEnabled = seats.some(s => s.enabled);
   const lockedNicText = overview?.lockedNic
-    ? `${overview.lockedNic.name} (${overview.lockedNic.iPv4Address ? maskIp(overview.lockedNic.iPv4Address, privacyMode) : '在线'})`
-    : '自动扫描中';
+    ? `${overview.lockedNic.name} (${overview.lockedNic.iPv4Address ? maskIp(overview.lockedNic.iPv4Address, privacyMode) : t('common.topbar.online')})`
+    : t('common.tray.autoScanning');
   const tunnelBypassed = (overview?.excludedVirtualNics?.length ?? 0) > 0;
   const project = overview?.project;
   const pendingVerifyAccounts = (overview?.accountPool?.accounts ?? []).filter(
@@ -168,20 +173,20 @@ export const TrayQuickPanel: React.FC = () => {
       <div className="tray-header-row">
         <div className="tray-title-group">
           <span className={`tray-live-dot ${anyEnabled ? 'on' : 'idle'}`} />
-          <span className="tray-title-text">Agent Proxy Hub · 快捷面板</span>
+          <span className="tray-title-text">{t('common.tray.title')}</span>
         </div>
         <span className="tray-mode-badge">
-          {overview?.isolation.enableIpv6 ? '物理直出 · IPv6' : '物理直出'}
+          {overview?.isolation.enableIpv6 ? t('common.tray.badgeIpv6') : t('common.tray.badgeDirect')}
         </span>
       </div>
 
       {/* 物理网卡与防串状态行 */}
       <div className="tray-nic-row">
         <span className="tray-nic-left num">
-          锁定物理卡: <strong>{lockedNicText}</strong>
+          {t('common.tray.lockedNicLabel')} <strong>{lockedNicText}</strong>
         </span>
         <span className="tray-nic-right">
-          {tunnelBypassed ? 'Clash / 隧道已绕过' : '系统代理零改动'}
+          {tunnelBypassed ? t('common.tray.tunnelBypassed') : t('common.tray.zeroSystemProxy')}
         </span>
       </div>
 
@@ -193,10 +198,10 @@ export const TrayQuickPanel: React.FC = () => {
         >
           <span>
             {activeVerifyAccount
-              ? `⚠ 当前 Antigravity 账号 (${maskEmail(activeVerifyAccount.email, privacyMode)}) 需完成验证`
-              : `⚠ 检测到 ${pendingVerifyAccounts.length} 个 Antigravity 账号待验证`}
+              ? t('common.tray.activeVerifyAlert', { email: maskEmail(activeVerifyAccount.email, privacyMode) })
+              : t('common.tray.pendingVerifyAlert', { count: pendingVerifyAccounts.length })}
           </span>
-          <span className="tray-verify-alert-cta">去处理 →</span>
+          <span className="tray-verify-alert-cta">{t('common.tray.goHandle')}</span>
         </button>
       )}
 
@@ -205,30 +210,30 @@ export const TrayQuickPanel: React.FC = () => {
         {seats
           .filter(s => {
             if (s.isHidden) return false;
-            const tk = overview?.seatTakeovers?.find(t => t.seatId === s.id);
+            const tk = overview?.seatTakeovers?.find(item => item.seatId === s.id);
             return ['claude', 'chatgpt', 'agy', 'antigravity', 'cursor'].includes(s.id) || s.enabled || s.isPinned || tk?.isTakenOver;
           })
           .map(seat => {
           const bound = nodes.find(n => n.id === seat.boundNodeId);
-          const snap = overview?.trafficSnapshots.find(t => t.seatId === seat.id);
-          const takeover = overview?.seatTakeovers?.find(t => t.seatId === seat.id);
+          const snap = overview?.trafficSnapshots.find(item => item.seatId === seat.id);
+          const takeover = overview?.seatTakeovers?.find(item => item.seatId === seat.id);
           const totalBytes = (snap?.bytesTx ?? 0) + (snap?.bytesRx ?? 0);
           const totalRate = (snap?.bytesTxPerSec ?? 0) + (snap?.bytesRxPerSec ?? 0);
 
           let subLine: string;
           if (!bound || bound.protocol === 'DIRECT_PHYSICAL') {
-            subLine = `127.0.0.1:${seat.localPort} · 物理网卡直出`;
+            subLine = t('common.tray.directExitSub', { port: seat.localPort });
           } else {
             const parts: string[] = [
               bound.exitIp !== '—' ? maskIp(bound.exitIp, privacyMode) : maskEndpoint(bound.host, bound.port, privacyMode),
-              bound.group || bound.protocol
+              bound.group ? translateNodeName(bound.group) : bound.protocol
             ];
             if (bound.latencyMs) parts.push(`${bound.latencyMs}ms`);
             subLine = parts.join(' · ');
           }
 
           if (totalRate > 0 && snap) {
-            subLine += ` · 实时 ↑${formatRate(snap.bytesTxPerSec ?? 0)} ↓${formatRate(snap.bytesRxPerSec ?? 0)}`;
+            subLine += ` · ${t('common.tray.livePrefix')} ↑${formatRate(snap.bytesTxPerSec ?? 0)} ↓${formatRate(snap.bytesRxPerSec ?? 0)}`;
           } else if (totalBytes > 0 && snap) {
             subLine += ` · ↑${formatBytes(snap.bytesTx)} ↓${formatBytes(snap.bytesRx)}`;
           }
@@ -241,23 +246,23 @@ export const TrayQuickPanel: React.FC = () => {
             <div key={seat.id} className={`tray-seat-item ${seat.enabled ? 'is-on' : ''}`}>
               <div className="tray-seat-meta">
                 <div className="tray-seat-title-line">
-                  <span className="tray-seat-name">{TRAY_SEAT_TITLES[seat.id] ?? seat.name}</span>
+                  <span className="tray-seat-name">{traySeatTitles[seat.id] ?? seat.name}</span>
                   {takeover?.supportsConfigTakeover && (
                     <button
                       type="button"
                       className={`tray-takeover-chip ${takeover.isTakenOver ? 'taken' : ''}`}
                       disabled={busySeatId === seat.id}
-                      title={takeover.statusHint}
+                      title={translateBackend(takeover.statusHint)}
                       onClick={() => handleQuickTakeover(seat)}
                     >
-                      {takeover.isTakenOver ? '已接管' : '接管'}
+                      {takeover.isTakenOver ? t('common.tray.takenOver') : t('common.tray.takeover')}
                     </button>
                   )}
                 </div>
                 <div className="tray-seat-sub num">{subLine}</div>
               </div>
 
-              <label className="tray-green-switch" title={`启停 ${seat.name} (:${seat.localPort})`}>
+              <label className="tray-green-switch" title={t('common.tray.toggleSeatTitle', { name: seat.name, port: seat.localPort })}>
                 <input
                   type="checkbox"
                   checked={seat.enabled}
@@ -279,7 +284,7 @@ export const TrayQuickPanel: React.FC = () => {
           onClick={handleCopyEnv}
         >
           {copiedEnv && <CheckTinyIcon size={12} />}
-          <span>{copiedEnv ? '已复制代理变量' : '复制终端代理变量'}</span>
+          <span>{copiedEnv ? t('common.tray.copiedEnvBtn') : t('common.tray.copyEnvBtn')}</span>
         </button>
 
         <button
@@ -287,7 +292,7 @@ export const TrayQuickPanel: React.FC = () => {
           className="tray-btn-console"
           onClick={() => sendWindowCommand({ type: 'tray:openMain' })}
         >
-          控制台
+          {t('common.tray.consoleBtn')}
         </button>
 
         <button
@@ -295,7 +300,7 @@ export const TrayQuickPanel: React.FC = () => {
           className="tray-btn-dark"
           onClick={() => sendWindowCommand({ type: 'tray:hide' })}
         >
-          收起
+          {t('common.actions.hide')}
         </button>
       </div>
 
@@ -309,13 +314,17 @@ export const TrayQuickPanel: React.FC = () => {
             onClick={handleSyncStats}
           >
             {syncing ? <RefreshSpinIcon size={11} spinning /> : null}
-            <span>{syncedDone ? '已同步统计' : (syncing ? '同步中...' : '同步 AI 用量')}</span>
+            <span>
+              {syncedDone
+                ? t('common.tray.syncedStatsBtn')
+                : (syncing ? t('common.tray.syncingBtn') : t('common.tray.syncUsageBtn'))}
+            </span>
           </button>
           <span className="tray-footer-sep">·</span>
           <button
             type="button"
             className="tray-link-btn version-btn"
-            title={`查看 GitHub 仓库 (v${project?.version ?? '2.1.0'})`}
+            title={t('common.tray.viewRepoTitle', { version: project?.version ?? '2.1.0' })}
             onClick={() => {
               sendWindowCommand({
                 type: 'window:openUrl',
@@ -333,7 +342,7 @@ export const TrayQuickPanel: React.FC = () => {
             className="tray-link-btn"
             onClick={() => sendWindowCommand({ type: 'tray:toggleMini' })}
           >
-            <span>悬浮监控窗</span>
+            <span>{t('common.tray.miniFloatBtn')}</span>
           </button>
         </div>
 
@@ -342,7 +351,7 @@ export const TrayQuickPanel: React.FC = () => {
           className="tray-link-btn danger"
           onClick={() => sendWindowCommand({ type: 'tray:exitApp' })}
         >
-          彻底退出
+          {t('common.tray.exitBtn')}
         </button>
       </div>
 

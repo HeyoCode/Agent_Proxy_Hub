@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BatchParseResult,
   ProxyNode,
@@ -11,6 +11,7 @@ import {
 import { CustomSelect } from '../components/CustomSelect';
 import { PlusIcon, RefreshSpinIcon, UploadBatchIcon } from '../components/Icons';
 import { SegmentedTabs } from '../components/SegmentedTabs';
+import { useI18n } from '../i18n';
 import { maskEndpoint, maskGeneric, maskIp } from '../privacy';
 
 interface Props {
@@ -30,37 +31,10 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
-const PROTOCOL_OPTIONS = [
-  { value: 'SOCKS5', label: 'SOCKS5 / SOCKS5h', sublabel: 'L1 原生 · 远端解析 · 静态住宅推荐' },
-  { value: 'HTTPS', label: 'HTTPS (TLS)', sublabel: 'L1 原生 · TLS 加密 · 支持自定义 SNI' },
-  { value: 'TROJAN', label: 'Trojan (TLS 1.3)', sublabel: 'L1 原生 · 强抗干扰加密隧道' },
-  { value: 'SHADOWSOCKS', label: 'Shadowsocks AEAD', sublabel: 'L1 原生 · AES-GCM / ChaCha20' },
-  { value: 'HTTP', label: 'HTTP CONNECT', sublabel: 'L1 原生 · 标准 HTTPS 隧道握手' },
-  { value: 'SOCKS4', label: 'SOCKS4a', sublabel: 'L1 原生 · 轻量兼容协议' },
-  { value: 'VLESS', label: 'VLESS (Reality / TLS)', sublabel: 'L2 sing-box · 现代抗封锁协议' },
-  { value: 'HYSTERIA2', label: 'Hysteria2 (QUIC)', sublabel: 'L2 sing-box · 高丢包弱网高速加速' },
-  { value: 'TUIC', label: 'TUIC v5 (QUIC)', sublabel: 'L2 sing-box · 0-RTT UDP 多路复用' },
-  { value: 'WIREGUARD', label: 'WireGuard (VPN)', sublabel: 'L2 sing-box · 静态住宅 / 家宽直连' }
-];
-
-const L1_DEFAULT_PROTOCOL_OPTIONS = PROTOCOL_OPTIONS.slice(0, 6);
-
 const SS_METHOD_OPTIONS = [
   { value: 'aes-256-gcm', label: 'aes-256-gcm' },
   { value: 'chacha20-ietf-poly1305', label: 'chacha20-ietf-poly1305' },
   { value: 'aes-128-gcm', label: 'aes-128-gcm' }
-];
-
-const VLESS_SECURITY_OPTIONS = [
-  { value: 'reality', label: 'Reality (XTLS)' },
-  { value: 'tls', label: 'TLS' },
-  { value: 'none', label: '无加密 (none)' }
-];
-
-const TUIC_CC_OPTIONS = [
-  { value: 'bbr', label: 'BBR（推荐）' },
-  { value: 'cubic', label: 'CUBIC' },
-  { value: 'new_reno', label: 'NewReno' }
 ];
 
 export const NodesView: React.FC<Props> = ({
@@ -79,6 +53,51 @@ export const NodesView: React.FC<Props> = ({
   onReload,
   onToast
 }) => {
+  const {
+    t,
+    tp,
+    formatDate,
+    formatTime,
+    translateNodeName,
+    translatePurityGrade,
+    translatePurityBadge,
+    translateBackend
+  } = useI18n();
+
+  const protocolOptions = useMemo(() => [
+    { value: 'SOCKS5', label: 'SOCKS5 / SOCKS5h', sublabel: t('nodes.protocols.SOCKS5') },
+    { value: 'HTTPS', label: 'HTTPS (TLS)', sublabel: t('nodes.protocols.HTTPS') },
+    { value: 'TROJAN', label: 'Trojan (TLS 1.3)', sublabel: t('nodes.protocols.TROJAN') },
+    { value: 'SHADOWSOCKS', label: 'Shadowsocks AEAD', sublabel: t('nodes.protocols.SHADOWSOCKS') },
+    { value: 'HTTP', label: 'HTTP CONNECT', sublabel: t('nodes.protocols.HTTP') },
+    { value: 'SOCKS4', label: 'SOCKS4a', sublabel: t('nodes.protocols.SOCKS4') },
+    { value: 'VLESS', label: 'VLESS (Reality / TLS)', sublabel: t('nodes.protocols.VLESS') },
+    { value: 'HYSTERIA2', label: 'Hysteria2 (QUIC)', sublabel: t('nodes.protocols.HYSTERIA2') },
+    { value: 'TUIC', label: 'TUIC v5 (QUIC)', sublabel: t('nodes.protocols.TUIC') },
+    { value: 'WIREGUARD', label: 'WireGuard (VPN)', sublabel: t('nodes.protocols.WIREGUARD') }
+  ], [t]);
+
+  const l1DefaultProtocolOptions = useMemo(() => protocolOptions.slice(0, 6), [protocolOptions]);
+
+  const vlessSecurityOptions = useMemo(() => [
+    { value: 'reality', label: 'Reality (XTLS)' },
+    { value: 'tls', label: 'TLS' },
+    { value: 'none', label: t('nodes.manual.vlessSecurityNone') }
+  ], [t]);
+
+  const tuicCcOptions = useMemo(() => [
+    { value: 'bbr', label: t('nodes.manual.tuicCcBbr') },
+    { value: 'cubic', label: 'CUBIC' },
+    { value: 'new_reno', label: 'NewReno' }
+  ], [t]);
+
+  const defaultManualGroup = t('nodes.defaults.manualGroup');
+  const defaultBatchGroup = t('nodes.defaults.batchGroup');
+  const defaultSampleText = t('nodes.batch.sampleText');
+  const prevDefaultManualGroupRef = useRef(defaultManualGroup);
+  const prevDefaultBatchGroupRef = useRef(defaultBatchGroup);
+  const prevDefaultSampleTextRef = useRef(defaultSampleText);
+
   const [filter, setFilter] = useState<'all' | 'NATIVE' | 'SIDECAR'>('all');
   const [showInfoEntries, setShowInfoEntries] = useState(false);
   const [testingAll, setTestingAll] = useState(false);
@@ -105,7 +124,7 @@ export const NodesView: React.FC<Props> = ({
   // 手动添加表单（L1 + L2 全协议）
   const [mProto, setMProto] = useState<ProxyProtocol>('SOCKS5');
   const [mName, setMName] = useState('');
-  const [mGroup, setMGroup] = useState('AI 静态住宅池');
+  const [mGroup, setMGroup] = useState(defaultManualGroup);
   const [mHost, setMHost] = useState('');
   const [mPort, setMPort] = useState('1080');
   const [mUser, setMUser] = useState('');
@@ -146,12 +165,72 @@ export const NodesView: React.FC<Props> = ({
   const [fetchingSub, setFetchingSub] = useState(false);
   const [refreshingSavedSub, setRefreshingSavedSub] = useState(false);
   const [previewSearch, setPreviewSearch] = useState('');
-  const [batchText, setBatchText] = useState(
-    'socks5://user:pass@38.154.227.14:1080#US-静态住宅\ntrojan://your-pass@jp.example.com:443?sni=jp.example.com#JP-Trojan原生\nss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@us.example.com:8388#US-SS原生\nvless://uuid@edge.example.com:443?security=reality&sni=www.microsoft.com&pbk=pubkey&sid=01&fp=chrome#Reality-singbox\nhy2://your-pass@hk.example.com:443?sni=hk.example.com#Hy2-singbox'
-  );
+  const [batchText, setBatchText] = useState(defaultSampleText);
   const [batchProto, setBatchProto] = useState<ProxyProtocol>('SOCKS5');
-  const [batchGroup, setBatchGroup] = useState(() => savedSub?.group || '批量导入池');
+  const [batchGroup, setBatchGroup] = useState(() => savedSub?.group || defaultBatchGroup);
   const [preview, setPreview] = useState<BatchParseResult | null>(null);
+
+  // 语言切换时，仅同步尚未被用户手动编辑过的默认值
+  useEffect(() => {
+    if (mGroup === prevDefaultManualGroupRef.current) {
+      setMGroup(defaultManualGroup);
+    }
+    prevDefaultManualGroupRef.current = defaultManualGroup;
+  }, [defaultManualGroup, mGroup]);
+
+  useEffect(() => {
+    if (batchGroup === prevDefaultBatchGroupRef.current) {
+      setBatchGroup(defaultBatchGroup);
+    }
+    prevDefaultBatchGroupRef.current = defaultBatchGroup;
+  }, [defaultBatchGroup, batchGroup]);
+
+  useEffect(() => {
+    if (batchText === prevDefaultSampleTextRef.current) {
+      setBatchText(defaultSampleText);
+    }
+    prevDefaultSampleTextRef.current = defaultSampleText;
+  }, [defaultSampleText, batchText]);
+
+  function translatePurityLabel(
+    grade?: string | null,
+    rawLabel?: string | null,
+    confidence?: 'high' | 'medium' | 'low'
+  ): string {
+    const g = (grade ?? '').toUpperCase();
+    if (g === 'S') return t('nodes.purity.grades.S');
+    if (g === 'A') return t('nodes.purity.grades.A');
+    if (g === 'B') return confidence === 'low' ? t('nodes.purity.grades.BLow') : t('nodes.purity.grades.B');
+    if (g === 'C') return t('nodes.purity.grades.C');
+    const badge = translatePurityBadge(rawLabel);
+    return badge || translatePurityGrade(grade);
+  }
+
+  function translateDimLabel(key: string, rawLabel: string): string {
+    switch (key) {
+      case 'asn': return t('nodes.purity.dimensions.asn');
+      case 'reputation': return t('nodes.purity.dimensions.reputation');
+      case 'ptr': return t('nodes.purity.dimensions.ptr');
+      case 'ai_probe': return t('nodes.purity.dimensions.ai_probe');
+      case 'consistency': return t('nodes.purity.dimensions.consistency');
+      default: return translateBackend(rawLabel);
+    }
+  }
+
+  function translateIspSummary(raw: string): string {
+    const byNode = translateNodeName(raw);
+    return byNode !== raw ? byNode : translateBackend(raw);
+  }
+
+  function formatAsnType(rep: NonNullable<ProxyNode['purity']>): string {
+    if (rep.isDualIsp) return t('nodes.purity.asnDualIsp');
+    if (rep.asnType === 'hosting') return t('nodes.purity.asnHosting');
+    if (rep.asnType === 'isp') return t('nodes.purity.asnIsp');
+    if (rep.asnType === 'business') return t('nodes.purity.asnBusiness');
+    if (rep.asnType === 'education') return t('nodes.purity.asnEducation');
+    if (rep.asnType === 'unknown') return t('nodes.purity.asnUnknown');
+    return translateBackend(rep.asnType);
+  }
 
   useEffect(() => {
     if (!showBatch) return;
@@ -178,7 +257,8 @@ export const NodesView: React.FC<Props> = ({
       const res = await api.previewBatch(trimmed, mProto, mGroup);
       const first = res.items.find(it => it.node)?.node;
       if (!first) {
-        onToast(res.items[0]?.errorReason || '无法识别该节点链接格式');
+        const rawErr = res.items[0]?.errorReason;
+        onToast(rawErr ? translateBackend(rawErr) : t('nodes.toast.uriUnrecognized'));
         return;
       }
       setMProto(first.protocol);
@@ -207,9 +287,9 @@ export const NodesView: React.FC<Props> = ({
         setMWgAddr(ex.address || '10.0.0.2/32');
         setMWgMtu(ex.mtu || '1280');
       }
-      onToast(`已自动解析 ${first.protocol} 节点并回填表单`);
+      onToast(t('nodes.toast.uriParsed', { protocol: first.protocol }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '解析链接失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.uriParseFailed'));
     }
   }
 
@@ -255,14 +335,14 @@ export const NodesView: React.FC<Props> = ({
     setMQuickUri('');
     onCloseModals();
     await onReload();
-    onToast(`已添加 ${mProto} 独立线路到线路池`);
+    onToast(t('nodes.toast.manualAdded', { protocol: mProto }));
   }
 
   async function handleFetchSubscription() {
     if (!subUrl.trim() || fetchingSub) return;
     setFetchingSub(true);
     try {
-      const targetGroup = batchGroup || '订阅导入池';
+      const targetGroup = batchGroup || t('nodes.defaults.subscriptionGroup');
       const res = await api.fetchSubscription(subUrl.trim(), targetGroup, subProxy);
       setBatchText(res.rawText);
       setPreview(res.preview);
@@ -273,9 +353,16 @@ export const NodesView: React.FC<Props> = ({
       try {
         window.localStorage.setItem('aph_saved_sub_meta', JSON.stringify(nextSaved));
       } catch { }
-      onToast(`订阅拉取成功（${res.detectedFormat} · ${res.suggestedTitle || ''}）：识别 ${res.preview.validCount} 条新节点，重复 ${res.preview.duplicateCount} 条`);
+      const meta = res.suggestedTitle
+        ? `${res.detectedFormat} · ${res.suggestedTitle}`
+        : res.detectedFormat;
+      onToast(t('nodes.toast.subFetched', {
+        meta,
+        valid: res.preview.validCount,
+        duplicate: res.preview.duplicateCount
+      }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '拉取订阅失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.subFetchFailed'));
     } finally {
       setFetchingSub(false);
     }
@@ -288,9 +375,14 @@ export const NodesView: React.FC<Props> = ({
       const res = await api.refreshSubscription(sub.id);
       await onReload();
       const d = res.diff;
-      onToast(`订阅「${sub.name}」同步完成：新增 ${d.addedCount}，更新 ${d.updatedCount}，防漂移快照锁定 ${d.driftCount}`);
+      onToast(t('nodes.toast.subRefreshed', {
+        name: translateNodeName(sub.name),
+        added: d.addedCount,
+        updated: d.updatedCount,
+        drift: d.driftCount
+      }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '刷新订阅失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.subRefreshFailed'));
     } finally {
       setRefreshingSubId(null);
     }
@@ -299,16 +391,16 @@ export const NodesView: React.FC<Props> = ({
   async function handleDeleteBackendSub(sub: SubscriptionSourceDto) {
     await api.deleteSubscription(sub.id, false);
     await onReload();
-    onToast(`已移除订阅源「${sub.name}」（已导入或锁定的节点仍安全保留）`);
+    onToast(t('nodes.toast.subRemoved', { name: translateNodeName(sub.name) }));
   }
 
   async function handleApproveInsecure(node: ProxyNode) {
     try {
       await api.approveNodeInsecure(node.id);
       await onReload();
-      onToast(`已批准节点「${node.name}」跳过 TLS 证书校验`);
+      onToast(t('nodes.toast.insecureApproved', { name: translateNodeName(node.name) }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '批准节点失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.insecureApproveFailed'));
     }
   }
 
@@ -316,16 +408,20 @@ export const NodesView: React.FC<Props> = ({
     if (!savedSub?.url || refreshingSavedSub) return;
     setRefreshingSavedSub(true);
     try {
-      const fetched = await api.fetchSubscription(savedSub.url, savedSub.group || '订阅导入池', savedSub.proxy);
+      const targetGroup = savedSub.group || t('nodes.defaults.subscriptionGroup');
+      const fetched = await api.fetchSubscription(savedSub.url, targetGroup, savedSub.proxy);
       if (fetched.preview.validCount === 0) {
-        onToast(`订阅已是最新（共核对 ${fetched.preview.duplicateCount} 条已有节点，无新增）`);
+        onToast(t('nodes.toast.savedSubUpToDate', { count: fetched.preview.duplicateCount }));
         return;
       }
-      const imported = await api.importBatch(fetched.rawText, 'SOCKS5', savedSub.group || '订阅导入池');
+      const imported = await api.importBatch(fetched.rawText, 'SOCKS5', targetGroup);
       await onReload();
-      onToast(`订阅刷新完成：新增 ${imported.addedCount} 条新节点，跳过重复 ${imported.duplicateCount} 条`);
+      onToast(t('nodes.toast.savedSubRefreshed', {
+        added: imported.addedCount,
+        duplicate: imported.duplicateCount
+      }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '刷新订阅失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.subRefreshFailed'));
     } finally {
       setRefreshingSavedSub(false);
     }
@@ -336,18 +432,18 @@ export const NodesView: React.FC<Props> = ({
     try {
       return new URL(savedSub.url).host;
     } catch {
-      return '已保存订阅';
+      return t('nodes.toolbar.savedSubFallback');
     }
   })();
 
   function formatCompactCred(node: ProxyNode): string {
     if (node.protocol === 'SHADOWSOCKS') return node.method ?? 'AEAD';
     if (node.protocol === 'TROJAN') return node.sni ? `SNI ${node.sni}` : 'TLS 1.3';
-    if (node.protocol === 'WIREGUARD') return 'WireGuard 密钥';
+    if (node.protocol === 'WIREGUARD') return t('nodes.cred.wireguardKey');
     if (node.username) {
       return node.username.length > 14 ? `${node.username.slice(0, 8)}…` : node.username;
     }
-    return node.hasCredential || node.password ? '密钥加密保存' : '无认证';
+    return node.hasCredential || node.password ? t('nodes.cred.encrypted') : t('nodes.cred.none');
   }
 
   const previewItems = (preview?.items ?? []).filter(it => {
@@ -374,23 +470,31 @@ export const NodesView: React.FC<Props> = ({
         const res = await api.upsertSubscription({
           name: subName.trim() || undefined,
           url: subUrl.trim(),
-          group: batchGroup || '订阅导入池',
+          group: batchGroup || t('nodes.defaults.subscriptionGroup'),
           proxyUrl: subProxy.trim() || undefined,
           autoRefreshHours: subAutoHours
         });
         onCloseModals();
         await onReload();
         const d = res.diff;
-        onToast(`已托管订阅「${res.subscription.name}」：新增 ${d.addedCount} 条，当前池内 ${d.totalInSubscription} 条`);
+        onToast(t('nodes.toast.subManaged', {
+          name: translateNodeName(res.subscription.name),
+          added: d.addedCount,
+          total: d.totalInSubscription
+        }));
         return;
       }
 
       const res = await api.importBatch(batchText, batchProto, batchGroup);
       onCloseModals();
       await onReload();
-      onToast(`导入完成：新增 ${res.addedCount} 条，重复跳过 ${res.duplicateCount} 条，异常 ${res.errorCount} 条`);
+      onToast(t('nodes.toast.batchImported', {
+        added: res.addedCount,
+        duplicate: res.duplicateCount,
+        errors: res.errorCount
+      }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '批量导入失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.batchImportFailed'));
     } finally {
       setImportingBatch(false);
     }
@@ -405,21 +509,25 @@ export const NodesView: React.FC<Props> = ({
         delete next[id];
         return next;
       });
-      onToast('已取消单节点验真');
+      onToast(t('nodes.toast.verifyOneCancelled'));
       return;
     }
 
     const ctrl = new AbortController();
     singleVerifyAbortsRef.current[id] = ctrl;
     setVerifyingIds(prev => ({ ...prev, [id]: true }));
-    onToast('正在直绑物理网卡测试出口与 AI 连通性...');
+    onToast(t('nodes.toast.verifyingOne'));
     try {
       const res = await api.verifyNode(id, ctrl.signal);
       await onReload();
-      onToast(res.status === 'online' ? `节点在线：${maskIp(res.exitIp, privacyMode)} (${res.latencyMs ?? 1} ms)` : `节点不可达：${res.ispSummary}`);
+      onToast(
+        res.status === 'online'
+          ? t('nodes.toast.verifyOneOnline', { ip: maskIp(res.exitIp, privacyMode), ms: res.latencyMs ?? 1 })
+          : t('nodes.toast.verifyOneOffline', { reason: translateIspSummary(res.ispSummary) })
+      );
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        onToast(err instanceof Error ? err.message : '验真失败');
+        onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.verifyFailed'));
         void onReload();
       }
     } finally {
@@ -437,7 +545,7 @@ export const NodesView: React.FC<Props> = ({
       verifyAbortRef.current?.abort();
       verifyAbortRef.current = null;
       setTestingAll(false);
-      onToast('已取消全量节点验真');
+      onToast(t('nodes.toast.verifyAllCancelled'));
       return;
     }
 
@@ -447,10 +555,10 @@ export const NodesView: React.FC<Props> = ({
     try {
       await api.verifyAllNodes(ctrl.signal);
       await onReload();
-      onToast('已完成全量线路物理直连验真');
+      onToast(t('nodes.toast.verifyAllDone'));
     } catch (err) {
       if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        onToast(err instanceof Error ? err.message : '全量验真中断');
+        onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.verifyAllInterrupted'));
       }
     } finally {
       verifyAbortRef.current = null;
@@ -461,7 +569,7 @@ export const NodesView: React.FC<Props> = ({
   async function handleDelete(id: string) {
     await api.deleteNode(id);
     await onReload();
-    onToast('已移除线路');
+    onToast(t('nodes.toast.nodeRemoved'));
   }
 
   async function handleCheckNodePurity(node: ProxyNode, force = false) {
@@ -472,12 +580,17 @@ export const NodesView: React.FC<Props> = ({
       await onReload();
       if (updated.purity) {
         setPurityModalNode(updated);
-        onToast(`「${updated.name}」纯净度：${updated.purity.score} 分 (${updated.purity.grade} · ${updated.purity.gradeLabel})`);
+        onToast(t('nodes.toast.purityResult', {
+          name: translateNodeName(updated.name),
+          score: updated.purity.score,
+          grade: updated.purity.grade,
+          label: translatePurityLabel(updated.purity.grade, updated.purity.gradeLabel, updated.purity.confidence)
+        }));
       } else {
-        onToast(`未能获取「${updated.name}」的真实公网出口 IP（节点离线或出口探测超时），请先确保验真在线`);
+        onToast(t('nodes.toast.purityNoExitIp', { name: translateNodeName(updated.name) }));
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '纯净度体检失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.purityCheckFailed'));
     } finally {
       setPurityCheckingId(null);
     }
@@ -490,14 +603,16 @@ export const NodesView: React.FC<Props> = ({
       const res = await api.checkAllNodesPurity(false);
       await onReload();
       const extra: string[] = [];
-      if ((res.skippedOffline ?? 0) > 0) extra.push(`${res.skippedOffline} 条离线/超时需先在线`);
-      if ((res.skippedNoExitIp ?? 0) > 0) extra.push(`${res.skippedNoExitIp} 条未探测到公网 IP`);
-      const suffix = extra.length > 0 ? `（跳过：${extra.join('，')}）` : '';
+      if ((res.skippedOffline ?? 0) > 0) extra.push(tp('nodes.toast.puritySkippedOffline', res.skippedOffline!));
+      if ((res.skippedNoExitIp ?? 0) > 0) extra.push(tp('nodes.toast.puritySkippedNoIp', res.skippedNoExitIp!));
+      const suffix = extra.length > 0
+        ? t('nodes.toast.puritySkippedSuffix', { details: extra.join(t('nodes.common.listSeparator')) })
+        : '';
       onToast(res.analyzed > 0
-        ? `纯净度体检完成：更新 ${res.analyzed}/${res.totalCandidates} 条评分${suffix}`
-        : `可检在线节点均已在 24h 缓存有效期内${suffix}`);
+        ? t('nodes.toast.purityAllDone', { analyzed: res.analyzed, total: res.totalCandidates, suffix })
+        : t('nodes.toast.purityAllCached', { suffix }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '批量纯净度体检失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.purityAllFailed'));
     } finally {
       setCheckingPurityAll(false);
     }
@@ -511,15 +626,15 @@ export const NodesView: React.FC<Props> = ({
             value={filter}
             onChange={setFilter}
             items={[
-              { value: 'all', label: '全部线路', count: visibleNodes.length },
+              { value: 'all', label: t('nodes.filter.all'), count: visibleNodes.length },
               {
                 value: 'NATIVE',
-                label: 'L1 原生引擎',
+                label: t('nodes.filter.native'),
                 count: visibleNodes.filter(n => !(n.requiresSidecarEngine || ['VLESS', 'HYSTERIA2', 'TUIC', 'WIREGUARD'].includes(n.protocol))).length
               },
               {
                 value: 'SIDECAR',
-                label: 'L2 sing-box',
+                label: t('nodes.filter.sidecar'),
                 count: visibleNodes.filter(n => n.requiresSidecarEngine || ['VLESS', 'HYSTERIA2', 'TUIC', 'WIREGUARD'].includes(n.protocol)).length
               }
             ]}
@@ -535,7 +650,7 @@ export const NodesView: React.FC<Props> = ({
                   border: autoHealthCheckEnabled ? '1px solid rgba(16, 185, 129, 0.28)' : '1px solid transparent',
                   color: autoHealthCheckEnabled ? 'var(--accent-emerald-text)' : 'var(--text-muted)'
                 }}
-                title="在不影响正常使用的前提下，每 5 分钟后台低并发自动测试主要与过期线路"
+                title={t('nodes.toolbar.autoCheckTitle', { minutes: autoHealthCheckMinutes })}
                 onClick={async () => {
                   setTogglingPatrol(true);
                   try {
@@ -546,42 +661,46 @@ export const NodesView: React.FC<Props> = ({
                 }}
               >
                 <span className={`live-sync-dot ${autoHealthCheckEnabled ? 'on' : ''}`} />
-                <span>{autoHealthCheckEnabled ? `每 ${autoHealthCheckMinutes}m 自动验真` : '自动验真已关'}</span>
+                <span>
+                  {autoHealthCheckEnabled
+                    ? t('nodes.toolbar.autoCheckOn', { minutes: autoHealthCheckMinutes })
+                    : t('nodes.toolbar.autoCheckOff')}
+                </span>
               </button>
             )}
             {savedSub?.url && subscriptions.length === 0 && (
               <button
                 type="button"
                 className="btn-pill btn-soft btn-sm"
-                title={`一键拉取并增量导入来自 ${savedSubHostHint} 的最新节点`}
+                title={t('nodes.toolbar.refreshSavedSubTitle', { host: savedSubHostHint })}
                 onClick={handleQuickRefreshSavedSub}
                 disabled={refreshingSavedSub}
               >
                 <RefreshSpinIcon size={13} spinning={refreshingSavedSub} />
-                <span>{refreshingSavedSub ? '同步中' : '刷新订阅'}</span>
+                <span>{refreshingSavedSub ? t('nodes.toolbar.syncing') : t('nodes.toolbar.refreshSub')}</span>
               </button>
             )}
             <button
               type="button"
               className="btn-pill btn-soft btn-sm"
               disabled={checkingPurityAll}
-              title="按 ASN、欺诈信誉、PTR、CF 盾牌与地理一致性五维评估线路纯净度（24h 缓存）"
+              title={t('nodes.toolbar.purityAllTitle')}
               onClick={handleCheckAllPurity}
             >
               <RefreshSpinIcon size={13} spinning={checkingPurityAll} />
-              <span>{checkingPurityAll ? '体检中...' : '纯净度体检'}</span>
+              <span>{checkingPurityAll ? t('nodes.toolbar.purityChecking') : t('nodes.toolbar.purityCheck')}</span>
             </button>
             <button type="button" className={`btn-pill btn-sm ${testingAll ? 'btn-coral' : 'btn-soft'}`} onClick={handleVerifyAll}>
               <RefreshSpinIcon size={13} spinning={testingAll} />
-              <span>{testingAll ? '取消验真' : '全量直连验真'}</span>
+              <span>{testingAll ? t('nodes.toolbar.cancelVerify') : t('nodes.toolbar.verifyAll')}</span>
             </button>
             <button type="button" className="btn-pill btn-soft btn-sm" onClick={onOpenManual}>
               <PlusIcon size={12} />
-              <span>手动添加</span>
+              <span>{t('nodes.toolbar.addManual')}</span>
             </button>
             <button type="button" className="btn-pill btn-indigo btn-sm" onClick={onOpenBatch}>
               <UploadBatchIcon size={13} />
-              <span>批量导入线路</span>
+              <span>{t('nodes.toolbar.batchImport')}</span>
             </button>
           </div>
         </div>
@@ -611,10 +730,24 @@ export const NodesView: React.FC<Props> = ({
               }))).map(pool => {
                 const subObj = pool.isManagedSubscription ? subscriptions.find(s => s.id === pool.id) : undefined;
                 const isBusy = refreshingSubId === pool.id;
-                const remText = pool.remainingBytes != null ? `剩余 ${formatBytes(pool.remainingBytes)}` : '流量正常';
+                const poolDisplayName = translateNodeName(pool.name);
+                const remText = pool.remainingBytes != null
+                  ? t('nodes.subStrip.remaining', { size: formatBytes(pool.remainingBytes) })
+                  : t('nodes.subStrip.trafficNormal');
                 const totalText = pool.totalBytes != null && pool.usedBytes != null
-                  ? `已用 ${formatBytes(pool.usedBytes)} / ${formatBytes(pool.totalBytes)}${pool.usedPercent != null ? ` (${pool.usedPercent}%)` : ''}`
-                  : (pool.isManagedSubscription ? '已托管订阅源' : '从提示项自动提取 · 已净化列表');
+                  ? (pool.usedPercent != null
+                    ? t('nodes.subStrip.usedWithPct', {
+                      used: formatBytes(pool.usedBytes),
+                      total: formatBytes(pool.totalBytes),
+                      percent: pool.usedPercent
+                    })
+                    : t('nodes.subStrip.used', {
+                      used: formatBytes(pool.usedBytes),
+                      total: formatBytes(pool.totalBytes)
+                    }))
+                  : (pool.isManagedSubscription
+                    ? t('nodes.subStrip.managedSource')
+                    : t('nodes.subStrip.extractedFromInfo'));
                 const barWidth = pool.remainingPercent != null
                   ? Math.max(4, pool.remainingPercent)
                   : (pool.remainingBytes != null ? 100 : 100);
@@ -623,17 +756,21 @@ export const NodesView: React.FC<Props> = ({
                   <div key={pool.id} className="sub-quota-card">
                     <div style={{ minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="cell-ellipsis" style={{ fontWeight: 700, fontSize: 12.5, maxWidth: 145 }} title={pool.name}>
-                          {pool.name}
+                        <span className="cell-ellipsis" style={{ fontWeight: 700, fontSize: 12.5, maxWidth: 145 }} title={poolDisplayName}>
+                          {poolDisplayName}
                         </span>
-                        <span className="pill-tag pill-tag--xs tag-indigo num">{pool.nodeCount} 节点</span>
+                        <span className="pill-tag pill-tag--xs tag-indigo num">{tp('nodes.subStrip.nodesCount', pool.nodeCount)}</span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, fontSize: 10.5, color: 'var(--text-muted)', flexWrap: 'wrap' }}>
                         {pool.autoRefreshHours > 0 && (
-                          <span className="pill-tag pill-tag--xs tag-emerald num">{pool.autoRefreshHours}h 自动</span>
+                          <span className="pill-tag pill-tag--xs tag-emerald num">
+                            {t('nodes.subStrip.autoHours', { hours: pool.autoRefreshHours })}
+                          </span>
                         )}
                         {pool.lastError && (
-                          <span className="pill-tag pill-tag--xs tag-coral" title={pool.lastError}>同步异常</span>
+                          <span className="pill-tag pill-tag--xs tag-coral" title={translateBackend(pool.lastError)}>
+                            {t('nodes.subStrip.syncError')}
+                          </span>
                         )}
                         {pool.infoEntryCount > 0 && (
                           <button
@@ -641,7 +778,9 @@ export const NodesView: React.FC<Props> = ({
                             className="btn-link-subtle"
                             onClick={() => setShowInfoEntries(v => !v)}
                           >
-                            {showInfoEntries ? `收起 ${pool.infoEntryCount} 条提示项` : `已收纳 ${pool.infoEntryCount} 条提示项 · 查看`}
+                            {showInfoEntries
+                              ? tp('nodes.subStrip.collapseInfoEntries', pool.infoEntryCount)
+                              : tp('nodes.subStrip.collapsedInfoEntries', pool.infoEntryCount)}
                           </button>
                         )}
                       </div>
@@ -662,12 +801,16 @@ export const NodesView: React.FC<Props> = ({
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                           {pool.expireAt && (
                             <span className={`pill-tag pill-tag--xs num ${pool.tone === 'critical' ? 'tag-coral' : (pool.tone === 'warn' ? 'tag-amber' : 'tag-neutral')}`}>
-                              {new Date(pool.expireAt).toLocaleDateString('zh-CN')} 到期
-                              {pool.remainingDays != null ? ` (剩 ${Math.max(0, pool.remainingDays)} 天)` : ''}
+                              {t('nodes.subStrip.expiresAt', { date: formatDate(pool.expireAt) })}
+                              {pool.remainingDays != null
+                                ? ` (${tp('nodes.subStrip.daysLeft', Math.max(0, pool.remainingDays))})`
+                                : ''}
                             </span>
                           )}
                           {pool.resetInDays != null && (
-                            <span className="pill-tag pill-tag--xs tag-neutral num">{pool.resetInDays} 天后重置</span>
+                            <span className="pill-tag pill-tag--xs tag-neutral num">
+                              {tp('nodes.subStrip.resetInDays', pool.resetInDays)}
+                            </span>
                           )}
                         </div>
                       </div>
@@ -686,12 +829,13 @@ export const NodesView: React.FC<Props> = ({
                             onClick={() => handleRefreshBackendSub(subObj)}
                           >
                             <RefreshSpinIcon size={11} spinning={isBusy} />
-                            <span>{isBusy ? '同步中' : '刷新'}</span>
+                            <span>{isBusy ? t('nodes.toolbar.syncing') : t('common.actions.refresh')}</span>
                           </button>
                           <button
                             type="button"
                             style={{ border: 'none', background: 'transparent', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 12, padding: '0 4px' }}
-                            title="移除该订阅源记录（保留节点）"
+                            title={t('nodes.subStrip.removeSubTitle')}
+                            aria-label={t('nodes.subStrip.removeSubTitle')}
                             onClick={() => handleDeleteBackendSub(subObj)}
                           >
                             ✕
@@ -705,9 +849,9 @@ export const NodesView: React.FC<Props> = ({
 
               {trafficPools.length === 0 && infoEntriesCount > 0 && (
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                  <span>已自动收纳 {infoEntriesCount} 条订阅提示伪节点，避免误测速。</span>
+                  <span>{tp('nodes.subStrip.autoCollapsedHint', infoEntriesCount)}</span>
                   <button type="button" className="btn-pill btn-soft btn-sm btn-tbl" onClick={() => setShowInfoEntries(v => !v)}>
-                    {showInfoEntries ? '隐藏提示项' : '在表中展开'}
+                    {showInfoEntries ? t('nodes.subStrip.hideInfoEntries') : t('nodes.subStrip.expandInfoEntries')}
                   </button>
                 </div>
               )}
@@ -721,19 +865,21 @@ export const NodesView: React.FC<Props> = ({
           <table className="clean-table clean-table--nodes">
             <thead>
               <tr>
-                <th>节点名称与分组</th>
-                <th>协议</th>
-                <th>代理入口地址</th>
-                <th>真实出口 / 说明</th>
-                <th>AI 可达性</th>
-                <th className="num-r">延迟</th>
-                <th className="num-r sticky-col-right">操作</th>
+                <th>{t('nodes.table.colNameGroup')}</th>
+                <th>{t('nodes.table.colProtocol')}</th>
+                <th>{t('nodes.table.colEndpoint')}</th>
+                <th>{t('nodes.table.colExit')}</th>
+                <th>{t('nodes.table.colReachability')}</th>
+                <th className="num-r">{t('nodes.table.colLatency')}</th>
+                <th className="num-r sticky-col-right">{t('nodes.table.colActions')}</th>
               </tr>
             </thead>
             <tbody>
               {filtered.map(n => {
+                const displayName = translateNodeName(n.name);
+                const displayGroup = translateNodeName(n.group);
                 const compactProto = n.protocol === 'DIRECT_PHYSICAL'
-                  ? '物理直出'
+                  ? t('nodes.table.directPhysicalShort')
                   : (n.protocol === 'SHADOWSOCKS'
                     ? 'SS'
                     : (n.protocol === 'HYSTERIA2'
@@ -743,24 +889,30 @@ export const NodesView: React.FC<Props> = ({
                   ? `${n.host}:${n.port}`
                   : maskEndpoint(n.host, n.port, privacyMode);
                 const endpointSubText = n.method
-                  ? `算法：${n.method}`
+                  ? t('nodes.table.subCipher', { method: n.method })
                   : (n.sni
-                    ? `SNI：${maskGeneric(n.sni, privacyMode)}`
-                    : (n.username ? `认证：${maskGeneric(n.username, privacyMode)}` : (n.hasCredential ? '凭据已 AES-GCM 加密' : '无认证')));
+                    ? t('nodes.table.subSni', { sni: maskGeneric(n.sni, privacyMode) })
+                    : (n.username
+                      ? t('nodes.table.subAuth', { user: maskGeneric(n.username, privacyMode) })
+                      : (n.hasCredential ? t('nodes.table.subEncrypted') : t('nodes.cred.none'))));
                 const maskedExitIp = maskIp(n.exitIp, privacyMode);
+                const purityLabel = n.purity
+                  ? translatePurityLabel(n.purity.grade, n.purity.gradeLabel, n.purity.confidence)
+                  : '';
+                const translatedIsp = translateIspSummary(n.ispSummary);
 
                 return (
                   <tr key={n.id}>
                     <td>
-                      <div className="cell-ellipsis" style={{ fontWeight: 600, maxWidth: 'clamp(156px, 15vw, 340px)' }} title={n.name}>
-                        {n.name}
+                      <div className="cell-ellipsis" style={{ fontWeight: 600, maxWidth: 'clamp(156px, 15vw, 340px)' }} title={displayName}>
+                        {displayName}
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 2 }}>
-                        <span className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 'clamp(148px, 14vw, 300px)' }} title={n.group}>
-                          {n.group}
+                        <span className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 'clamp(148px, 14vw, 300px)' }} title={displayGroup}>
+                          {displayGroup}
                         </span>
                         {n.allowInsecure && !n.insecureApproved && (
-                          <span className="pill-tag pill-tag--xs tag-amber">待批准证书</span>
+                          <span className="pill-tag pill-tag--xs tag-amber">{t('nodes.table.pendingCert')}</span>
                         )}
                       </div>
                     </td>
@@ -768,12 +920,12 @@ export const NodesView: React.FC<Props> = ({
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <span
                           className={`pill-tag pill-tag--xs ${n.requiresSidecarEngine ? 'tag-amber' : 'tag-indigo'} mono`}
-                          title={n.protocol === 'DIRECT_PHYSICAL' ? 'DIRECT_PHYSICAL · 本机物理网卡直出' : n.protocol}
+                          title={n.protocol === 'DIRECT_PHYSICAL' ? t('nodes.table.directPhysicalTitle') : n.protocol}
                         >
                           {compactProto}
                         </span>
                         {n.requiresSidecarEngine && (
-                          <span className="pill-tag pill-tag--xs tag-neutral" title="由 sing-box L2 扩展内核承载">L2</span>
+                          <span className="pill-tag pill-tag--xs tag-neutral" title={t('nodes.table.sidecarEngineTitle')}>L2</span>
                         )}
                       </div>
                     </td>
@@ -795,7 +947,11 @@ export const NodesView: React.FC<Props> = ({
                             <button
                               type="button"
                               className={`purity-pill-btn tone-${n.purity.tone} num`}
-                              title={`点击查看五维纯净度详情：${n.purity.score} 分 (${n.purity.grade} · ${n.purity.gradeLabel})`}
+                              title={t('nodes.table.purityPillTitle', {
+                                score: n.purity.score,
+                                grade: n.purity.grade,
+                                label: purityLabel
+                              })}
                               onClick={() => setPurityModalNode(n)}
                             >
                               {n.purity.grade} {n.purity.score}
@@ -805,25 +961,37 @@ export const NodesView: React.FC<Props> = ({
                               type="button"
                               className="purity-pill-btn tone-idle"
                               disabled={purityCheckingId === n.id}
-                              title={n.status === 'offline' ? '节点当前离线/超时，点击将重测连通性并执行纯净度体检' : '执行五维线路纯净度与风控体检'}
+                              title={n.status === 'offline' ? t('nodes.table.purityOfflineTitle') : t('nodes.table.purityCheckTitle')}
                               onClick={() => void handleCheckNodePurity(n, false)}
                             >
-                              {purityCheckingId === n.id ? '体检中' : (n.status === 'offline' ? '需在线' : '体检')}
+                              {purityCheckingId === n.id
+                                ? t('nodes.table.purityCheckingShort')
+                                : (n.status === 'offline' ? t('nodes.table.needOnline') : t('nodes.table.purityCheckShort'))}
                             </button>
                           )
                         )}
                       </div>
-                      <div className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-secondary)', maxWidth: 'clamp(162px, 16vw, 340px)' }} title={n.purity?.asnOrg ? `${n.purity.gradeLabel} · ${n.purity.asnOrg}` : n.ispSummary}>
-                        {n.purity ? `${n.purity.gradeLabel}${n.purity.isDualIsp ? ' · 双ISP' : ''}${n.purity.isBroadcastIp ? ' · 广播IP' : ''}` : n.ispSummary}
+                      <div className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-secondary)', maxWidth: 'clamp(162px, 16vw, 340px)' }} title={n.purity?.asnOrg ? `${purityLabel} · ${n.purity.asnOrg}` : translatedIsp}>
+                        {n.purity
+                          ? `${purityLabel}${n.purity.isDualIsp ? ` · ${t('nodes.purity.dualIspTag')}` : ''}${n.purity.isBroadcastIp ? ` · ${t('nodes.purity.broadcastIpTag')}` : ''}`
+                          : translatedIsp}
                       </div>
                     </td>
                     <td>
                       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', maxWidth: 'clamp(162px, 15vw, 320px)' }}>
-                        {n.aiReachability.map(tag => (
-                          <span key={tag} className={`pill-tag pill-tag--xs ${tag.includes('✕') || tag.includes('超时') ? 'tag-coral' : 'tag-neutral'}`}>
-                            {tag}
-                          </span>
-                        ))}
+                        {n.aiReachability.map(tag => {
+                          const displayTag = translatePurityBadge(tag);
+                          const isBad =
+                            tag.includes('✕') ||
+                            tag.includes('×') ||
+                            displayTag.includes(t('nodes.status.timeout')) ||
+                            /timeout|timed out|тайм-аут/i.test(displayTag);
+                          return (
+                            <span key={tag} className={`pill-tag pill-tag--xs ${isBad ? 'tag-coral' : 'tag-neutral'}`}>
+                              {displayTag}
+                            </span>
+                          );
+                        })}
                       </div>
                     </td>
                     <td
@@ -833,17 +1001,19 @@ export const NodesView: React.FC<Props> = ({
                         color: n.status === 'offline' ? 'var(--accent-coral-text)' : (n.latencyMs ? 'var(--accent-emerald-text)' : 'var(--text-muted)')
                       }}
                     >
-                      <div>{n.latencyMs ? `${n.latencyMs} ms` : (n.status === 'offline' ? '超时' : '待测')}</div>
+                      <div>{n.latencyMs ? `${n.latencyMs} ms` : (n.status === 'offline' ? t('nodes.status.timeout') : t('nodes.status.pending'))}</div>
                       {n.lastCheckedAt && (
                         <div style={{ fontSize: 10, fontWeight: 400, color: 'var(--text-muted)' }}>
-                          {new Date(n.lastCheckedAt).toLocaleTimeString('zh-CN', { hour12: false })}
+                          {formatTime(n.lastCheckedAt)}
                         </div>
                       )}
                     </td>
                     <td className="num-r nowrap sticky-col-right">
                       <div style={{ display: 'inline-flex', gap: 5 }}>
                         {n.allowInsecure && !n.insecureApproved && (
-                          <button type="button" className="btn-pill btn-indigo btn-sm btn-tbl" onClick={() => handleApproveInsecure(n)}>批准</button>
+                          <button type="button" className="btn-pill btn-indigo btn-sm btn-tbl" onClick={() => handleApproveInsecure(n)}>
+                            {t('nodes.table.approve')}
+                          </button>
                         )}
                         <button
                           type="button"
@@ -851,10 +1021,12 @@ export const NodesView: React.FC<Props> = ({
                           onClick={() => handleVerifyOne(n.id)}
                         >
                           {verifyingIds[n.id] ? <RefreshSpinIcon size={11} spinning /> : null}
-                          <span>{verifyingIds[n.id] ? '取消' : '验真'}</span>
+                          <span>{verifyingIds[n.id] ? t('common.actions.cancel') : t('nodes.table.verify')}</span>
                         </button>
                         {n.id !== 'direct-phy' && (
-                          <button type="button" className="btn-pill btn-soft btn-sm btn-tbl" onClick={() => handleDelete(n.id)}>删除</button>
+                          <button type="button" className="btn-pill btn-soft btn-sm btn-tbl" onClick={() => handleDelete(n.id)}>
+                            {t('common.actions.delete')}
+                          </button>
                         )}
                       </div>
                     </td>
@@ -870,32 +1042,41 @@ export const NodesView: React.FC<Props> = ({
       {purityModalNode && (() => {
         const curNode = nodes.find(x => x.id === purityModalNode.id) ?? purityModalNode;
         const rep = curNode.purity;
+        const modalGradeLabel = rep
+          ? translatePurityLabel(rep.grade, rep.gradeLabel, rep.confidence)
+          : '';
         return (
           <div className="modal-backdrop" onClick={() => setPurityModalNode(null)}>
             <div className="modal-surface" style={{ maxWidth: 560, width: '92vw' }} onClick={e => e.stopPropagation()}>
               <div style={{ padding: '16px 20px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span className="card-title-sm cell-ellipsis" style={{ maxWidth: 280 }}>{curNode.name}</span>
+                    <span className="card-title-sm cell-ellipsis" style={{ maxWidth: 280 }}>{translateNodeName(curNode.name)}</span>
                     {rep && (
                       <span className={`purity-pill-btn tone-${rep.tone} num`} style={{ cursor: 'default' }}>
-                        {rep.grade} 级 · {rep.score} 分 ({rep.gradeLabel})
+                        {t('nodes.purity.modalGradeBadge', {
+                          grade: rep.grade,
+                          score: rep.score,
+                          label: modalGradeLabel
+                        })}
                       </span>
                     )}
                   </div>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3 }}>
-                    出口 {maskIp(curNode.exitIp, privacyMode)}
+                    {t('nodes.purity.exitLabel')} {maskIp(curNode.exitIp, privacyMode)}
                     {rep?.asn ? ` · ${rep.asn}` : ''}
                     {rep?.asnOrg ? ` (${rep.asnOrg})` : ''}
                   </div>
                   {rep && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
                       <span className={`pill-tag pill-tag--xs ${rep.confidence === 'high' ? 'tag-emerald' : (rep.confidence === 'low' ? 'tag-amber' : 'tag-indigo')}`}>
-                        {rep.confidence === 'high' ? '高置信交叉验证' : (rep.confidence === 'low' ? '低置信（情报受限）' : '中等置信度')}
+                        {rep.confidence === 'high'
+                          ? t('nodes.purity.confidenceHigh')
+                          : (rep.confidence === 'low' ? t('nodes.purity.confidenceLow') : t('nodes.purity.confidenceMedium'))}
                       </span>
                       {(rep.dataSources?.length ?? 0) > 0 && (
                         <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                          情报源：{rep.dataSources!.join(' + ')}
+                          {t('nodes.purity.dataSources', { sources: rep.dataSources!.join(' + ') })}
                         </span>
                       )}
                     </div>
@@ -908,9 +1089,11 @@ export const NodesView: React.FC<Props> = ({
                     disabled={purityCheckingId === curNode.id}
                     onClick={() => void handleCheckNodePurity(curNode, true)}
                   >
-                    {purityCheckingId === curNode.id ? '体检中...' : '重新体检'}
+                    {purityCheckingId === curNode.id ? t('nodes.toolbar.purityChecking') : t('nodes.purity.recheck')}
                   </button>
-                  <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setPurityModalNode(null)}>关闭</button>
+                  <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setPurityModalNode(null)}>
+                    {t('common.actions.close')}
+                  </button>
                 </div>
               </div>
               <div className="soft-divider" />
@@ -919,28 +1102,31 @@ export const NodesView: React.FC<Props> = ({
                 <div style={{ padding: '14px 20px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
                     <div style={{ background: 'var(--bg-subtle)', borderRadius: 9, padding: '8px 10px' }}>
-                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>ASN 资产类型</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{t('nodes.purity.cardAsnType')}</div>
                       <div style={{ fontSize: 12, fontWeight: 700, marginTop: 2 }}>
-                        {rep.isDualIsp ? '原生双 ISP 住宅' : (rep.asnType === 'hosting' ? '机房 Hosting' : (rep.asnType === 'isp' ? 'ISP 住宅宽带' : (rep.asnType === 'business' ? '商业宽带' : rep.asnType)))}
+                        {formatAsnType(rep)}
                       </div>
                     </div>
                     <div style={{ background: 'var(--bg-subtle)', borderRadius: 9, padding: '8px 10px' }}>
-                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>归属与时区</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{t('nodes.purity.cardGeoTz')}</div>
                       <div className="num" style={{ fontSize: 12, fontWeight: 700, marginTop: 2 }}>
-                        {rep.countryCode ?? '—'}{rep.isBroadcastIp ? ` (广播自 ${rep.asnCountryCode})` : ''}
+                        {rep.countryCode ?? '—'}
+                        {rep.isBroadcastIp ? ` (${t('nodes.purity.broadcastFrom', { country: rep.asnCountryCode ?? '—' })})` : ''}
                         {rep.exitTimezone ? ` · ${rep.exitTimezone.split('/').pop()}` : ''}
                       </div>
                     </div>
                     <div style={{ background: 'var(--bg-subtle)', borderRadius: 9, padding: '8px 10px' }}>
-                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>信誉与盾牌</div>
+                      <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{t('nodes.purity.cardReputation')}</div>
                       <div className="num" style={{ fontSize: 12, fontWeight: 700, marginTop: 2, color: rep.cloudflareChallenged || rep.isTor ? 'var(--accent-coral-text)' : undefined }}>
                         {rep.cloudflareChallenged
-                          ? '命中 CF 拦截盾'
+                          ? t('nodes.purity.cfChallenged')
                           : (rep.ipqsFraudScore != null
-                            ? `IPQS ${rep.ipqsFraudScore}`
+                            ? t('nodes.purity.ipqsScore', { score: rep.ipqsFraudScore })
                             : (rep.proxyCheckRisk != null
-                              ? `风险分 ${rep.proxyCheckRisk}${rep.isProxyOrVpn ? ' · 代理' : ''}`
-                              : (rep.isProxyOrVpn ? '公开代理标记' : '无黑名单记录')))}
+                              ? (rep.isProxyOrVpn
+                                ? t('nodes.purity.riskScoreProxy', { score: rep.proxyCheckRisk })
+                                : t('nodes.purity.riskScore', { score: rep.proxyCheckRisk }))
+                              : (rep.isProxyOrVpn ? t('nodes.purity.publicProxyFlag') : t('nodes.purity.noBlacklist'))))}
                       </div>
                     </div>
                   </div>
@@ -949,11 +1135,11 @@ export const NodesView: React.FC<Props> = ({
                     {rep.dimensions.map(dim => (
                       <div key={dim.key} className="quota-win-row">
                         <div className="quota-win-top">
-                          <span className="quota-win-lbl">{dim.label}</span>
+                          <span className="quota-win-lbl">{translateDimLabel(dim.key, dim.label)}</span>
                           <span className="quota-win-val num">
                             {dim.score} / {dim.maxScore}
                             <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 6, fontSize: 10.5 }}>
-                              · {dim.detail}
+                              · {translateBackend(dim.detail)}
                             </span>
                           </span>
                         </div>
@@ -970,23 +1156,23 @@ export const NodesView: React.FC<Props> = ({
                   {rep.riskFlags.length > 0 && (
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       {rep.riskFlags.map(f => (
-                        <span key={f} className="pill-tag pill-tag--xs tag-amber">{f}</span>
+                        <span key={f} className="pill-tag pill-tag--xs tag-amber">{translatePurityBadge(f)}</span>
                       ))}
                     </div>
                   )}
 
                   {rep.recommendations.length > 0 && (
                     <div style={{ background: 'var(--bg-subtle)', borderRadius: 10, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 5 }}>
-                      <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-primary)' }}>防风控避险建议</div>
+                      <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-primary)' }}>{t('nodes.purity.recommendationsTitle')}</div>
                       {rep.recommendations.map((r, i) => (
-                        <div key={i} style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>• {r}</div>
+                        <div key={i} style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>• {translateBackend(r)}</div>
                       ))}
                     </div>
                   )}
                 </div>
               ) : (
                 <div style={{ padding: 28, textAlign: 'center', fontSize: 12.5, color: 'var(--text-muted)' }}>
-                  暂无纯净度报告，点击右上角「重新体检」即可评估。
+                  {t('nodes.purity.emptyReport')}
                 </div>
               )}
             </div>
@@ -1000,12 +1186,14 @@ export const NodesView: React.FC<Props> = ({
           <form className="modal-surface" style={{ maxWidth: 560 }} onSubmit={handleSaveManual} onClick={e => e.stopPropagation()}>
             <div style={{ padding: '18px 22px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
-                <div style={{ fontSize: 15, fontWeight: 700 }}>手动添加独立代理线路</div>
+                <div style={{ fontSize: 15, fontWeight: 700 }}>{t('nodes.manual.title')}</div>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                  支持 L1 原生 (SOCKS5 / HTTP(S) / Trojan / SS) 与 L2 sing-box (VLESS / Hy2 / TUIC / WG)
+                  {t('nodes.manual.subtitle')}
                 </div>
               </div>
-              <button type="button" className="btn-pill btn-soft btn-sm" onClick={onCloseModals}>关闭</button>
+              <button type="button" className="btn-pill btn-soft btn-sm" onClick={onCloseModals}>
+                {t('common.actions.close')}
+              </button>
             </div>
             <div className="soft-divider" />
             <div style={{ padding: '16px 22px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 11, maxHeight: '68vh', overflowY: 'auto' }}>
@@ -1014,40 +1202,48 @@ export const NodesView: React.FC<Props> = ({
                 <input
                   className="clean-input mono"
                   style={{ flex: 1 }}
-                  placeholder="可选：粘贴单条节点链接 (vless:// / hy2:// / trojan:// / ss:// / socks5://) 一键填表"
+                  placeholder={t('nodes.manual.quickUriPlaceholder')}
                   value={mQuickUri}
                   onChange={e => setMQuickUri(e.target.value)}
                 />
                 <button type="button" className="btn-pill btn-soft btn-sm" style={{ flexShrink: 0 }} onClick={handleQuickParseUri}>
-                  解析填表
+                  {t('nodes.manual.parseUriBtn')}
                 </button>
               </div>
 
               <div>
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>协议类型</div>
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                  {t('nodes.manual.protocolLabel')}
+                </div>
                 <CustomSelect
                   variant="light"
                   value={mProto}
-                  options={PROTOCOL_OPTIONS}
+                  options={protocolOptions}
                   onChange={v => {
                     const next = v as ProxyProtocol;
                     setMProto(next);
                     if (next === 'WIREGUARD' && (mPort === '1080' || mPort === '443')) setMPort('51820');
                     else if (['HTTPS', 'TROJAN', 'VLESS', 'HYSTERIA2', 'TUIC'].includes(next) && mPort === '1080') setMPort('443');
                   }}
-                  ariaLabel="选择手动添加节点协议"
+                  ariaLabel={t('nodes.manual.protocolAria')}
                 />
               </div>
               <div>
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>备注名称</div>
-                <input className="clean-input" placeholder="例如：US-AT&T-静态住宅" value={mName} onChange={e => setMName(e.target.value)} />
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                  {t('nodes.manual.nameLabel')}
+                </div>
+                <input className="clean-input" placeholder={t('nodes.manual.namePlaceholder')} value={mName} onChange={e => setMName(e.target.value)} />
               </div>
               <div>
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>服务器 IP / 域名 *</div>
-                <input className="clean-input mono" required placeholder="例如：38.154.227.14" value={mHost} onChange={e => setMHost(e.target.value)} />
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                  {t('nodes.manual.hostLabel')}
+                </div>
+                <input className="clean-input mono" required placeholder={t('nodes.manual.hostPlaceholder')} value={mHost} onChange={e => setMHost(e.target.value)} />
               </div>
               <div>
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>端口 *</div>
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                  {t('nodes.manual.portLabel')}
+                </div>
                 <input className="clean-input num" required value={mPort} onChange={e => setMPort(e.target.value)} />
               </div>
 
@@ -1055,17 +1251,21 @@ export const NodesView: React.FC<Props> = ({
               {mProto === 'SHADOWSOCKS' && (
                 <>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>AEAD 加密算法</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.ssMethodLabel')}
+                    </div>
                     <CustomSelect
                       variant="light"
                       value={mMethod}
                       options={SS_METHOD_OPTIONS}
                       onChange={setMMethod}
-                      ariaLabel="选择 Shadowsocks 加密算法"
+                      ariaLabel={t('nodes.manual.ssMethodAria')}
                     />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>密码 / 密钥 *</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.passwordKeyRequired')}
+                    </div>
                     <input className="clean-input mono" type="password" value={mPass} onChange={e => setMPass(e.target.value)} />
                   </div>
                 </>
@@ -1074,18 +1274,22 @@ export const NodesView: React.FC<Props> = ({
               {(mProto === 'TROJAN' || mProto === 'HTTPS') && (
                 <>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>TLS SNI（可选）</div>
-                    <input className="clean-input mono" placeholder="默认使用服务器域名" value={mSni} onChange={e => setMSni(e.target.value)} />
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.tlsSniOptional')}
+                    </div>
+                    <input className="clean-input mono" placeholder={t('nodes.manual.sniPlaceholder')} value={mSni} onChange={e => setMSni(e.target.value)} />
                   </div>
                   <div>
                     <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
-                      {mProto === 'TROJAN' ? 'Trojan 密码 *' : '密码（可选）'}
+                      {mProto === 'TROJAN' ? t('nodes.manual.trojanPasswordRequired') : t('nodes.manual.passwordOptional')}
                     </div>
                     <input className="clean-input mono" type="password" value={mPass} onChange={e => setMPass(e.target.value)} />
                   </div>
                   {mProto === 'HTTPS' && (
                     <div style={{ gridColumn: 'span 2' }}>
-                      <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>用户名（可选）</div>
+                      <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                        {t('nodes.manual.usernameOptional')}
+                      </div>
                       <input className="clean-input mono" value={mUser} onChange={e => setMUser(e.target.value)} />
                     </div>
                   )}
@@ -1095,11 +1299,15 @@ export const NodesView: React.FC<Props> = ({
               {(mProto === 'SOCKS5' || mProto === 'SOCKS4' || mProto === 'HTTP') && (
                 <>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>用户名（可选）</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.usernameOptional')}
+                    </div>
                     <input className="clean-input mono" value={mUser} onChange={e => setMUser(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>密码（可选）</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.passwordOptional')}
+                    </div>
                     <input className="clean-input mono" type="password" value={mPass} onChange={e => setMPass(e.target.value)} />
                   </div>
                 </>
@@ -1108,40 +1316,54 @@ export const NodesView: React.FC<Props> = ({
               {mProto === 'VLESS' && (
                 <>
                   <div style={{ gridColumn: 'span 2' }}>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>UUID *</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.uuidRequired')}
+                    </div>
                     <input className="clean-input mono" required placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" value={mUser} onChange={e => setMUser(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>传输加密</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.vlessSecurityLabel')}
+                    </div>
                     <CustomSelect
                       variant="light"
                       value={mVlessSecurity}
-                      options={VLESS_SECURITY_OPTIONS}
+                      options={vlessSecurityOptions}
                       onChange={setMVlessSecurity}
-                      ariaLabel="选择 VLESS 传输加密"
+                      ariaLabel={t('nodes.manual.vlessSecurityAria')}
                     />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>SNI / 伪装域名</div>
-                    <input className="clean-input mono" placeholder="例如：www.apple.com" value={mSni} onChange={e => setMSni(e.target.value)} />
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.vlessSniLabel')}
+                    </div>
+                    <input className="clean-input mono" placeholder={t('nodes.manual.vlessSniPlaceholder')} value={mSni} onChange={e => setMSni(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>Flow（可选）</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.flowOptional')}
+                    </div>
                     <input className="clean-input mono" placeholder="xtls-rprx-vision" value={mVlessFlow} onChange={e => setMVlessFlow(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>uTLS 指纹</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.utlsFingerprintLabel')}
+                    </div>
                     <input className="clean-input mono" placeholder="chrome" value={mVlessFp} onChange={e => setMVlessFp(e.target.value)} />
                   </div>
                   {mVlessSecurity === 'reality' && (
                     <>
                       <div>
-                        <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>Reality PublicKey (pbk)</div>
-                        <input className="clean-input mono" placeholder="公钥字符串" value={mVlessPbk} onChange={e => setMVlessPbk(e.target.value)} />
+                        <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                          {t('nodes.manual.realityPbkLabel')}
+                        </div>
+                        <input className="clean-input mono" placeholder={t('nodes.manual.realityPbkPlaceholder')} value={mVlessPbk} onChange={e => setMVlessPbk(e.target.value)} />
                       </div>
                       <div>
-                        <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>Reality ShortId (sid)</div>
-                        <input className="clean-input mono" placeholder="例如：01ab" value={mVlessSid} onChange={e => setMVlessSid(e.target.value)} />
+                        <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                          {t('nodes.manual.realitySidLabel')}
+                        </div>
+                        <input className="clean-input mono" placeholder={t('nodes.manual.realitySidPlaceholder')} value={mVlessSid} onChange={e => setMVlessSid(e.target.value)} />
                       </div>
                     </>
                   )}
@@ -1151,19 +1373,27 @@ export const NodesView: React.FC<Props> = ({
               {mProto === 'HYSTERIA2' && (
                 <>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>认证密码 *</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.authPasswordRequired')}
+                    </div>
                     <input className="clean-input mono" type="password" required value={mPass} onChange={e => setMPass(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>TLS SNI（可选）</div>
-                    <input className="clean-input mono" placeholder="默认使用服务器域名" value={mSni} onChange={e => setMSni(e.target.value)} />
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.tlsSniOptional')}
+                    </div>
+                    <input className="clean-input mono" placeholder={t('nodes.manual.sniPlaceholder')} value={mSni} onChange={e => setMSni(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>混淆类型（可选）</div>
-                    <input className="clean-input mono" placeholder="例如：salamander" value={mHy2Obfs} onChange={e => setMHy2Obfs(e.target.value)} />
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.obfsTypeOptional')}
+                    </div>
+                    <input className="clean-input mono" placeholder={t('nodes.manual.obfsTypePlaceholder')} value={mHy2Obfs} onChange={e => setMHy2Obfs(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>混淆密码（可选）</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.obfsPasswordOptional')}
+                    </div>
                     <input className="clean-input mono" type="password" value={mHy2ObfsPass} onChange={e => setMHy2ObfsPass(e.target.value)} />
                   </div>
                 </>
@@ -1172,25 +1402,33 @@ export const NodesView: React.FC<Props> = ({
               {mProto === 'TUIC' && (
                 <>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>UUID *</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.uuidRequired')}
+                    </div>
                     <input className="clean-input mono" required value={mUser} onChange={e => setMUser(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>密码</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.passwordLabel')}
+                    </div>
                     <input className="clean-input mono" type="password" value={mPass} onChange={e => setMPass(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>TLS SNI（可选）</div>
-                    <input className="clean-input mono" placeholder="默认使用服务器域名" value={mSni} onChange={e => setMSni(e.target.value)} />
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.tlsSniOptional')}
+                    </div>
+                    <input className="clean-input mono" placeholder={t('nodes.manual.sniPlaceholder')} value={mSni} onChange={e => setMSni(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>拥塞控制算法</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.tuicCcLabel')}
+                    </div>
                     <CustomSelect
                       variant="light"
                       value={mTuicCc}
-                      options={TUIC_CC_OPTIONS}
+                      options={tuicCcOptions}
                       onChange={setMTuicCc}
-                      ariaLabel="选择 TUIC 拥塞控制算法"
+                      ariaLabel={t('nodes.manual.tuicCcAria')}
                     />
                   </div>
                 </>
@@ -1199,19 +1437,27 @@ export const NodesView: React.FC<Props> = ({
               {mProto === 'WIREGUARD' && (
                 <>
                   <div style={{ gridColumn: 'span 2' }}>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>本端私钥 (PrivateKey) *</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.wgPrivateKeyRequired')}
+                    </div>
                     <input className="clean-input mono" type="password" required value={mPass} onChange={e => setMPass(e.target.value)} />
                   </div>
                   <div style={{ gridColumn: 'span 2' }}>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>对端公钥 (Peer PublicKey) *</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.wgPeerPublicKeyRequired')}
+                    </div>
                     <input className="clean-input mono" required value={mWgPubKey} onChange={e => setMWgPubKey(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>本端隧道 IP (CIDR)</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.wgAddressLabel')}
+                    </div>
                     <input className="clean-input mono" placeholder="10.0.0.2/32" value={mWgAddr} onChange={e => setMWgAddr(e.target.value)} />
                   </div>
                   <div>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>MTU</div>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                      {t('nodes.manual.wgMtuLabel')}
+                    </div>
                     <input className="clean-input num" placeholder="1280" value={mWgMtu} onChange={e => setMWgMtu(e.target.value)} />
                   </div>
                 </>
@@ -1219,20 +1465,26 @@ export const NodesView: React.FC<Props> = ({
 
               <div style={{ gridColumn: 'span 2', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
                 <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>所属分组</div>
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 5 }}>
+                    {t('nodes.manual.groupLabel')}
+                  </div>
                   <input className="clean-input" value={mGroup} onChange={e => setMGroup(e.target.value)} />
                 </div>
                 {['HTTPS', 'TROJAN', 'VLESS', 'HYSTERIA2', 'TUIC'].includes(mProto) && (
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-secondary)', marginTop: 18, cursor: 'pointer', flexShrink: 0 }}>
                     <input type="checkbox" checked={mInsecure} onChange={e => setMInsecure(e.target.checked)} />
-                    <span>跳过证书校验</span>
+                    <span>{t('nodes.manual.skipTlsVerify')}</span>
                   </label>
                 )}
               </div>
             </div>
             <div className="modal-footer-bar">
-              <button type="button" className="btn-pill btn-soft" onClick={onCloseModals}>取消</button>
-              <button type="submit" className="btn-pill btn-indigo">保存线路</button>
+              <button type="button" className="btn-pill btn-soft" onClick={onCloseModals}>
+                {t('common.actions.cancel')}
+              </button>
+              <button type="submit" className="btn-pill btn-indigo">
+                {t('nodes.manual.saveBtn')}
+              </button>
             </div>
           </form>
         </div>
@@ -1245,9 +1497,9 @@ export const NodesView: React.FC<Props> = ({
             {/* 头部：标题 + 模式切换 + 关闭 */}
             <div style={{ padding: '16px 22px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 15.5, fontWeight: 700, color: 'var(--text-primary)' }}>导入独立代理线路</div>
+                <div style={{ fontSize: 15.5, fontWeight: 700, color: 'var(--text-primary)' }}>{t('nodes.batch.title')}</div>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                  自动识别 Clash YAML / Base64 机场订阅与全协议节点链接，导入前实时去重校验
+                  {t('nodes.batch.subtitle')}
                 </div>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -1255,11 +1507,13 @@ export const NodesView: React.FC<Props> = ({
                   value={importMode}
                   onChange={setImportMode}
                   items={[
-                    { value: 'subscription', label: '订阅链接拉取' },
-                    { value: 'text', label: '文本 / 链接粘贴' }
+                    { value: 'subscription', label: t('nodes.batch.modeSubscription') },
+                    { value: 'text', label: t('nodes.batch.modeText') }
                   ]}
                 />
-                <button type="button" className="btn-pill btn-soft btn-sm" onClick={onCloseModals}>关闭</button>
+                <button type="button" className="btn-pill btn-soft btn-sm" onClick={onCloseModals}>
+                  {t('common.actions.close')}
+                </button>
               </div>
             </div>
             <div className="soft-divider" />
@@ -1273,7 +1527,7 @@ export const NodesView: React.FC<Props> = ({
                     <div className="import-sub-card">
                       <div>
                         <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                          机场订阅链接 URL
+                          {t('nodes.batch.subUrlLabel')}
                         </div>
                         <input
                           className="clean-input mono"
@@ -1285,20 +1539,24 @@ export const NodesView: React.FC<Props> = ({
 
                       <div className="import-meta-grid">
                         <div>
-                          <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>订阅源名称（自动提取可改）</div>
+                          <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>
+                            {t('nodes.batch.subNameLabel')}
+                          </div>
                           <input
                             className="clean-input"
-                            placeholder="留空由 profile-title 自动命名"
+                            placeholder={t('nodes.batch.subNamePlaceholder')}
                             value={subName}
                             onChange={e => setSubName(e.target.value)}
                           />
                         </div>
                         <div>
-                          <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>拉取代理（可选）</div>
+                          <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>
+                            {t('nodes.batch.subProxyLabel')}
+                          </div>
                           <input
                             className="clean-input mono"
-                            placeholder="留空直连，或 :7897"
-                            title="若订阅域名被拦截，可填写本机代理如 http://127.0.0.1:7897"
+                            placeholder={t('nodes.batch.subProxyPlaceholder')}
+                            title={t('nodes.batch.subProxyTitle')}
                             value={subProxy}
                             onChange={e => setSubProxy(e.target.value)}
                           />
@@ -1307,10 +1565,12 @@ export const NodesView: React.FC<Props> = ({
 
                       <div className="import-meta-grid">
                         <div>
-                          <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>统一分组标签</div>
+                          <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>
+                            {t('nodes.batch.groupLabel')}
+                          </div>
                           <input
                             className="clean-input"
-                            placeholder="例如：机场高速中转"
+                            placeholder={t('nodes.batch.groupPlaceholder')}
                             value={batchGroup}
                             onChange={e => setBatchGroup(e.target.value)}
                           />
@@ -1318,7 +1578,7 @@ export const NodesView: React.FC<Props> = ({
                         <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 5 }}>
                           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-secondary)', cursor: 'pointer' }}>
                             <input type="checkbox" checked={saveSubToBackend} onChange={e => setSaveSubToBackend(e.target.checked)} />
-                            <span>加密托管到订阅池</span>
+                            <span>{t('nodes.batch.saveSubToPool')}</span>
                           </label>
                           {saveSubToBackend && (
                             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--text-muted)', cursor: 'pointer' }}>
@@ -1327,7 +1587,7 @@ export const NodesView: React.FC<Props> = ({
                                 checked={subAutoHours > 0}
                                 onChange={e => setSubAutoHours(e.target.checked ? 6 : 0)}
                               />
-                              <span>每 6 小时静默检查（防漂移锁定）</span>
+                              <span>{t('nodes.batch.autoRefreshHint')}</span>
                             </label>
                           )}
                         </div>
@@ -1341,7 +1601,7 @@ export const NodesView: React.FC<Props> = ({
                         onClick={handleFetchSubscription}
                       >
                         <RefreshSpinIcon size={13} spinning={fetchingSub} />
-                        <span>{fetchingSub ? '正在拉取并解析订阅...' : '拉取并解析订阅'}</span>
+                        <span>{fetchingSub ? t('nodes.batch.fetchingSub') : t('nodes.batch.fetchSubBtn')}</span>
                       </button>
                     </div>
 
@@ -1350,10 +1610,12 @@ export const NodesView: React.FC<Props> = ({
                       <div>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                           <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
-                            {subDetectedFormat ? `已识别格式：${subDetectedFormat}` : '支持格式与智能识别'}
+                            {subDetectedFormat
+                              ? t('nodes.batch.detectedFormat', { format: subDetectedFormat })
+                              : t('nodes.batch.supportedFormatsTitle')}
                           </span>
                           {subDetectedFormat && (
-                            <span className="pill-tag tag-emerald">解析就绪</span>
+                            <span className="pill-tag tag-emerald">{t('nodes.batch.parseReady')}</span>
                           )}
                         </div>
 
@@ -1370,23 +1632,29 @@ export const NodesView: React.FC<Props> = ({
                           </div>
                         ) : (
                           <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.7 }}>
-                            • 自动兼容 <strong>Clash / Mihomo YAML</strong> 与 <strong>Base64 / v2rayN</strong> 订阅<br />
-                            • L1 原生支持 SOCKS5 / HTTP(S) / Trojan / Shadowsocks<br />
-                            • L2 按需支持 VLESS / Hysteria2 / TUIC / WireGuard
+                            {t('nodes.batch.supportedLine1Prefix')}
+                            <strong>Clash / Mihomo YAML</strong>
+                            {t('nodes.batch.supportedLine1Mid')}
+                            <strong>Base64 / v2rayN</strong>
+                            {t('nodes.batch.supportedLine1Suffix')}
+                            <br />
+                            {t('nodes.batch.supportedLine2')}
+                            <br />
+                            {t('nodes.batch.supportedLine3')}
                           </div>
                         )}
                       </div>
 
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 10, borderTop: '1px solid var(--divider)' }}>
                         <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          需要手动微调或查看原文？
+                          {t('nodes.batch.needRawTextHint')}
                         </span>
                         <button
                           type="button"
                           className="btn-pill btn-soft btn-sm"
                           onClick={() => setImportMode('text')}
                         >
-                          查看原始文本 →
+                          {t('nodes.batch.viewRawTextBtn')}
                         </button>
                       </div>
                     </div>
@@ -1395,37 +1663,41 @@ export const NodesView: React.FC<Props> = ({
                   <>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                        粘贴节点链接 / Base64 / Clash YAML
+                        {t('nodes.batch.pasteLabel')}
                       </span>
                       <button
                         type="button"
                         style={{ border: 'none', background: 'transparent', color: 'var(--text-muted)', fontSize: 11.5, cursor: 'pointer' }}
                         onClick={() => { setBatchText(''); setSubDetectedFormat(null); }}
                       >
-                        清空
+                        {t('common.actions.clear')}
                       </button>
                     </div>
                     <textarea
                       className="clean-textarea mono"
                       rows={10}
                       style={{ resize: 'none', lineHeight: 1.55, wordBreak: 'break-all', height: 224 }}
-                      placeholder="每行一条链接，支持 socks5://, http(s)://, trojan://, ss://, vless://, hy2://, tuic://, wg:// 或整段 Base64 / Clash YAML"
+                      placeholder={t('nodes.batch.textareaPlaceholder')}
                       value={batchText}
                       onChange={e => setBatchText(e.target.value)}
                     />
                     <div className="import-meta-grid">
                       <div>
-                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>无前缀行默认协议</div>
+                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>
+                          {t('nodes.batch.defaultProtoLabel')}
+                        </div>
                         <CustomSelect
                           variant="light"
                           value={batchProto}
-                          options={L1_DEFAULT_PROTOCOL_OPTIONS}
+                          options={l1DefaultProtocolOptions}
                           onChange={v => setBatchProto(v as ProxyProtocol)}
-                          ariaLabel="选择无前缀行默认协议"
+                          ariaLabel={t('nodes.batch.defaultProtoAria')}
                         />
                       </div>
                       <div>
-                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>统一分组标签</div>
+                        <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 5 }}>
+                          {t('nodes.batch.groupLabel')}
+                        </div>
                         <input
                           className="clean-input"
                           value={batchGroup}
@@ -1440,14 +1712,22 @@ export const NodesView: React.FC<Props> = ({
               {/* 右栏：实时解析与去重预览列表 */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>实时解析与去重预览</span>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                    {t('nodes.batch.previewTitle')}
+                  </span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span className="pill-tag tag-emerald num">有效 {preview?.validCount ?? 0}</span>
+                    <span className="pill-tag tag-emerald num">
+                      {t('nodes.batch.validBadge', { count: preview?.validCount ?? 0 })}
+                    </span>
                     {(preview?.duplicateCount ?? 0) > 0 && (
-                      <span className="pill-tag tag-neutral num">重复 {preview?.duplicateCount}</span>
+                      <span className="pill-tag tag-neutral num">
+                        {t('nodes.batch.duplicateBadge', { count: preview?.duplicateCount })}
+                      </span>
                     )}
                     {(preview?.errorCount ?? 0) > 0 && (
-                      <span className="pill-tag tag-coral num">异常 {preview?.errorCount}</span>
+                      <span className="pill-tag tag-coral num">
+                        {t('nodes.batch.errorBadge', { count: preview?.errorCount })}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -1455,7 +1735,7 @@ export const NodesView: React.FC<Props> = ({
                 <input
                   className="clean-input"
                   style={{ height: 32, fontSize: 12 }}
-                  placeholder="按地区、名称或协议筛选预览节点..."
+                  placeholder={t('nodes.batch.previewSearchPlaceholder')}
                   value={previewSearch}
                   onChange={e => setPreviewSearch(e.target.value)}
                 />
@@ -1463,7 +1743,7 @@ export const NodesView: React.FC<Props> = ({
                 <div className="import-preview-shell">
                   {previewItems.length === 0 ? (
                     <div style={{ margin: 'auto', textAlign: 'center', padding: 28, color: 'var(--text-muted)', fontSize: 12 }}>
-                      {previewSearch.trim() ? '没有匹配筛选条件的节点' : '粘贴订阅链接或节点文本后将在此实时预览'}
+                      {previewSearch.trim() ? t('nodes.batch.previewNoMatch') : t('nodes.batch.previewEmpty')}
                     </div>
                   ) : (
                     previewItems.map(it => {
@@ -1471,28 +1751,36 @@ export const NodesView: React.FC<Props> = ({
                       const tagClass = it.valid
                         ? (isL2 ? 'tag-indigo' : 'tag-emerald')
                         : (it.isDuplicate ? 'tag-neutral' : 'tag-coral');
+                      const previewTitle = it.valid && it.node
+                        ? translateNodeName(it.node.name)
+                        : (privacyMode ? t('nodes.batch.maskedRawLine') : it.rawLine);
+                      const previewErrorText = it.errorReason ? translateBackend(it.errorReason) : '';
                       return (
                         <div key={it.lineNumber} className="import-preview-row">
                           <span className="import-row-idx num">{String(it.lineNumber).padStart(2, '0')}</span>
                           <div className="import-row-text">
                             <div
                               className="import-row-title"
-                              title={it.valid && it.node ? it.node.name : (privacyMode ? '已打码原始内容' : it.rawLine)}
+                              title={previewTitle}
                             >
-                              {it.valid && it.node ? it.node.name : (privacyMode ? maskGeneric(it.rawLine, true) : it.rawLine)}
+                              {it.valid && it.node
+                                ? translateNodeName(it.node.name)
+                                : (privacyMode ? maskGeneric(it.rawLine, true) : it.rawLine)}
                             </div>
                             <div
                               className="import-row-sub num"
                               style={{ color: it.valid ? 'var(--text-secondary)' : (it.isDuplicate ? 'var(--text-muted)' : 'var(--accent-coral-text)') }}
-                              title={it.valid && it.node ? maskEndpoint(it.node.host, it.node.port, privacyMode) : (it.errorReason ?? '')}
+                              title={it.valid && it.node ? maskEndpoint(it.node.host, it.node.port, privacyMode) : previewErrorText}
                             >
                               {it.valid && it.node
                                 ? `${maskEndpoint(it.node.host, it.node.port, privacyMode)} · ${formatCompactCred(it.node)}`
-                                : it.errorReason}
+                                : previewErrorText}
                             </div>
                           </div>
                           <span className={`pill-tag ${tagClass} mono`} style={{ flexShrink: 0 }}>
-                            {it.valid && it.node ? it.node.protocol : (it.isDuplicate ? '重复' : '错误')}
+                            {it.valid && it.node
+                              ? it.node.protocol
+                              : (it.isDuplicate ? t('nodes.batch.tagDuplicate') : t('nodes.batch.tagError'))}
                           </span>
                         </div>
                       );
@@ -1505,12 +1793,18 @@ export const NodesView: React.FC<Props> = ({
             {/* 底部汇总与操作栏 */}
             <div className="modal-footer-bar" style={{ justifyContent: 'space-between' }}>
               <span className="num" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                将导入 <strong style={{ color: 'var(--text-primary)' }}>{preview?.validCount ?? 0}</strong> 条有效线路至「{batchGroup || '批量导入池'}」
+                {t('nodes.batch.footerPrefix')}
+                <strong style={{ color: 'var(--text-primary)' }}>{preview?.validCount ?? 0}</strong>
+                {tp('nodes.batch.footerSuffix', preview?.validCount ?? 0, {
+                  group: batchGroup || t('nodes.defaults.batchGroup')
+                })}
               </span>
               <div style={{ display: 'flex', gap: 10 }}>
-                <button type="button" className="btn-pill btn-soft" onClick={onCloseModals}>取消</button>
+                <button type="button" className="btn-pill btn-soft" onClick={onCloseModals}>
+                  {t('common.actions.cancel')}
+                </button>
                 <button type="button" className="btn-pill btn-indigo" disabled={!preview || preview.validCount === 0} onClick={handleImportBatch}>
-                  确认导入 ({preview?.validCount ?? 0} 条有效)
+                  {tp('nodes.batch.confirmImportBtn', preview?.validCount ?? 0)}
                 </button>
               </div>
             </div>

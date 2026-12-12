@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   HubUiPreferences,
   IsolationSettings,
@@ -6,6 +6,14 @@ import {
   api,
   formatBytes
 } from '../api';
+import { CustomSelect } from '../components/CustomSelect';
+import { GlobeGuardIcon } from '../components/Icons';
+import {
+  LANGUAGE_LABELS,
+  detectBrowserLocale,
+  useI18n,
+  type LanguagePreference
+} from '../i18n';
 import { maskGeneric } from '../privacy';
 import { sendWindowCommand } from '../windowBridge';
 
@@ -20,11 +28,21 @@ export const SettingsView: React.FC<Props> = ({
   onReloadOverview,
   onToast
 }) => {
+  const {
+    t,
+    tp,
+    preference,
+    setLanguage,
+    formatDateTime,
+    translateBackend
+  } = useI18n();
+
   const [prefs, setPrefs] = useState<HubUiPreferences>({
     closeAction: 'minimize_to_tray',
     trayLeftClickAction: 'toggle_flyout',
     miniCardEnabled: false,
-    webDavSyncAccounts: false
+    webDavSyncAccounts: false,
+    language: preference
   });
   const [isoSettings, setIsoSettings] = useState<IsolationSettings | null>(null);
   const [storageStats, setStorageStats] = useState<StorageStatsDto | null>(null);
@@ -38,8 +56,9 @@ export const SettingsView: React.FC<Props> = ({
   const [wdBusy, setWdBusy] = useState(false);
 
   // Antigravity 授权状态 & 折叠式高级选项
+  const [oauthLoaded, setOauthLoaded] = useState<boolean>(false);
   const [oauthDetected, setOauthDetected] = useState<boolean>(false);
-  const [oauthSourceLabel, setOauthSourceLabel] = useState<string>('正在检测本机 Antigravity...');
+  const [oauthSourceRaw, setOauthSourceRaw] = useState<string | null>(null);
   const [showAdvancedOAuth, setShowAdvancedOAuth] = useState(false);
   const [cfgClientId, setCfgClientId] = useState('');
   const [cfgClientSecret, setCfgClientSecret] = useState('');
@@ -50,6 +69,17 @@ export const SettingsView: React.FC<Props> = ({
   const [savingIpqs, setSavingIpqs] = useState(false);
   const [ipApiIsKeyInput, setIpApiIsKeyInput] = useState('');
   const [savingIpApiIs, setSavingIpApiIs] = useState(false);
+
+  const languageOptions = useMemo(() => [
+    {
+      value: 'system',
+      label: t('common.lang.systemWithResolved', { lang: LANGUAGE_LABELS[detectBrowserLocale()] }),
+      tag: 'AUTO'
+    },
+    { value: 'zh-CN', label: LANGUAGE_LABELS['zh-CN'], tag: 'ZH' },
+    { value: 'en', label: LANGUAGE_LABELS.en, tag: 'EN' },
+    { value: 'ru', label: LANGUAGE_LABELS.ru, tag: 'RU' }
+  ], [t]);
 
   async function loadAll() {
     const [prefRes, isoRes, stRes, agyRes] = await Promise.all([
@@ -71,14 +101,26 @@ export const SettingsView: React.FC<Props> = ({
       setStorageStats(stRes);
     }
     if (agyRes) {
+      setOauthLoaded(true);
       setOauthDetected(Boolean(agyRes.oauthConfigured));
-      setOauthSourceLabel(agyRes.oauthSourceLabel ?? (agyRes.oauthConfigured ? '已自动适配本机 Antigravity 客户端' : '未检测到本机 Antigravity 客户端'));
+      setOauthSourceRaw(agyRes.oauthSourceLabel ?? null);
     }
   }
 
   useEffect(() => {
     void loadAll();
   }, []);
+
+  async function handleChangeLanguage(val: string) {
+    const next = val as LanguagePreference;
+    await setLanguage(next);
+    setPrefs(prev => ({ ...prev, language: next }));
+    const label =
+      next === 'system'
+        ? t('common.lang.systemWithResolved', { lang: LANGUAGE_LABELS[detectBrowserLocale()] })
+        : LANGUAGE_LABELS[next];
+    onToast(t('common.lang.switchedToast', { label }));
+  }
 
   async function savePreferences(patch: Partial<HubUiPreferences>, successMsg: string) {
     const updated = await api.updatePreferences(patch);
@@ -101,7 +143,7 @@ export const SettingsView: React.FC<Props> = ({
       setWdPass('');
       setWdPhrase('');
       await onReloadOverview();
-      onToast('已加密保存 WebDAV 同步凭据');
+      onToast(t('usageSettings.settings.webdav.savedToast'));
     } finally {
       setWdBusy(false);
     }
@@ -115,7 +157,7 @@ export const SettingsView: React.FC<Props> = ({
         webDavUsername: wdUser.trim() || undefined,
         webDavPassword: wdPass || undefined
       });
-      onToast(res.message);
+      onToast(translateBackend(res.message));
     } finally {
       setWdBusy(false);
     }
@@ -133,7 +175,7 @@ export const SettingsView: React.FC<Props> = ({
       if (res.lastWebDavSyncAt) {
         setPrefs(prev => ({ ...prev, lastWebDavSyncAt: res.lastWebDavSyncAt }));
       }
-      onToast(res.message);
+      onToast(translateBackend(res.message));
     } finally {
       setWdBusy(false);
     }
@@ -152,7 +194,7 @@ export const SettingsView: React.FC<Props> = ({
         await onReloadOverview();
         await loadAll();
       }
-      onToast(res.message);
+      onToast(translateBackend(res.message));
     } finally {
       setWdBusy(false);
     }
@@ -163,7 +205,7 @@ export const SettingsView: React.FC<Props> = ({
     try {
       const res = await api.cleanupMaintenance();
       setStorageStats(res.stats);
-      onToast(res.message);
+      onToast(translateBackend(res.message));
     } finally {
       setCleaningStorage(false);
     }
@@ -182,7 +224,7 @@ export const SettingsView: React.FC<Props> = ({
       setCfgClientSecret('');
       await loadAll();
       await onReloadOverview();
-      onToast('已加密保存自定义 OAuth 凭据');
+      onToast(t('usageSettings.settings.oauth.savedCustomToast'));
     } finally {
       setSavingOAuth(false);
     }
@@ -200,11 +242,19 @@ export const SettingsView: React.FC<Props> = ({
       setCfgClientSecret('');
       await loadAll();
       await onReloadOverview();
-      onToast('已恢复自动适配本机 Antigravity 客户端');
+      onToast(t('usageSettings.settings.oauth.resetAutoToast'));
     } finally {
       setSavingOAuth(false);
     }
   }
+
+  const oauthStatusText = !oauthLoaded
+    ? t('usageSettings.settings.oauth.detecting')
+    : oauthSourceRaw
+      ? translateBackend(oauthSourceRaw)
+      : oauthDetected
+        ? t('usageSettings.settings.oauth.autoDetectedFallback')
+        : t('usageSettings.settings.oauth.notDetectedFallback');
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -212,14 +262,14 @@ export const SettingsView: React.FC<Props> = ({
       <div className="surface-card surface-card-pad">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
           <div>
-            <div className="card-title-sm">WebDAV 跨机器零明文加密同步</div>
+            <div className="card-title-sm">{t('usageSettings.settings.webdav.title')}</div>
             <div className="card-subtitle-sm">
-              支持坚果云 / Nextcloud / Alist；本地采用 PBKDF2-SHA256 + AES-256-GCM 端到端加密后上传，云端零明文存储节点密码与订阅地址
+              {t('usageSettings.settings.webdav.subtitle')}
             </div>
           </div>
           {prefs.lastWebDavSyncAt && (
             <span className="pill-tag tag-emerald num">
-              最近同步：{new Date(prefs.lastWebDavSyncAt).toLocaleString('zh-CN', { hour12: false })}
+              {t('usageSettings.settings.webdav.lastSynced', { time: formatDateTime(prefs.lastWebDavSyncAt) })}
             </span>
           )}
         </div>
@@ -228,14 +278,14 @@ export const SettingsView: React.FC<Props> = ({
           <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 1fr', gap: 10 }}>
             <input
               className="clean-input mono"
-              placeholder="WebDAV 目录 URL（如 https://dav.jianguoyun.com/dav/）"
+              placeholder={t('usageSettings.settings.webdav.urlPlaceholder')}
               value={privacyMode && wdUrl ? maskGeneric(wdUrl, true) : wdUrl}
               readOnly={privacyMode}
               onChange={e => setWdUrl(e.target.value)}
             />
             <input
               className="clean-input"
-              placeholder="WebDAV 用户名"
+              placeholder={t('usageSettings.settings.webdav.usernamePlaceholder')}
               value={privacyMode && wdUser ? maskGeneric(wdUser, true) : wdUser}
               readOnly={privacyMode}
               onChange={e => setWdUser(e.target.value)}
@@ -246,79 +296,142 @@ export const SettingsView: React.FC<Props> = ({
             <input
               type="password"
               className="clean-input"
-              placeholder={prefs.hasWebDavPassword ? '已加密保存应用密码（留空沿用）' : 'WebDAV 应用密码'}
+              placeholder={
+                prefs.hasWebDavPassword
+                  ? t('usageSettings.settings.webdav.passwordSavedPlaceholder')
+                  : t('usageSettings.settings.webdav.passwordPlaceholder')
+              }
               value={wdPass}
               onChange={e => setWdPass(e.target.value)}
             />
             <input
               type="password"
               className="clean-input"
-              placeholder={prefs.hasSyncPassphrase ? '已设置 AES-GCM 主口令（留空沿用）' : '同步加密主口令（至少 4 位）'}
+              placeholder={
+                prefs.hasSyncPassphrase
+                  ? t('usageSettings.settings.webdav.passphraseSavedPlaceholder')
+                  : t('usageSettings.settings.webdav.passphrasePlaceholder')
+              }
               value={wdPhrase}
               onChange={e => setWdPhrase(e.target.value)}
             />
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, paddingTop: 4 }}>
-            <label className="agy-inline-switch" title="开启后才会将 AI 账号池（含 RT、密码与 2FA 密钥）随加密信封同步至 WebDAV；关闭时拉取云端备份也不会覆盖本机账号库">
+            <label className="agy-inline-switch" title={t('usageSettings.settings.webdav.syncAccountsTitle')}>
               <input
                 type="checkbox"
                 checked={Boolean(prefs.webDavSyncAccounts)}
-                onChange={e => void savePreferences({ webDavSyncAccounts: e.target.checked }, e.target.checked ? '已开启：WebDAV 将同步加密账号凭据库' : '已关闭：WebDAV 不同步账号凭据库')}
+                onChange={e =>
+                  void savePreferences(
+                    { webDavSyncAccounts: e.target.checked },
+                    e.target.checked
+                      ? t('usageSettings.settings.webdav.syncAccountsEnabledToast')
+                      : t('usageSettings.settings.webdav.syncAccountsDisabledToast')
+                  )
+                }
               />
-              <span>同步时包含 AI 账号与密码 / 2FA 凭据库（默认关闭，仅口令加密同步）</span>
+              <span>{t('usageSettings.settings.webdav.syncAccountsLabel')}</span>
             </label>
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handleSaveWebDavMeta}>保存配置</button>
-              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handleTestWebDav}>测试连通</button>
-              <button type="button" className="btn-pill btn-indigo btn-sm" disabled={wdBusy} onClick={handlePushWebDav}>AES-GCM 加密上传</button>
-              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handlePullWebDav}>拉取解密恢复</button>
+              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handleSaveWebDavMeta}>
+                {t('usageSettings.settings.webdav.saveConfigBtn')}
+              </button>
+              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handleTestWebDav}>
+                {t('usageSettings.settings.webdav.testConnBtn')}
+              </button>
+              <button type="button" className="btn-pill btn-indigo btn-sm" disabled={wdBusy} onClick={handlePushWebDav}>
+                {t('usageSettings.settings.webdav.pushEncryptedBtn')}
+              </button>
+              <button type="button" className="btn-pill btn-soft btn-sm" disabled={wdBusy} onClick={handlePullWebDav}>
+                {t('usageSettings.settings.webdav.pullDecryptBtn')}
+              </button>
             </div>
           </div>
         </div>
       </div>
 
-      {/* 2. 桌面窗口交互 & Antigravity 授权自动适配（双列卡片） */}
+      {/* 2. 界面与桌面行为 & Antigravity 授权自动适配（双列卡片） */}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16, alignItems: 'start' }}>
         <div className="surface-card surface-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div>
-            <div className="card-title-sm">桌面窗口与后台偏好</div>
-            <div className="card-subtitle-sm">控制托盘常驻、悬浮监控窗及外网自动更新检测</div>
+            <div className="card-title-sm">{t('usageSettings.settings.desktop.title')}</div>
+            <div className="card-subtitle-sm">{t('usageSettings.settings.desktop.subtitle')}</div>
+          </div>
+
+          {/* 四态界面语言选择器（跟随系统 / 简体中文 / English / Русский） */}
+          <div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
+              {t('common.lang.switchTitle')}
+            </div>
+            <CustomSelect
+              variant="light"
+              value={preference}
+              options={languageOptions}
+              prefixIcon={<GlobeGuardIcon size={13} />}
+              ariaLabel={t('common.lang.switchTitle')}
+              style={{ width: '100%' }}
+              onChange={val => void handleChangeLanguage(val)}
+            />
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, lineHeight: 1.45 }}>
+              {t('usageSettings.settings.desktop.languageHint')}
+            </div>
           </div>
 
           <div>
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>主窗口右上角「关闭」按钮行为</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
+              {t('usageSettings.settings.desktop.closeActionLabel')}
+            </div>
             <select
               className="clean-input"
               value={prefs.closeAction}
-              onChange={e => void savePreferences({ closeAction: e.target.value as 'minimize_to_tray' | 'exit' }, '已更新窗口关闭行为')}
+              onChange={e =>
+                void savePreferences(
+                  { closeAction: e.target.value as 'minimize_to_tray' | 'exit' },
+                  t('usageSettings.settings.desktop.closeActionUpdatedToast')
+                )
+              }
             >
-              <option value="minimize_to_tray">最小化到系统托盘（保持后台代理常驻）</option>
-              <option value="exit">直接彻底退出程序</option>
+              <option value="minimize_to_tray">{t('usageSettings.settings.desktop.closeMinimize')}</option>
+              <option value="exit">{t('usageSettings.settings.desktop.closeExit')}</option>
             </select>
           </div>
 
           <div>
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>系统托盘图标「左键单击」动作</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
+              {t('usageSettings.settings.desktop.trayClickLabel')}
+            </div>
             <select
               className="clean-input"
               value={prefs.trayLeftClickAction}
-              onChange={e => void savePreferences({ trayLeftClickAction: e.target.value as 'toggle_flyout' | 'show_main' | 'toggle_mini' }, '已更新托盘点击动作')}
+              onChange={e =>
+                void savePreferences(
+                  { trayLeftClickAction: e.target.value as 'toggle_flyout' | 'show_main' | 'toggle_mini' },
+                  t('usageSettings.settings.desktop.trayClickUpdatedToast')
+                )
+              }
             >
-              <option value="toggle_flyout">呼出托盘快捷开关面板</option>
-              <option value="show_main">直接拉起主控制台窗口</option>
-              <option value="toggle_mini">切换置顶极简悬浮监控卡片</option>
+              <option value="toggle_flyout">{t('usageSettings.settings.desktop.trayToggleFlyout')}</option>
+              <option value="show_main">{t('usageSettings.settings.desktop.trayShowMain')}</option>
+              <option value="toggle_mini">{t('usageSettings.settings.desktop.trayToggleMini')}</option>
             </select>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-            <span style={{ fontSize: 12.5 }}>置顶极简悬浮监控窗（Always-on-Top）</span>
+            <span style={{ fontSize: 12.5 }}>{t('usageSettings.settings.desktop.miniCardLabel')}</span>
             <label className="nordic-switch">
               <input
                 type="checkbox"
                 checked={prefs.miniCardEnabled}
-                onChange={e => void savePreferences({ miniCardEnabled: e.target.checked }, e.target.checked ? '已开启置顶悬浮监控窗' : '已关闭置顶悬浮监控窗')}
+                onChange={e =>
+                  void savePreferences(
+                    { miniCardEnabled: e.target.checked },
+                    e.target.checked
+                      ? t('usageSettings.settings.desktop.miniCardOnToast')
+                      : t('usageSettings.settings.desktop.miniCardOffToast')
+                  )
+                }
               />
               <span className="nordic-slider" />
             </label>
@@ -326,8 +439,10 @@ export const SettingsView: React.FC<Props> = ({
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
             <div>
-              <div style={{ fontSize: 12.5 }}>允许后台外网探测（更新与纯净度情报）</div>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>关闭后进入零外联隐私模式，不影响代理转发</div>
+              <div style={{ fontSize: 12.5 }}>{t('usageSettings.settings.desktop.externalNetLabel')}</div>
+              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {t('usageSettings.settings.desktop.externalNetDesc')}
+              </div>
             </div>
             <label className="nordic-switch">
               <input
@@ -337,7 +452,11 @@ export const SettingsView: React.FC<Props> = ({
                   const res = await api.updateIsolation({ externalNetworkEnabled: e.target.checked });
                   setIsoSettings(res.settings);
                   await onReloadOverview();
-                  onToast(e.target.checked ? '已开启后台外网探测' : '已进入零外联隐私模式');
+                  onToast(
+                    e.target.checked
+                      ? t('usageSettings.settings.desktop.externalNetOnToast')
+                      : t('usageSettings.settings.desktop.externalNetOffToast')
+                  );
                 }}
               />
               <span className="nordic-slider" />
@@ -348,18 +467,23 @@ export const SettingsView: React.FC<Props> = ({
         <div className="surface-card surface-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <div>
-              <div className="card-title-sm">Antigravity 账号授权与配额自动刷新</div>
-              <div className="card-subtitle-sm">自动适配本机客户端并按设定频率静默刷新官方 5h / 7d 分组配额</div>
+              <div className="card-title-sm">{t('usageSettings.settings.oauth.title')}</div>
+              <div className="card-subtitle-sm">{t('usageSettings.settings.oauth.subtitle')}</div>
             </div>
             <span className={`pill-tag ${oauthDetected ? 'tag-emerald' : 'tag-amber'}`}>
-              {oauthDetected ? '✓ 已就绪' : '待检测'}
+              {oauthDetected ? t('usageSettings.settings.oauth.readyTag') : t('usageSettings.settings.oauth.pendingTag')}
             </span>
           </div>
 
           <div style={{ background: 'var(--bg-subtle)', borderRadius: 10, padding: '10px 12px', fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-            <div>当前状态：<strong style={{ color: oauthDetected ? 'var(--accent-emerald-text)' : 'var(--accent-amber-text)' }}>{oauthSourceLabel}</strong></div>
+            <div>
+              {t('usageSettings.settings.oauth.currentStatusLabel')}
+              <strong style={{ color: oauthDetected ? 'var(--accent-emerald-text)' : 'var(--accent-amber-text)' }}>
+                {oauthStatusText}
+              </strong>
+            </div>
             <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
-              首次通过「Google OAuth 授权」或「导入 RT」时将自动匹配并加密缓存于本地保险库，全程经独立出口节点请求，不暴露任何凭据。
+              {t('usageSettings.settings.oauth.vaultHint')}
             </div>
           </div>
 
@@ -372,7 +496,7 @@ export const SettingsView: React.FC<Props> = ({
               return (
                 <div>
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
-                    当前使用中账号配额自动刷新策略
+                    {t('usageSettings.settings.oauth.activePolicyLabel')}
                   </div>
                   <select
                     className="clean-input"
@@ -382,33 +506,39 @@ export const SettingsView: React.FC<Props> = ({
                       if (val === 'smart') {
                         void savePreferences(
                           { accountQuotaSmartRealtime: true, accountQuotaRefreshMinutes: 5 },
-                          '已启用智能准实时刷新（对话结束后数秒自动同步，空闲每 5 分钟巡检）'
+                          t('usageSettings.settings.oauth.activeSmartToast')
                         );
                       } else {
                         const mins = Number(val);
                         void savePreferences(
                           { accountQuotaSmartRealtime: false, accountQuotaRefreshMinutes: mins },
                           mins === 0
-                            ? '已关闭当前使用中账号的后台自动刷新'
-                            : `已设为每 ${mins} 分钟静默刷新当前使用中账号配额`
+                            ? t('usageSettings.settings.oauth.activeDisabledToast')
+                            : t('usageSettings.settings.oauth.activeFixedToast', {
+                                interval: tp('common.plural.minutes', mins)
+                              })
                         );
                       }
                     }}
                   >
-                    <option value="smart">智能准实时（推荐 · 对话后数秒自动刷新，空闲每 5 分钟巡检）</option>
-                    <option value="1">每 1 分钟（高频轮询）</option>
-                    <option value="2">每 2 分钟</option>
-                    <option value="5">每 5 分钟（均衡轮询）</option>
-                    <option value="10">每 10 分钟</option>
-                    <option value="15">每 15 分钟</option>
-                    <option value="30">每 30 分钟</option>
+                    <option value="smart">{t('usageSettings.settings.oauth.activeOptSmart')}</option>
+                    <option value="1">{t('usageSettings.settings.oauth.activeOpt1m')}</option>
+                    <option value="2">{t('usageSettings.settings.oauth.activeOpt2m')}</option>
+                    <option value="5">{t('usageSettings.settings.oauth.activeOpt5m')}</option>
+                    <option value="10">{t('usageSettings.settings.oauth.activeOpt10m')}</option>
+                    <option value="15">{t('usageSettings.settings.oauth.activeOpt15m')}</option>
+                    <option value="30">{t('usageSettings.settings.oauth.activeOpt30m')}</option>
                     {!smartRealtime && !presetActiveValues.includes(activeMins) && (
-                      <option value={String(activeMins)}>自定义：每 {activeMins} 分钟</option>
+                      <option value={String(activeMins)}>
+                        {t('usageSettings.settings.oauth.activeOptCustom', {
+                          interval: tp('common.plural.minutes', activeMins)
+                        })}
+                      </option>
                     )}
-                    <option value="0">关闭自动刷新（仅手动检活时刷新）</option>
+                    <option value="0">{t('usageSettings.settings.oauth.activeOptDisabled')}</option>
                   </select>
                   <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, lineHeight: 1.45 }}>
-                    智能准实时仅在激活席位产生真实推理流量后触发（流静默 4s 结算 / 长流 45s 兜底，分平台 30s~60s 防抖冷却，遇 429 自动退避），空闲零额外心跳。
+                    {t('usageSettings.settings.oauth.activePolicyHint')}
                   </div>
                 </div>
               );
@@ -421,14 +551,14 @@ export const SettingsView: React.FC<Props> = ({
               const presetInactiveValues = [0, 30, 60, 180, 360, 720, 1440];
               const inactiveModeValue = prefs.accountQuotaRefreshAll ? 'same' : String(inactiveMins);
               const formatInactiveLabel = (m: number) => {
-                if (m >= 1440 && m % 1440 === 0) return `${m / 1440} 天`;
-                if (m >= 60 && m % 60 === 0) return `${m / 60} 小时`;
-                return `${m} 分钟`;
+                if (m >= 1440 && m % 1440 === 0) return tp('common.plural.days', m / 1440);
+                if (m >= 60 && m % 60 === 0) return tp('common.plural.hours', m / 60);
+                return tp('common.plural.minutes', m);
               };
               return (
                 <div>
                   <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>
-                    非使用中（待命）账号自动刷新周期（串行 800ms 节流）
+                    {t('usageSettings.settings.oauth.inactivePolicyLabel')}
                   </div>
                   <select
                     className="clean-input"
@@ -438,39 +568,49 @@ export const SettingsView: React.FC<Props> = ({
                       if (val === 'same') {
                         void savePreferences(
                           { accountQuotaRefreshAll: true, inactiveAccountQuotaRefreshMinutes: 0 },
-                          '已设为非使用中账号按常规周期全量同步'
+                          t('usageSettings.settings.oauth.inactiveSameToast')
                         );
                       } else {
                         const mins = Number(val);
                         void savePreferences(
                           { accountQuotaRefreshAll: false, inactiveAccountQuotaRefreshMinutes: mins },
                           mins === 0
-                            ? '已设为非使用中账号仅走 7 天休眠保活'
-                            : `已设为非使用中账号每 ${formatInactiveLabel(mins)} 静默同步一次`
+                            ? t('usageSettings.settings.oauth.inactiveSleepToast')
+                            : t('usageSettings.settings.oauth.inactiveIntervalToast', {
+                                interval: formatInactiveLabel(mins)
+                              })
                         );
                       }
                     }}
                   >
-                    <option value="0">仅 7 天休眠保活（默认 · 最低风控）</option>
-                    <option value="30">每 30 分钟</option>
-                    <option value="60">每 1 小时（推荐 · 兼顾余量可见与低频安全）</option>
-                    <option value="180">每 3 小时</option>
-                    <option value="360">每 6 小时</option>
-                    <option value="720">每 12 小时</option>
-                    <option value="1440">每 24 小时（每天一次）</option>
+                    <option value="0">{t('usageSettings.settings.oauth.inactiveOptSleep')}</option>
+                    <option value="30">{t('usageSettings.settings.oauth.inactiveOpt30m')}</option>
+                    <option value="60">{t('usageSettings.settings.oauth.inactiveOpt1h')}</option>
+                    <option value="180">{t('usageSettings.settings.oauth.inactiveOpt3h')}</option>
+                    <option value="360">{t('usageSettings.settings.oauth.inactiveOpt6h')}</option>
+                    <option value="720">{t('usageSettings.settings.oauth.inactiveOpt12h')}</option>
+                    <option value="1440">{t('usageSettings.settings.oauth.inactiveOpt24h')}</option>
                     {!prefs.accountQuotaRefreshAll && inactiveMins > 0 && !presetInactiveValues.includes(inactiveMins) && (
-                      <option value={String(inactiveMins)}>自定义：每 {formatInactiveLabel(inactiveMins)}</option>
+                      <option value={String(inactiveMins)}>
+                        {t('usageSettings.settings.oauth.inactiveOptCustom', {
+                          interval: formatInactiveLabel(inactiveMins)
+                        })}
+                      </option>
                     )}
                     <option value="same">
                       {activeMins > 0
                         ? (smartRealtime
-                            ? `按兜底巡检同频（每 ${activeMins} 分钟 · 不参与实时流量触发）`
-                            : `与当前使用中账号同频（每 ${activeMins} 分钟 · 最高频）`)
-                        : '与当前使用中账号同频（当前已关闭）'}
+                            ? t('usageSettings.settings.oauth.inactiveOptSameSmart', {
+                                interval: tp('common.plural.minutes', activeMins)
+                              })
+                            : t('usageSettings.settings.oauth.inactiveOptSameFixed', {
+                                interval: tp('common.plural.minutes', activeMins)
+                              }))
+                        : t('usageSettings.settings.oauth.inactiveOptSameDisabled')}
                     </option>
                   </select>
                   <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, lineHeight: 1.45 }}>
-                    AT 有效期内自动复用令牌不重复换 RT；若多账号共用同一出口 IP，建议选择「每 1 小时」或更低频以降低 429 与关联风险。
+                    {t('usageSettings.settings.oauth.inactivePolicyHint')}
                   </div>
                 </div>
               );
@@ -484,7 +624,9 @@ export const SettingsView: React.FC<Props> = ({
               style={{ fontSize: 12 }}
               onClick={() => setShowAdvancedOAuth(v => !v)}
             >
-              {showAdvancedOAuth ? '▾ 收起高级开发者选项' : '▸ 高级开发者选项（自定义 OAuth Client，一般无需填写）'}
+              {showAdvancedOAuth
+                ? t('usageSettings.settings.oauth.advancedHideBtn')
+                : t('usageSettings.settings.oauth.advancedShowBtn')}
             </button>
 
             {showAdvancedOAuth && (
@@ -492,7 +634,7 @@ export const SettingsView: React.FC<Props> = ({
                 <input
                   className="clean-input mono"
                   style={{ height: 30, fontSize: 11.5 }}
-                  placeholder="自定义 OAuth Client ID（留空自动探测本机 Antigravity）"
+                  placeholder={t('usageSettings.settings.oauth.clientIdPlaceholder')}
                   value={cfgClientId}
                   onChange={e => setCfgClientId(e.target.value)}
                 />
@@ -500,18 +642,24 @@ export const SettingsView: React.FC<Props> = ({
                   type="password"
                   className="clean-input mono"
                   style={{ height: 30, fontSize: 11.5 }}
-                  placeholder={prefs.hasAgyOauthClientSecret ? '已加密保存 Secret（留空沿用）' : '自定义 OAuth Client Secret'}
+                  placeholder={
+                    prefs.hasAgyOauthClientSecret
+                      ? t('usageSettings.settings.oauth.clientSecretSavedPlaceholder')
+                      : t('usageSettings.settings.oauth.clientSecretPlaceholder')
+                  }
                   value={cfgClientSecret}
                   onChange={e => setCfgClientSecret(e.target.value)}
                 />
                 <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                   {(prefs.agyOauthClientId || prefs.hasAgyOauthClientSecret) && (
                     <button type="button" className="btn-pill btn-soft btn-sm" disabled={savingOAuth} onClick={handleResetAdvancedOAuth}>
-                      恢复自动适配
+                      {t('usageSettings.settings.oauth.resetAutoBtn')}
                     </button>
                   )}
                   <button type="submit" className="btn-pill btn-indigo btn-sm" disabled={savingOAuth}>
-                    {savingOAuth ? '保存中...' : '保存覆盖'}
+                    {savingOAuth
+                      ? t('usageSettings.settings.oauth.saving')
+                      : t('usageSettings.settings.oauth.saveOverrideBtn')}
                   </button>
                 </div>
               </form>
@@ -523,18 +671,20 @@ export const SettingsView: React.FC<Props> = ({
       {/* 3. 可选外部风控情报 API Key */}
       <div className="surface-card surface-card-pad" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div>
-          <div className="card-title-sm">可选纯净度深度情报 Key（默认零 Key 即可正常评估）</div>
+          <div className="card-title-sm">{t('usageSettings.settings.purityKeys.title')}</div>
           <div className="card-subtitle-sm">
-            默认内置 proxycheck.io + 阿里 DoH PTR + PeeringDB + RIPEstat + Spamhaus 零 Key 交叉评分；填入自有 Key 可叠加更细粒度的 FraudScore 与双 ISP 识别
+            {t('usageSettings.settings.purityKeys.subtitle')}
           </div>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
           <div style={{ background: 'var(--bg-subtle)', borderRadius: 11, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ fontSize: 12 }}>IPQualityScore (IPQS) Key</strong>
+              <strong style={{ fontSize: 12 }}>{t('usageSettings.settings.purityKeys.ipqsTitle')}</strong>
               <span className={`pill-tag pill-tag--xs ${isoSettings?.hasIpqsApiKey ? 'tag-emerald' : 'tag-neutral'}`}>
-                {isoSettings?.hasIpqsApiKey ? '已加密保存' : '未配置'}
+                {isoSettings?.hasIpqsApiKey
+                  ? t('usageSettings.settings.purityKeys.savedTag')
+                  : t('usageSettings.settings.purityKeys.notConfiguredTag')}
               </span>
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -542,7 +692,11 @@ export const SettingsView: React.FC<Props> = ({
                 className="clean-input mono"
                 type="password"
                 style={{ height: 30, fontSize: 11.5 }}
-                placeholder={isoSettings?.hasIpqsApiKey ? '已保存，输入可替换' : '可选 IPQS API Key'}
+                placeholder={
+                  isoSettings?.hasIpqsApiKey
+                    ? t('usageSettings.settings.purityKeys.savedReplacePlaceholder')
+                    : t('usageSettings.settings.purityKeys.ipqsPlaceholder')
+                }
                 value={ipqsKeyInput}
                 onChange={e => setIpqsKeyInput(e.target.value)}
               />
@@ -557,13 +711,13 @@ export const SettingsView: React.FC<Props> = ({
                     setIsoSettings(res.settings);
                     setIpqsKeyInput('');
                     await onReloadOverview();
-                    onToast('已加密保存 IPQS API Key');
+                    onToast(t('usageSettings.settings.purityKeys.ipqsSavedToast'));
                   } finally {
                     setSavingIpqs(false);
                   }
                 }}
               >
-                保存
+                {t('common.actions.save')}
               </button>
               {isoSettings?.hasIpqsApiKey && (
                 <button
@@ -576,13 +730,13 @@ export const SettingsView: React.FC<Props> = ({
                       const res = await api.updateIsolation({ ipqsApiKey: '__CLEAR__' });
                       setIsoSettings(res.settings);
                       await onReloadOverview();
-                      onToast('已清除 IPQS API Key');
+                      onToast(t('usageSettings.settings.purityKeys.ipqsClearedToast'));
                     } finally {
                       setSavingIpqs(false);
                     }
                   }}
                 >
-                  清除
+                  {t('usageSettings.settings.purityKeys.clearBtn')}
                 </button>
               )}
             </div>
@@ -590,9 +744,11 @@ export const SettingsView: React.FC<Props> = ({
 
           <div style={{ background: 'var(--bg-subtle)', borderRadius: 11, padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <strong style={{ fontSize: 12 }}>ipapi.is 完整版 Key（双 ISP 识别）</strong>
+              <strong style={{ fontSize: 12 }}>{t('usageSettings.settings.purityKeys.ipApiIsTitle')}</strong>
               <span className={`pill-tag pill-tag--xs ${isoSettings?.hasIpApiIsKey ? 'tag-emerald' : 'tag-neutral'}`}>
-                {isoSettings?.hasIpApiIsKey ? '已加密保存' : '未配置'}
+                {isoSettings?.hasIpApiIsKey
+                  ? t('usageSettings.settings.purityKeys.savedTag')
+                  : t('usageSettings.settings.purityKeys.notConfiguredTag')}
               </span>
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -600,7 +756,11 @@ export const SettingsView: React.FC<Props> = ({
                 className="clean-input mono"
                 type="password"
                 style={{ height: 30, fontSize: 11.5 }}
-                placeholder={isoSettings?.hasIpApiIsKey ? '已保存，输入可替换' : '可选 ipapi.is API Key'}
+                placeholder={
+                  isoSettings?.hasIpApiIsKey
+                    ? t('usageSettings.settings.purityKeys.savedReplacePlaceholder')
+                    : t('usageSettings.settings.purityKeys.ipApiIsPlaceholder')
+                }
                 value={ipApiIsKeyInput}
                 onChange={e => setIpApiIsKeyInput(e.target.value)}
               />
@@ -615,13 +775,13 @@ export const SettingsView: React.FC<Props> = ({
                     setIsoSettings(res.settings);
                     setIpApiIsKeyInput('');
                     await onReloadOverview();
-                    onToast('已加密保存 ipapi.is API Key');
+                    onToast(t('usageSettings.settings.purityKeys.ipApiIsSavedToast'));
                   } finally {
                     setSavingIpApiIs(false);
                   }
                 }}
               >
-                保存
+                {t('common.actions.save')}
               </button>
               {isoSettings?.hasIpApiIsKey && (
                 <button
@@ -634,13 +794,13 @@ export const SettingsView: React.FC<Props> = ({
                       const res = await api.updateIsolation({ ipApiIsKey: '__CLEAR__' });
                       setIsoSettings(res.settings);
                       await onReloadOverview();
-                      onToast('已清除 ipapi.is API Key');
+                      onToast(t('usageSettings.settings.purityKeys.ipApiIsClearedToast'));
                     } finally {
                       setSavingIpApiIs(false);
                     }
                   }}
                 >
-                  清除
+                  {t('usageSettings.settings.purityKeys.clearBtn')}
                 </button>
               )}
             </div>
@@ -652,9 +812,13 @@ export const SettingsView: React.FC<Props> = ({
       <div className="surface-card surface-card-pad">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
           <div>
-            <div className="card-title-sm">本地存储维护 &amp; 独立命令行工具 (<span className="mono">aph</span>)</div>
+            <div className="card-title-sm">
+              {t('usageSettings.settings.storage.title')} (<span className="mono">aph</span>)
+            </div>
             <div className="card-subtitle-sm">
-              一键清理失效接管备份与临时残片（绝对保留 <span className="mono">state.json / vault.key</span> 与多开隔离目录）
+              {t('usageSettings.settings.storage.subtitlePrefix')}
+              <span className="mono">state.json / vault.key</span>
+              {t('usageSettings.settings.storage.subtitleSuffix')}
             </div>
           </div>
           <button
@@ -663,38 +827,40 @@ export const SettingsView: React.FC<Props> = ({
             disabled={cleaningStorage}
             onClick={handleCleanupStorage}
           >
-            {cleaningStorage ? '清理中...' : '安全清理失效备份与临时文件'}
+            {cleaningStorage
+              ? t('usageSettings.settings.storage.cleaning')
+              : t('usageSettings.settings.storage.cleanupBtn')}
           </button>
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: 16 }}>
           <div style={{ background: 'var(--bg-subtle)', borderRadius: 12, padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-              <span style={{ color: 'var(--text-muted)' }}>配置根目录</span>
+              <span style={{ color: 'var(--text-muted)' }}>{t('usageSettings.settings.storage.hubDirLabel')}</span>
               <span className="mono" style={{ fontSize: 11 }}>{storageStats?.hubDir ?? '~/.agent-proxy-hub'}</span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8, marginTop: 4 }}>
               <div>
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>总占用</div>
+                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{t('usageSettings.settings.storage.totalBytesLabel')}</div>
                 <div className="num" style={{ fontWeight: 700, fontSize: 13 }}>{formatBytes(storageStats?.totalBytes ?? 0)}</div>
               </div>
               <div>
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>备份文件</div>
+                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{t('usageSettings.settings.storage.backupFilesLabel')}</div>
                 <div className="num" style={{ fontWeight: 700, fontSize: 13 }}>{storageStats?.takeoverBackupCount ?? 0}</div>
               </div>
               <div>
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>临时残片</div>
+                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{t('usageSettings.settings.storage.tempFilesLabel')}</div>
                 <div className="num" style={{ fontWeight: 700, fontSize: 13 }}>{storageStats?.tempFileCount ?? 0}</div>
               </div>
               <div>
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>多开目录</div>
+                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{t('usageSettings.settings.storage.profilesLabel')}</div>
                 <div className="num" style={{ fontWeight: 700, fontSize: 13 }}>{storageStats?.profileCount ?? 0}</div>
               </div>
             </div>
           </div>
 
           <div className="code-surface" style={{ fontSize: 11.5, padding: '10px 14px' }}>
-            {`# aph 自动化命令行工具（支持 --json 输出，自动绕过外部系统代理）\naph status --json\naph bind cursor <nodeId> --fallback <backupNodeId>\naph takeover windsurf on && aph verify --all`}
+            {`${t('usageSettings.settings.storage.cliComment')}\naph status --json\naph bind cursor <nodeId> --fallback <backupNodeId>\naph takeover windsurf on && aph verify --all`}
           </div>
         </div>
       </div>

@@ -873,6 +873,9 @@ pub struct HubUiPreferences {
     /// 使用中账号是否启用「流量感知智能准实时刷新」（随对话流量自动防抖刷新，空闲退回常规周期；默认 true）
     #[serde(default = "default_account_quota_smart_realtime")]
     pub account_quota_smart_realtime: bool,
+    /// 界面语言偏好（"system" | "zh-CN" | "en" | "ru"；全新安装默认 "system"，旧版缺省迁移为 "zh-CN"）
+    #[serde(default)]
+    pub language: String,
 }
 
 fn default_account_quota_refresh_minutes() -> i32 {
@@ -881,6 +884,61 @@ fn default_account_quota_refresh_minutes() -> i32 {
 
 fn default_account_quota_smart_realtime() -> bool {
     true
+}
+
+/// 将任意界面语言偏好规范化为受支持的四态值："system" | "zh-CN" | "en" | "ru"
+pub fn normalize_language_pref(raw: &str) -> &'static str {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("zh")
+        || t.eq_ignore_ascii_case("zh-cn")
+        || t.eq_ignore_ascii_case("zh_cn")
+        || t.eq_ignore_ascii_case("zh-hans")
+    {
+        "zh-CN"
+    } else if t.eq_ignore_ascii_case("ru")
+        || t.len() >= 3
+            && (t[..3].eq_ignore_ascii_case("ru-") || t[..3].eq_ignore_ascii_case("ru_"))
+    {
+        "ru"
+    } else if t.eq_ignore_ascii_case("en")
+        || t.len() >= 3
+            && (t[..3].eq_ignore_ascii_case("en-") || t[..3].eq_ignore_ascii_case("en_"))
+    {
+        "en"
+    } else {
+        "system"
+    }
+}
+
+/// 综合偏好设置与 HTTP Accept-Language 头解析最终展示语言："zh-CN" | "en" | "ru"
+pub fn resolve_ui_locale(pref: &str, accept_language: Option<&str>) -> &'static str {
+    match normalize_language_pref(pref) {
+        "zh-CN" => "zh-CN",
+        "en" => "en",
+        "ru" => "ru",
+        _ => {
+            if let Some(al) = accept_language {
+                for item in al.split(',') {
+                    let tag = item
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if tag.starts_with("ru") {
+                        return "ru";
+                    }
+                    if tag.starts_with("zh") {
+                        return "zh-CN";
+                    }
+                    if tag.starts_with("en") {
+                        return "en";
+                    }
+                }
+            }
+            "en"
+        }
+    }
 }
 
 impl Default for HubUiPreferences {
@@ -908,6 +966,7 @@ impl Default for HubUiPreferences {
             account_quota_refresh_all: false,
             inactive_account_quota_refresh_minutes: 0,
             account_quota_smart_realtime: default_account_quota_smart_realtime(),
+            language: "system".to_string(),
         }
     }
 }
@@ -965,6 +1024,15 @@ impl HubUiPreferences {
                 .clamp(0, 10080),
             account_quota_smart_realtime: self.account_quota_smart_realtime
                 && self.account_quota_refresh_minutes > 0,
+            language: if self.language.trim().is_empty() {
+                if self.last_run_version.is_some() {
+                    "zh-CN".to_string()
+                } else {
+                    "system".to_string()
+                }
+            } else {
+                normalize_language_pref(&self.language).to_string()
+            },
         }
     }
 }

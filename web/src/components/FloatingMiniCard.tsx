@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api, OverviewResponse, connectOverviewStream, formatBytes, formatRate } from '../api';
+import { useI18n } from '../i18n';
 import { NativeBridgePayload, isDesktopShell, sendWindowCommand, subscribeMiniVisibility } from '../windowBridge';
 import { BrandLogoIcon, SeatBrandIcon, WinCloseIcon } from './Icons';
 
 export const FloatingMiniCard: React.FC = () => {
+  const { t, translateBackend } = useI18n();
   const inFlightRef = useRef(false);
   const [visible, setVisible] = useState<boolean>(
     () => !isDesktopShell() || new URLSearchParams(window.location.search).get('shown') === '1'
@@ -116,15 +118,15 @@ export const FloatingMiniCard: React.FC = () => {
           <button
             type="button"
             className="mini-ctrl-btn"
-            title="回到主控制台"
+            title={t('common.mini.openMainTitle')}
             onClick={() => postMini({ type: 'mini:openMain' })}
           >
-            主页
+            {t('common.actions.home')}
           </button>
           <button
             type="button"
             className="mini-ctrl-btn mini-close"
-            title="隐藏悬浮监控卡片"
+            title={t('common.mini.closeTitle')}
             onClick={() => postMini({ type: 'mini:close' })}
           >
             <WinCloseIcon />
@@ -133,7 +135,7 @@ export const FloatingMiniCard: React.FC = () => {
       </div>
 
       <div className="mini-metrics-row num">
-        <span>实时 ↑{formatRate(txSec)} ↓{formatRate(rxSec)}</span>
+        <span>{t('common.mini.livePrefix')} ↑{formatRate(txSec)} ↓{formatRate(rxSec)}</span>
         {agyVerifyPending.length > 0 ? (
           <button
             type="button"
@@ -141,12 +143,14 @@ export const FloatingMiniCard: React.FC = () => {
             style={{ padding: '1px 7px', fontSize: 10, border: 'none', cursor: 'pointer' }}
             title={
               activeAgyNeedsVerify
-                ? '当前使用中的 Antigravity 账号需完成 Google 验证，点击回到主控台一键隔离过验'
-                : `检测到 ${agyVerifyPending.length} 个 Antigravity 账号需完成验证，点击回主控台处理`
+                ? t('common.mini.activeVerifyTitle')
+                : t('common.mini.pendingVerifyTitle', { count: agyVerifyPending.length })
             }
             onClick={() => postMini({ type: 'mini:openMain' })}
           >
-            {activeAgyNeedsVerify ? '⚠ 当前号需验证' : `⚠ ${agyVerifyPending.length} 号待验证`}
+            {activeAgyNeedsVerify
+              ? t('common.mini.activeVerifyChip')
+              : t('common.mini.pendingVerifyChip', { count: agyVerifyPending.length })}
           </button>
         ) : data?.quotaSummary ? (
           <span
@@ -154,22 +158,22 @@ export const FloatingMiniCard: React.FC = () => {
             style={{ padding: '1px 6px', fontSize: 10 }}
           >
             {data.quotaSummary.headlineTone === 'ok'
-              ? `${activeConns} 并发`
-              : data.quotaSummary.headlineStatus}
+              ? t('common.mini.concurrent', { count: activeConns })
+              : translateBackend(data.quotaSummary.headlineStatus)}
           </span>
         ) : (
           <span className="pill-tag tag-indigo" style={{ padding: '1px 6px', fontSize: 10 }}>
-            {activeConns} 并发
+            {t('common.mini.concurrent', { count: activeConns })}
           </span>
         )}
       </div>
 
       <div className="mini-seat-list">
         {activeSeats.length === 0 ? (
-          <div className="mini-empty-row">当前暂无开启的独立出口席位</div>
+          <div className="mini-empty-row">{t('common.mini.emptySeats')}</div>
         ) : (
           activeSeats.map(s => {
-            const snap = snaps.find(t => t.seatId === s.id);
+            const snap = snaps.find(tSnap => tSnap.seatId === s.id);
             const bound = data?.nodes.find(n => n.id === s.boundNodeId);
             return (
               <div key={s.id} className="mini-seat-item">
@@ -182,7 +186,7 @@ export const FloatingMiniCard: React.FC = () => {
                   <span className="num" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                     {snap
                       ? formatBytes(snap.bytesTx + snap.bytesRx)
-                      : (bound?.exitIp ? (privacyMode ? '已隐藏' : bound.exitIp) : '直出')}
+                      : (bound?.exitIp ? (privacyMode ? t('common.mini.hiddenValue') : bound.exitIp) : t('common.mini.directShort'))}
                   </span>
                   <label className="mini-tiny-switch">
                     <input

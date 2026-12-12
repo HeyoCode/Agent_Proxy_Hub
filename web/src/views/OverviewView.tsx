@@ -14,6 +14,7 @@ import {
   ShieldCheckIcon
 } from '../components/Icons';
 import { SegmentedTabs } from '../components/SegmentedTabs';
+import { useI18n } from '../i18n';
 import { maskIp } from '../privacy';
 
 interface Props {
@@ -73,6 +74,7 @@ export const OverviewView: React.FC<Props> = ({
   onOpenBatch,
   onGoStats
 }) => {
+  const { t, tp, translateBackend, translateNodeName } = useI18n();
   const [chartRange, setChartRange] = useState<'today' | '7d'>('today');
   const [stats, setStats] = useState<UsageDashboardResponse | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -122,14 +124,14 @@ export const OverviewView: React.FC<Props> = ({
       if (mode === 'frequency') {
         await api.updatePreferences({ seatSortMode: 'frequency' });
         await onReload();
-        onToast('已切换为按使用频率自动排序');
+        onToast(t('overview.seats.sortFrequencyToast'));
       } else {
         await api.reorderSeats(data.seats.map(s => s.id));
         await onReload();
-        onToast('已切换为手动排序 · 拖拽任意席位图标即可调整位置');
+        onToast(t('overview.seats.sortManualToast'));
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '切换排序模式失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.seats.sortFailedToast'));
     } finally {
       setSavingSeatOrder(false);
     }
@@ -154,9 +156,9 @@ export const OverviewView: React.FC<Props> = ({
     try {
       await api.reorderSeats(ids);
       await onReload();
-      onToast('已保存手动席位排序（可随时切回按频率自动）');
+      onToast(t('overview.seats.reorderSavedToast'));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '保存席位排序失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.seats.reorderFailedToast'));
     } finally {
       setSavingSeatOrder(false);
     }
@@ -211,9 +213,9 @@ export const OverviewView: React.FC<Props> = ({
       const next = !allEnabled;
       await api.toggleAllSeats(next);
       await onReload();
-      onToast(next ? '已开启全部 AI 席位独立端口' : '已暂停全部 AI 席位监听');
+      onToast(next ? t('overview.controls.allEnabledToast') : t('overview.controls.allPausedToast'));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '批量切换席位失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.controls.toggleAllFailedToast'));
     } finally {
       setTogglingAll(false);
     }
@@ -224,9 +226,9 @@ export const OverviewView: React.FC<Props> = ({
       const next = !seat.enabled;
       await api.updateSeat(seat.id, { enabled: next });
       await onReload();
-      onToast(`${seat.name} 已${next ? '启用' : '暂停'}`);
+      onToast(t(next ? 'overview.controls.seatEnabledToast' : 'overview.controls.seatPausedToast', { name: seat.name }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '切换席位状态失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.controls.toggleSeatFailedToast'));
     }
   }
 
@@ -236,9 +238,9 @@ export const OverviewView: React.FC<Props> = ({
     try {
       await api.updateIsolation({ [key]: next });
       await onReload();
-      onToast(`${label}已${next ? '开启' : '关闭'}`);
+      onToast(t(next ? 'overview.controls.isolationEnabledToast' : 'overview.controls.isolationDisabledToast', { label }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : `更新${label}失败`);
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.controls.isolationUpdateFailedToast', { label }));
     } finally {
       if (key === 'enableIpv6') setTogglingIpv6(false);
     }
@@ -248,13 +250,21 @@ export const OverviewView: React.FC<Props> = ({
     const raw = stats?.timeline ?? [];
     if (raw.length === 0) {
       return chartRange === '7d'
-        ? ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(label => ({ label, tokens: 0, requests: 0, costUsd: 0 }))
+        ? [
+            t('overview.chart.weekdays.mon'),
+            t('overview.chart.weekdays.tue'),
+            t('overview.chart.weekdays.wed'),
+            t('overview.chart.weekdays.thu'),
+            t('overview.chart.weekdays.fri'),
+            t('overview.chart.weekdays.sat'),
+            t('overview.chart.weekdays.sun')
+          ].map(label => ({ label, tokens: 0, requests: 0, costUsd: 0 }))
         : ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00', '23:00'].map(label => ({ label, tokens: 0, requests: 0, costUsd: 0 }));
     }
 
     if (raw.length <= 8) {
       return raw.map(pt => ({
-        label: pt.label,
+        label: translateBackend(pt.label),
         tokens: pt.totalTokens,
         requests: pt.requests,
         costUsd: pt.costUsd
@@ -266,14 +276,14 @@ export const OverviewView: React.FC<Props> = ({
     for (let i = 0; i < raw.length; i += chunk) {
       const slice = raw.slice(i, i + chunk);
       buckets.push({
-        label: slice[0].label,
+        label: translateBackend(slice[0].label),
         tokens: slice.reduce((acc, x) => acc + x.totalTokens, 0),
         requests: slice.reduce((acc, x) => acc + x.requests, 0),
         costUsd: slice.reduce((acc, x) => acc + x.costUsd, 0)
       });
     }
     return buckets;
-  }, [stats, chartRange]);
+  }, [stats, chartRange, t, translateBackend]);
 
   const maxTokens = Math.max(1, ...chartPoints.map(p => p.tokens));
   const peakIdx = chartPoints.reduce((best, p, i, arr) => (p.tokens > arr[best].tokens ? i : best), 0);
@@ -314,7 +324,7 @@ export const OverviewView: React.FC<Props> = ({
   const slot2 = topoSlice[2];
   const slot3 = topoSlice[3];
 
-  const nicShort = data.lockedNic ? data.lockedNic.name : '物理网卡待命';
+  const nicShort = data.lockedNic ? data.lockedNic.name : t('overview.controls.nicStandby');
 
   const renderControlNode = (
     title: string,
@@ -359,14 +369,14 @@ export const OverviewView: React.FC<Props> = ({
             <div>
               <div className="alert-title-row">
                 {needsNodeSetup ? <AlertCircleIcon size={17} /> : <ShieldCheckIcon size={17} />}
-                <span>{needsNodeSetup ? '独立专线待配置' : '物理硬件直出隔离稳态'}</span>
+                <span>{needsNodeSetup ? t('overview.banner.needsSetupTitle') : t('overview.banner.healthyTitle')}</span>
               </div>
               <div className="alert-body-text">
                 {offlineEnabledSeat
-                  ? `${offlineEnabledSeat.name} 所绑线路离线，熔断锁已阻止流量泄漏至本地。`
+                  ? t('overview.banner.offlineSeatDesc', { name: offlineEnabledSeat.name })
                   : needsNodeSetup
-                    ? '当前仅启用本地物理直出，导入静态 SOCKS5 / HTTP 专线后即可分应用独立 IP。'
-                    : `已自动绕过 ${data.excludedVirtualNics.length} 个虚拟隧道网卡，系统全局代理零改动。`}
+                    ? t('overview.banner.needsSetupDesc')
+                    : tp('overview.banner.healthyDesc', data.excludedVirtualNics.length)}
               </div>
             </div>
             <button
@@ -374,7 +384,7 @@ export const OverviewView: React.FC<Props> = ({
               className="btn-pill btn-white btn-sm"
               onClick={needsNodeSetup ? onOpenBatch : onGoStats}
             >
-              {needsNodeSetup ? '导入线路' : '查看用量'}
+              {needsNodeSetup ? t('overview.banner.importNodesBtn') : t('overview.banner.viewUsageBtn')}
             </button>
           </div>
 
@@ -382,16 +392,16 @@ export const OverviewView: React.FC<Props> = ({
           <div className="surface-card surface-card-pad" style={{ flex: '1 1 auto', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div>
-                <span className="card-title-sm">Token 消耗趋势</span>
-                <span className="card-subtitle-sm" style={{ marginLeft: 6 }}>(免解密会话日志)</span>
+                <span className="card-title-sm">{t('overview.chart.title')}</span>
+                <span className="card-subtitle-sm" style={{ marginLeft: 6 }}>{t('overview.chart.subtitle')}</span>
               </div>
               <SegmentedTabs
                 size="sm"
                 value={chartRange}
                 onChange={setChartRange}
                 items={[
-                  { value: 'today', label: '今日' },
-                  { value: '7d', label: '7 天' }
+                  { value: 'today', label: t('overview.chart.rangeToday') },
+                  { value: '7d', label: t('overview.chart.range7d') }
                 ]}
               />
             </div>
@@ -471,10 +481,10 @@ export const OverviewView: React.FC<Props> = ({
                   }}
                 >
                   <div className="num" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                    {activePoint.label} · {activePoint.requests} 次请求
+                    {activePoint.label} · {tp('overview.chart.requestsCount', activePoint.requests)}
                   </div>
                   <div className="num" style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-primary)' }}>
-                    {activePoint.tokens > 0 ? `${formatCompactTokens(activePoint.tokens)} Tokens` : '0 Tokens'}
+                    {t('overview.chart.tokensValue', { value: activePoint.tokens > 0 ? formatCompactTokens(activePoint.tokens) : '0' })}
                   </div>
                 </div>
               )}
@@ -486,7 +496,7 @@ export const OverviewView: React.FC<Props> = ({
         <div className="surface-card controls-card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <div className="card-title-sm">独立分流总控</div>
+              <div className="card-title-sm">{t('overview.controls.title')}</div>
               {topoTotalPages > 1 && (
                 <div
                   style={{
@@ -502,7 +512,7 @@ export const OverviewView: React.FC<Props> = ({
                 >
                   <button
                     type="button"
-                    aria-label="上一页应用"
+                    aria-label={t('overview.controls.prevPageAria')}
                     style={{
                       border: 'none',
                       background: 'transparent',
@@ -526,7 +536,7 @@ export const OverviewView: React.FC<Props> = ({
                   </span>
                   <button
                     type="button"
-                    aria-label="下一页应用"
+                    aria-label={t('overview.controls.nextPageAria')}
                     style={{
                       border: 'none',
                       background: 'transparent',
@@ -553,12 +563,12 @@ export const OverviewView: React.FC<Props> = ({
                 <span style={{ fontSize: 12, fontWeight: 600, color: data.isolation.enableIpv6 ? 'var(--accent-indigo)' : 'var(--text-secondary)' }}>
                   IPv6
                 </span>
-                <label className="nordic-switch" title="开启/关闭 IPv6 双栈代理与物理网卡直绑（默认关闭以防 IPv6 泄漏与单栈代理卡顿）">
+                <label className="nordic-switch" title={t('overview.controls.ipv6SwitchTooltip')}>
                   <input
                     type="checkbox"
                     checked={data.isolation.enableIpv6}
                     disabled={togglingIpv6}
-                    onChange={() => handleToggleIsolation('enableIpv6', 'IPv6 双栈转发')}
+                    onChange={() => handleToggleIsolation('enableIpv6', t('overview.controls.isolationIpv6Label'))}
                   />
                   <span className="nordic-slider" />
                 </label>
@@ -566,9 +576,9 @@ export const OverviewView: React.FC<Props> = ({
               <div style={{ width: 1, height: 14, background: 'var(--divider)' }} aria-hidden="true" />
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  {allEnabled ? '全部开启' : '一键全开'}
+                  {allEnabled ? t('overview.controls.allOn') : t('overview.controls.enableAll')}
                 </span>
-                <label className="nordic-switch" title="一键启停全部 AI 席位端口">
+                <label className="nordic-switch" title={t('overview.controls.toggleAllTooltip')}>
                   <input
                     type="checkbox"
                     checked={allEnabled}
@@ -587,8 +597,8 @@ export const OverviewView: React.FC<Props> = ({
                 slot0.name,
                 `:${slot0.localPort}`,
                 slot0.enabled,
-                '已启用',
-                '点击启用',
+                t('overview.controls.seatOn'),
+                t('overview.controls.seatOff'),
                 () => onSelectSeat(slot0.id),
                 () => handleToggleSeat(slot0),
                 selectedSeatId === slot0.id
@@ -597,20 +607,20 @@ export const OverviewView: React.FC<Props> = ({
                 slot1.name,
                 `:${slot1.localPort}`,
                 slot1.enabled,
-                '已启用',
-                '点击启用',
+                t('overview.controls.seatOn'),
+                t('overview.controls.seatOff'),
                 () => onSelectSeat(slot1.id),
                 () => handleToggleSeat(slot1),
                 selectedSeatId === slot1.id
               ) : <div style={{ minHeight: 58 }} />}
               {renderControlNode(
-                'SNI 域名还原',
-                data.isolation.tlsSniRecoveryEnabled ? '198.18 自动剥离' : '已暂停',
+                t('overview.controls.sniTitle'),
+                data.isolation.tlsSniRecoveryEnabled ? t('overview.controls.sniSubOn') : t('overview.controls.sniSubOff'),
                 data.isolation.tlsSniRecoveryEnabled,
-                '还原中',
-                '点击开启',
+                t('overview.controls.sniActionOn'),
+                t('overview.controls.sniActionOff'),
                 null,
-                () => handleToggleIsolation('tlsSniRecoveryEnabled', 'TLS SNI 还原'),
+                () => handleToggleIsolation('tlsSniRecoveryEnabled', t('overview.controls.isolationSniLabel')),
                 false
               )}
             </div>
@@ -689,10 +699,10 @@ export const OverviewView: React.FC<Props> = ({
 
               <div style={{ textAlign: 'center', marginTop: -12 }}>
                 <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-primary)' }}>
-                  物理出口 · {nicShort}
+                  {t('overview.controls.physicalExitLabel', { nic: nicShort })}
                 </div>
                 <div className="num" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                  {data.lockedNic?.iPv4Address ? maskIp(data.lockedNic.iPv4Address, privacyMode) : '直绑硬件接口'}
+                  {data.lockedNic?.iPv4Address ? maskIp(data.lockedNic.iPv4Address, privacyMode) : t('overview.controls.directHardwareNic')}
                 </div>
               </div>
             </div>
@@ -702,8 +712,8 @@ export const OverviewView: React.FC<Props> = ({
                 slot2.name,
                 `:${slot2.localPort}`,
                 slot2.enabled,
-                '已启用',
-                '点击启用',
+                t('overview.controls.seatOn'),
+                t('overview.controls.seatOff'),
                 () => onSelectSeat(slot2.id),
                 () => handleToggleSeat(slot2),
                 selectedSeatId === slot2.id
@@ -712,20 +722,20 @@ export const OverviewView: React.FC<Props> = ({
                 slot3.name,
                 `:${slot3.localPort}`,
                 slot3.enabled,
-                '已启用',
-                '点击启用',
+                t('overview.controls.seatOn'),
+                t('overview.controls.seatOff'),
                 () => onSelectSeat(slot3.id),
                 () => handleToggleSeat(slot3),
                 selectedSeatId === slot3.id
               ) : <div style={{ minHeight: 58 }} />}
               {renderControlNode(
-                '防串熔断锁',
-                data.isolation.globalKillSwitch ? '断线绝不回退' : '未锁定',
+                t('overview.controls.killSwitchTitle'),
+                data.isolation.globalKillSwitch ? t('overview.controls.killSwitchSubOn') : t('overview.controls.killSwitchSubOff'),
                 data.isolation.globalKillSwitch,
-                '已锁死',
-                '点击锁定',
+                t('overview.controls.killSwitchActionOn'),
+                t('overview.controls.killSwitchActionOff'),
                 null,
-                () => handleToggleIsolation('globalKillSwitch', '全局防串 IP 熔断锁'),
+                () => handleToggleIsolation('globalKillSwitch', t('overview.controls.isolationKillSwitchLabel')),
                 false
               )}
             </div>
@@ -748,10 +758,10 @@ export const OverviewView: React.FC<Props> = ({
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '0 2px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  AI 应用独立出口席位（共 {data.seats.length} 款支持应用）
+                  {tp('overview.seats.sectionHeading', data.seats.length)}
                 </span>
                 <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {seatSortMode === 'frequency' ? '按使用频率自动排序 · 可直接拖拽调整' : '手动排序中 · 拖拽卡片即时保存'}
+                  {seatSortMode === 'frequency' ? t('overview.seats.sortFrequencyHint') : t('overview.seats.sortManualHint')}
                 </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -759,8 +769,8 @@ export const OverviewView: React.FC<Props> = ({
                   value={seatSortMode}
                   onChange={m => void handleChangeSeatSortMode(m)}
                   items={[
-                    { value: 'frequency', label: '按频率自动' },
-                    { value: 'manual', label: '手动排序' }
+                    { value: 'frequency', label: t('overview.seats.sortFrequencyTab') },
+                    { value: 'manual', label: t('overview.seats.sortManualTab') }
                   ]}
                 />
                 {collapsibleCount > 0 && (
@@ -770,7 +780,7 @@ export const OverviewView: React.FC<Props> = ({
                     style={{ height: 28, fontSize: 11.5 }}
                     onClick={() => setShowAllSeats(v => !v)}
                   >
-                    {showAllSeats ? '收起至常用席位' : `展开全部 ${unhiddenSeats.length} 款应用 (+${collapsibleCount})`}
+                    {showAllSeats ? t('overview.seats.collapseBtn') : t('overview.seats.expandAllBtn', { total: unhiddenSeats.length, extra: collapsibleCount })}
                   </button>
                 )}
               </div>
@@ -778,18 +788,19 @@ export const OverviewView: React.FC<Props> = ({
             <div className="seat-gauges-grid">
               {visibleSeats.map(seat => {
           const bound = data.nodes.find(n => n.id === seat.boundNodeId);
+          const boundNodeLabel = bound ? translateNodeName(bound.name) : t('overview.seats.unboundNode');
           const isSelected = seat.id === selectedSeatId;
           const isOffline = seat.enabled && bound?.status === 'offline';
 
           let progress = 0.16;
           let ringColor = '#CBD3E6';
-          let centerText = '待命';
+          let centerText = t('overview.seats.ringStandby');
 
           if (seat.enabled) {
             if (isOffline) {
               progress = 0.24;
               ringColor = '#F27973';
-              centerText = '超时';
+              centerText = t('overview.seats.ringTimeout');
             } else if (bound?.latencyMs) {
               const ms = bound.latencyMs;
               if (ms >= 1500) {
@@ -803,7 +814,7 @@ export const OverviewView: React.FC<Props> = ({
             } else {
               progress = 0.68;
               ringColor = '#4A56E2';
-              centerText = '在线';
+              centerText = t('overview.seats.ringOnline');
             }
           }
 
@@ -848,7 +859,7 @@ export const OverviewView: React.FC<Props> = ({
             >
               <span
                 className="seat-drag-grip"
-                title={seat.isPinned ? '已置顶 · 按住拖拽可调整席位顺序' : '按住拖拽可手动调整席位顺序'}
+                title={seat.isPinned ? t('overview.seats.dragPinnedTooltip') : t('overview.seats.dragTooltip')}
                 aria-hidden="true"
               >
                 <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor">
@@ -890,7 +901,7 @@ export const OverviewView: React.FC<Props> = ({
 
               <div
                 className="num"
-                title={`:${seat.localPort} · ${bound?.name ?? '未绑定线路'}`}
+                title={`:${seat.localPort} · ${boundNodeLabel}`}
                 style={{
                   fontSize: 11,
                   color: 'var(--text-muted)',
@@ -900,7 +911,7 @@ export const OverviewView: React.FC<Props> = ({
                   whiteSpace: 'nowrap'
                 }}
               >
-                :{seat.localPort} · {bound?.name ?? '未绑定线路'}
+                :{seat.localPort} · {boundNodeLabel}
               </div>
             </button>
           );

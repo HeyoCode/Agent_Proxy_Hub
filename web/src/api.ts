@@ -160,6 +160,7 @@ export interface HubUiPreferences {
   accountQuotaRefreshAll?: boolean;
   inactiveAccountQuotaRefreshMinutes?: number;
   accountQuotaSmartRealtime?: boolean;
+  language?: 'system' | 'zh-CN' | 'en' | 'ru' | string;
 }
 
 export interface AccountQuotaBucket {
@@ -241,16 +242,33 @@ export function normalizeAgyQuotaBuckets(quota?: AccountQuotaSnapshot | null): N
  * - 满额 100% 且处于 Google 满窗口惰性占位（resetAt - fetchedAt ≈ 5h 或 7d，或无 resetAt）时统一展示「满额待用」
  * - 已启动消耗（< 100%）且带 resetAt 时，直接基于当前本机时钟 nowMs 实时倒数，不必等待下一次 30m 刷新才跳动
  */
+let activeApiLocale: 'zh-CN' | 'en' | 'ru' = 'zh-CN';
+
+export function setActiveApiLocale(locale: 'zh-CN' | 'en' | 'ru'): void {
+  activeApiLocale = locale;
+}
+
+export function getActiveApiLocale(): 'zh-CN' | 'en' | 'ru' {
+  return activeApiLocale;
+}
+
 export function formatQuotaBucketResetLabel(
   bucket: AccountQuotaBucket,
   fetchedAtIso?: string | null,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  locale: 'zh-CN' | 'en' | 'ru' = activeApiLocale
 ): { text: string; title?: string } {
+  const isRu = locale === 'ru';
+  const isEn = locale === 'en';
   if (bucket.remainingPercent >= 100) {
     if (!bucket.resetAt || bucket.resetHint === '满额待用') {
       return {
-        text: '满额待用',
-        title: '配额满格未消耗；Google 仅在发出首次对话消耗后才启动重置倒计时'
+        text: isRu ? 'Полный запас' : (isEn ? 'Full & Ready' : '满额待用'),
+        title: isRu
+          ? 'Квота 100% не расходовалась; Google запускает таймер сброса только после первого запроса'
+          : (isEn
+            ? 'Quota is 100% unused; Google starts the reset timer only after the first prompt'
+            : '配额满格未消耗；Google 仅在发出首次对话消耗后才启动重置倒计时')
       };
     }
     const resetTs = Date.parse(bucket.resetAt);
@@ -263,8 +281,12 @@ export function formatQuotaBucketResetLabel(
         bucket.period === 'weekly' && deltaAtFetchSec >= 601200 && deltaAtFetchSec <= 608400;
       if (isLazy5h || isLazyWeekly) {
         return {
-          text: '满额待用',
-          title: '配额满格未消耗；Google 满额时始终返回满窗口占位时间，首次对话消耗后开始真正倒计时'
+          text: isRu ? 'Полный запас' : (isEn ? 'Full & Ready' : '满额待用'),
+          title: isRu
+            ? 'Квота 100% не расходовалась; Google показывает окно-заглушку до первого диалога'
+            : (isEn
+              ? 'Quota is 100% unused; Google returns a placeholder full window until your first prompt starts the countdown'
+              : '配额满格未消耗；Google 满额时始终返回满窗口占位时间，首次对话消耗后开始真正倒计时')
         };
       }
     }
@@ -276,26 +298,43 @@ export function formatQuotaBucketResetLabel(
       const diffSec = Math.floor((resetTs - nowMs) / 1000);
       if (diffSec <= 0) {
         return {
-          text: '已到重置点',
-          title: '预计已到达官方重置时间，下次自动刷新或点击 ↻ 即可同步最新配额'
+          text: isRu ? 'Время сброса' : (isEn ? 'Reset Due' : '已到重置点'),
+          title: isRu
+            ? 'Расчётное время сброса наступило; дождитесь автообновления или нажмите ↻'
+            : (isEn
+              ? 'Estimated reset time reached; wait for auto-refresh or click ↻ to sync'
+              : '预计已到达官方重置时间，下次自动刷新或点击 ↻ 即可同步最新配额')
         };
       }
       if (diffSec <= 60) {
-        return { text: '即将重置' };
+        return { text: isRu ? 'Скоро сброс' : (isEn ? 'Resetting Soon' : '即将重置') };
       }
       const hours = Math.floor(diffSec / 3600);
       const mins = Math.floor((diffSec % 3600) / 60);
       if (hours >= 24) {
-        return { text: `${Math.floor(hours / 24)}d${hours % 24}h 重置` };
+        const d = Math.floor(hours / 24);
+        const h = hours % 24;
+        return {
+          text: isRu ? `Сброс ${d}д ${h}ч` : (isEn ? `Resets in ${d}d${h}h` : `${d}d${h}h 重置`)
+        };
       }
       if (hours > 0) {
-        return { text: `${hours}h${String(mins).padStart(2, '0')}m 重置` };
+        const mm = String(mins).padStart(2, '0');
+        return {
+          text: isRu ? `Сброс ${hours}ч ${mm}м` : (isEn ? `Resets in ${hours}h${mm}m` : `${hours}h${mm}m 重置`)
+        };
       }
-      return { text: `${mins}m 重置` };
+      return {
+        text: isRu ? `Сброс ${mins}м` : (isEn ? `Resets in ${mins}m` : `${mins}m 重置`)
+      };
     }
   }
 
-  return { text: bucket.resetHint ?? '实时' };
+  const rawHint = bucket.resetHint;
+  if (!rawHint || rawHint === '实时') {
+    return { text: isRu ? 'Онлайн' : (isEn ? 'Live' : '实时') };
+  }
+  return { text: rawHint };
 }
 
 export interface AccountPublicDto {
@@ -1004,7 +1043,11 @@ async function requestJson<T>(url: string, init?: RequestInit, timeoutMs = 8000)
     const res = await fetch(url, {
       ...init,
       signal: ctrl.signal,
-      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) }
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Language': activeApiLocale,
+        ...(init?.headers ?? {})
+      }
     });
     if (!res.ok) {
       const txt = await res.text();
@@ -1021,7 +1064,14 @@ async function requestJson<T>(url: string, init?: RequestInit, timeoutMs = 8000)
     return res.json() as Promise<T>;
   } catch (err) {
     if (timedOut && !extSignal?.aborted) {
-      throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s），已自动停止`);
+      const secs = Math.round(timeoutMs / 1000);
+      const timeoutMsg =
+        activeApiLocale === 'ru'
+          ? `Превышено время ожидания (${secs} с), запрос остановлен`
+          : (activeApiLocale === 'en'
+            ? `Request timed out (${secs}s) and was stopped automatically`
+            : `请求超时（${secs}s），已自动停止`);
+      throw new Error(timeoutMsg);
     }
     throw err;
   } finally {
@@ -1522,8 +1572,10 @@ export const api = {
       `/api/stats/quota-reset-since/${encodeURIComponent(seatId)}${clear ? '?clear=true' : ''}`,
       { method: 'POST' }
     ),
-  checkVersionJump: () =>
-    requestJson<{ jumped: boolean; previousVersion?: string | null; currentVersion: string; highlights: string[] }>('/api/system/version-jump'),
+  checkVersionJump: (lang?: string) =>
+    requestJson<{ jumped: boolean; previousVersion?: string | null; currentVersion: string; highlights: string[] }>(
+      lang ? `/api/system/version-jump?lang=${encodeURIComponent(lang)}` : '/api/system/version-jump'
+    ),
   getDiagnosticLogs: (params?: { level?: string; keyword?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params?.level) qs.set('level', params.level);

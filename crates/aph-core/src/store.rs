@@ -548,6 +548,18 @@ fn detect_unencrypted_secrets(doc: &HubStateDocument) -> bool {
 
 /// 无损增量补齐新增支持的内置 23 个 AI 应用席位（保留用户所有已有席位配置不动）
 pub fn ensure_defaults(doc: &mut HubStateDocument) {
+    // 存量老用户从不支持 language 字段的旧版升级时平滑保留简体中文，新安装保持跟随系统
+    if doc.preferences.language.trim().is_empty() {
+        doc.preferences.language = if doc.preferences.last_run_version.is_some() {
+            "zh-CN".to_string()
+        } else {
+            "system".to_string()
+        };
+    } else {
+        doc.preferences.language =
+            crate::models::normalize_language_pref(&doc.preferences.language).to_string();
+    }
+
     let defaults = create_default_seats();
     if doc.seats.is_empty() {
         doc.seats = defaults;

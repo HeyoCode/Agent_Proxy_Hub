@@ -28,7 +28,7 @@ use aph_net::{
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -3013,6 +3013,9 @@ async fn api_update_preferences(
     if let Some(inactive_mins) = req.inactive_account_quota_refresh_minutes {
         p.inactive_account_quota_refresh_minutes = inactive_mins.clamp(0, 10080);
     }
+    if let Some(lang) = req.language.as_deref() {
+        p.language = aph_core::normalize_language_pref(lang).to_string();
+    }
     let redacted = p.to_redacted_copy();
     let _ = coord.store.save(&d);
     coord.bump_revision();
@@ -3815,10 +3818,189 @@ pub fn extract_changelog_highlights(
     vec![format!("已完成升级至 v{cur}，包含最新功能优化与稳定性修复")]
 }
 
-async fn api_version_jump(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
+/// 针对英文/俄文界面提供结构化的近期版本升级亮点（与 CHANGELOG.md 对应，支持单版本与跨版本区间聚合）
+fn localized_release_table(locale: &str) -> &'static [(&'static str, &'static [&'static str])] {
+    if locale == "ru" {
+        &[
+            (
+                "2.9.0",
+                &[
+                    "Полная локализация на английский (English) и русский (Русский) языки: 1 895 строго типизированных ключей во всех 16 экранах, системном трее и мини-окне с синхронизацией в реальном времени.",
+                    "Добавлен быстрый переключатель языка в левой панели (中 / EN / RU) и 4-позиционный выбор в настройках (Как в системе / 简体中文 / English / Русский) с плавной миграцией старых конфигураций.",
+                    "Подключён облегчённый шрифт Inter Cyrillic, 4-формная русская плюрализация, трёхъязычные OAuth-колбэки, подсказка системного трея и мастер установки Windows Inno Setup 6.",
+                ],
+            ),
+            (
+                "2.8.4",
+                &[
+                    "Двойная защита недельной квоты 7d Antigravity: отказ от неполного fallback-эндпоинта и запрет перезаписи полных 4-слотовых снимков неполными 2-слотовыми.",
+                    "Динамическое окно обновления: ключевые изменения автоматически формируются из встроенного CHANGELOG для одного или нескольких пропущенных релизов.",
+                    "Усиленная заметность «Перехват в 1 клик» и уведомлений: кнопка 36px вынесена в первый экран, а тосты стали контрастными карточками сверху по центру с прогресс-баром.",
+                ],
+            ),
+            (
+                "2.8.3",
+                &[
+                    "Закреплён единственный достоверный эндпоинт квот Antigravity (daily-cloudcode-pa.googleapis.com) в режиме Fail-Close без ложных 100% заглушек.",
+                    "Исправлены запись квот при переключении аккаунта, защита от пустых корзин и корректное отображение 0% по протоколу Proto3.",
+                    "Разделены журналы обновления квоты и продления токена; время синхронизации карточки строго привязано к quota.fetchedAt.",
+                ],
+            ),
+            (
+                "2.8.2",
+                &[
+                    "Нативный двухскачковый релей через sing-box detour (поддержка L2 → L2), строгий Fail-Close и сквозная проверка чистоты/страны по всей цепочке.",
+                    "Замкнут цикл записи, проверки доступности и переключения для пользовательских API-релеев (Codex / Gemini / Claude / CLI).",
+                    "Фронтенд переведён на единый путь сборки web/dist; удалён устаревший .NET 10 хост при сохранении обратной совместимости конфигурации.",
+                ],
+            ),
+            (
+                "2.8.1",
+                &[
+                    "Для полной 100% квоты без расхода показывается статус «Полный запас» вместо вводящего в заблуждение таймера 5h00m.",
+                    "Локальный 30-секундный таймер в карточках плавно обновляет обратный отсчёт квоты, срок токена и относительное время синхронизации без сетевой нагрузки.",
+                ],
+            ),
+            (
+                "2.8.0",
+                &[
+                    "Автораспознавание статусов verify_required / region_blocked / banned на уровне Cloud Code и тихая первичная активация новых аккаунтов.",
+                    "Автоматическая проверка с многоуровневыми предупреждениями (баннер, бейдж, трей, мини-окно) и безопасная предпроверка до закрытия IDE при переключении.",
+                    "Изолированный браузер верификации через выделенный узел в один клик с отображением пароля / 2FA и автоматическим восстановлением статуса.",
+                ],
+            ),
+        ]
+    } else {
+        &[
+            (
+                "2.9.0",
+                &[
+                    "Full English and Russian localization across all 16 UI views, system tray quick panel, and floating mini card (1,895 strongly typed keys with instant cross-window sync).",
+                    "Added quick language switcher in the left rail (中 / EN / RU) and 4-state selector in Settings (Follow System / 简体中文 / English / Русский) with seamless migration for existing users.",
+                    "Added subset Inter Cyrillic font loading, Intl.PluralRules Russian/English pluralization, localized OAuth callback pages, dynamic Tauri tray tooltips, and a tri-lingual Windows Inno Setup 6 installer.",
+                ],
+            ),
+            (
+                "2.8.4",
+                &[
+                    "Dual safeguard for Antigravity 7d weekly quota: removed fallback to incomplete 5h-only endpoint and blocked partial 2-slot snapshots from overwriting full 4-slot snapshots.",
+                    "Dynamic upgrade highlights modal: extracts real release highlights from embedded CHANGELOG for both single-version and multi-version jumps.",
+                    "Higher visibility for One-Click Takeover & global toasts: promoted a 36px takeover action bar to the first screen and upgraded toasts to top-centered semantic cards with countdown bars.",
+                ],
+            ),
+            (
+                "2.8.3",
+                &[
+                    "Locked Antigravity quota sync to the authoritative daily-cloudcode-pa.googleapis.com endpoint with Fail-Close caching to eliminate false 100% overwrites.",
+                    "Fixed account-switch precheck quota writeback, empty-bucket protection, and Proto3 omitted-zero 0% handling plus Gemini 4 model coverage.",
+                    "Aligned sync timestamps to quota.fetchedAt and separated quota updates from token-only renewals in runtime logs.",
+                ],
+            ),
+            (
+                "2.8.2",
+                &[
+                    "Full two-hop relay matrix with native sing-box detour (L2 → L2), strict Fail-Close boundaries, and end-to-end purity/geo/split verification.",
+                    "Completed config writeback and live auth/connectivity probing for custom API relays across Codex, Gemini, Claude, and CLI tools.",
+                    "Unified frontend build output to web/dist and retired legacy .NET 10 host files while preserving seamless state upgrade compatibility.",
+                ],
+            ),
+            (
+                "2.8.1",
+                &[
+                    "Clarified untouched 100% quota display as Full & Ready instead of showing a misleading 5h00m reset countdown.",
+                    "Added zero-network 30s local clock ticking on account cards for active reset countdowns, token TTL, and relative sync times.",
+                ],
+            ),
+            (
+                "2.8.0",
+                &[
+                    "Protocol-level Antigravity diagnostics for verify_required, region_blocked, and banned states plus silent onboarding for new accounts.",
+                    "Automatic verification discovery with multi-tier alerts (banner, nav badge, tray, mini card) and non-destructive prechecks before switching accounts.",
+                    "One-click isolated verification browser over the account's dedicated proxy node with synchronized password/2FA drawer and auto-recovery polling.",
+                ],
+            ),
+        ]
+    }
+}
+
+pub fn extract_localized_changelog_highlights(
+    locale: &str,
+    changelog: &str,
+    previous_version: Option<&str>,
+    current_version: &str,
+) -> Vec<String> {
+    if locale == "zh-CN" {
+        return extract_changelog_highlights(changelog, previous_version, current_version);
+    }
+    let table = localized_release_table(locale);
+    let cur = normalize_semver_tag(current_version);
+    let prev = previous_version
+        .map(normalize_semver_tag)
+        .filter(|s| !s.is_empty() && s != &cur);
+
+    if let Some(cur_idx) = table.iter().position(|(v, _)| *v == cur) {
+        let end_idx = prev
+            .as_deref()
+            .and_then(|p| {
+                table
+                    .iter()
+                    .enumerate()
+                    .skip(cur_idx + 1)
+                    .find(|(_, (v, _))| *v == p)
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or(cur_idx + 1);
+
+        let span = &table[cur_idx..end_idx];
+        if span.len() == 1 {
+            return span[0].1.iter().map(|s| (*s).to_string()).collect();
+        }
+        let mut merged = Vec::new();
+        let per_ver = if span.len() <= 2 { 3 } else { 2 };
+        for (ver, items) in span {
+            for item in items.iter().take(per_ver) {
+                merged.push(format!("[v{ver}] {item}"));
+                if merged.len() >= 6 {
+                    return merged;
+                }
+            }
+        }
+        if !merged.is_empty() {
+            return merged;
+        }
+    }
+
+    if locale == "ru" {
+        vec![format!(
+            "Обновлено до v{cur}: включены последние улучшения функций и исправления стабильности."
+        )]
+    } else {
+        vec![format!(
+            "Upgraded to v{cur} with the latest feature improvements and stability fixes."
+        )]
+    }
+}
+
+async fn api_version_jump(
+    State(coord): State<Arc<HubCoordinator>>,
+    Query(q): Query<VersionJumpQuery>,
+    headers: HeaderMap,
+) -> ApiResult {
     let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
     let current = ProjectMetadata::VERSION.to_string();
     let prev = d.preferences.last_run_version.clone();
+    let accept_lang = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok());
+    let effective_locale = match q
+        .lang
+        .as_deref()
+        .map(aph_core::normalize_language_pref)
+        .filter(|&l| l != "system")
+    {
+        Some(explicit) => explicit,
+        None => aph_core::resolve_ui_locale(&d.preferences.language, accept_lang),
+    };
     match prev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => {
             d.preferences.last_run_version = Some(current.clone());
@@ -3834,8 +4016,12 @@ async fn api_version_jump(State(coord): State<Arc<HubCoordinator>>) -> ApiResult
             let prev_str = p.to_string();
             d.preferences.last_run_version = Some(current.clone());
             let _ = coord.store.save(&d);
-            let highlights =
-                extract_changelog_highlights(EMBEDDED_CHANGELOG, Some(&prev_str), &current);
+            let highlights = extract_localized_changelog_highlights(
+                effective_locale,
+                EMBEDDED_CHANGELOG,
+                Some(&prev_str),
+                &current,
+            );
             ok_json(json!({
                 "jumped": true,
                 "previousVersion": prev_str,

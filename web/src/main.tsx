@@ -1,10 +1,12 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import '@fontsource-variable/plus-jakarta-sans';
+import './styles/inter-cyrillic.css';
 import '@fontsource-variable/jetbrains-mono';
 import { App } from './App';
 import { FloatingMiniCard } from './components/FloatingMiniCard';
 import { TrayQuickPanel } from './components/TrayQuickPanel';
+import { I18nProvider } from './i18n';
 import { applyResolvedTheme, loadThemePreference, resolveTheme } from './theme';
 import './styles/nordic-dashboard.css';
 
@@ -30,6 +32,8 @@ window.addEventListener('storage', e => {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    {isMiniMode ? <FloatingMiniCard /> : (isTrayMode ? <TrayQuickPanel /> : <App />)}
+    <I18nProvider>
+      {isMiniMode ? <FloatingMiniCard /> : (isTrayMode ? <TrayQuickPanel /> : <App />)}
+    </I18nProvider>
   </React.StrictMode>
 );

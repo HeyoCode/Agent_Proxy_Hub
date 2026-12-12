@@ -14,6 +14,7 @@ import { AccountExportModal } from './AccountExportModal';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { TierBadge } from './TierBadge';
 import { maskEmail, maskIp, maskSensitiveText } from '../privacy';
+import { useI18n } from '../i18n';
 
 export interface AgyVerifyFocusTarget {
   accountId?: string;
@@ -47,31 +48,8 @@ function formatTotpDisplay(code?: string | null): string {
   return `${code.slice(0, 3)} ${code.slice(3)}`;
 }
 
-function formatRelativeSync(iso: string | null | undefined, nowMs: number): string | null {
-  if (!iso) return null;
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return null;
-  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
-  if (diffSec < 45) return '刚刚同步';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前同步`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前同步`;
-  return `${Math.floor(diffSec / 86400)} 天前同步`;
-}
-
-function formatExpiryLabel(
-  expiryTimestamp: number,
-  status: string,
-  nowMs: number
-): { text: string; tone: 'emerald' | 'amber' | 'coral' | 'slate' } {
-  if (status === 'verify_required') return { text: '需完成验证', tone: 'amber' };
-  if (status === 'region_blocked') return { text: '节点地区受限', tone: 'amber' };
-  if (status === 'banned') return { text: '账号已封禁', tone: 'coral' };
-  if (status === 'revoked') return { text: 'RT 已失效', tone: 'coral' };
-  if (status === 'unverified') return { text: '待验活', tone: 'slate' };
-  if (!expiryTimestamp || expiryTimestamp <= 0) return { text: 'RT 有效', tone: 'emerald' };
-  const diffMin = Math.round((expiryTimestamp * 1000 - nowMs) / 60000);
-  if (diffMin > 5) return { text: `Token 有效 · ${diffMin}m`, tone: 'emerald' };
-  return { text: 'RT 有效 · 切号自动续期', tone: 'emerald' };
+function isConcreteExitIp(ip?: string | null): ip is string {
+  return Boolean(ip && /^[\da-fA-F:.]+$/.test(ip.trim()));
 }
 
 export const AntigravityAccountPool: React.FC<Props> = ({
@@ -85,6 +63,45 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   onOpenSettings,
   onToast
 }) => {
+  const { t, tp, locale, formatRelativeSync, translateNodeName, translateBackend } = useI18n();
+
+  const formatBackendMsg = (raw?: string | null): string =>
+    maskSensitiveText(translateBackend(raw), privacyMode);
+
+  const translateAccountStatus = (status: string): string => {
+    switch (status) {
+      case 'valid':
+        return t('accountsAgy.status.valid');
+      case 'verify_required':
+        return t('accountsAgy.status.verifyRequired');
+      case 'region_blocked':
+        return t('accountsAgy.status.regionBlocked');
+      case 'banned':
+        return t('accountsAgy.status.banned');
+      case 'revoked':
+        return t('accountsAgy.status.revoked');
+      case 'unverified':
+        return t('accountsAgy.status.unverified');
+      default:
+        return status;
+    }
+  };
+
+  const formatExpiryLabel = (
+    expiryTimestamp: number,
+    status: string,
+    nowMs: number
+  ): { text: string; tone: 'emerald' | 'amber' | 'coral' | 'slate' } => {
+    if (status === 'verify_required') return { text: t('accountsAgy.status.verifyRequired'), tone: 'amber' };
+    if (status === 'region_blocked') return { text: t('accountsAgy.status.regionBlocked'), tone: 'amber' };
+    if (status === 'banned') return { text: t('accountsAgy.status.banned'), tone: 'coral' };
+    if (status === 'revoked') return { text: t('accountsAgy.status.revoked'), tone: 'coral' };
+    if (status === 'unverified') return { text: t('accountsAgy.status.unverified'), tone: 'slate' };
+    if (!expiryTimestamp || expiryTimestamp <= 0) return { text: t('accountsAgy.status.rtValid'), tone: 'emerald' };
+    const diffMin = Math.round((expiryTimestamp * 1000 - nowMs) / 60000);
+    if (diffMin > 5) return { text: t('accountsAgy.status.tokenValidMins', { mins: diffMin }), tone: 'emerald' };
+    return { text: t('accountsAgy.status.rtAutoRenew'), tone: 'emerald' };
+  };
   const accounts = data.accountPool?.accounts ?? [];
   const totalAllPlatformAccounts = useMemo(() => {
     const ids = new Set<string>();
@@ -209,19 +226,26 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   // 节点选项（专属出口选择器）
   const nodeOptions: SelectOption[] = useMemo(() => {
     const base: SelectOption[] = [
-      { value: '', label: '跟随 Antigravity 席位默认' }
+      { value: '', label: t('accountsAgy.node.followSeatDefault') }
     ];
     for (const n of data.nodes) {
-      const score = n.purity?.score != null ? ` · ${n.purity.grade}${n.purity.score}分` : '';
-      const ip = n.exitIp && n.exitIp !== '待检测' ? ` (${maskIp(n.exitIp, privacyMode)})` : '';
+      const score =
+        n.purity?.score != null
+          ? t('accountsAgy.node.purityScoreSuffix', { grade: n.purity.grade, score: n.purity.score })
+          : '';
+      const ip = isConcreteExitIp(n.exitIp)
+        ? ` (${maskIp(n.exitIp, privacyMode)})`
+        : n.protocol === 'DIRECT_PHYSICAL'
+          ? ` (${privacyMode ? t('accountsAgy.node.directExitMasked') : t('accountsAgy.node.directExit')})`
+          : '';
       base.push({
         value: n.id,
-        label: `${n.name}${score}${ip}`,
+        label: `${translateNodeName(n.name)}${score}${ip}`,
         dotColor: n.status === 'online' ? '#34D399' : n.status === 'offline' ? '#F27973' : '#94A3B8'
       });
     }
     return base;
-  }, [data.nodes, privacyMode]);
+  }, [data.nodes, privacyMode, locale]);
 
   // 检测多账号共享同一出口 IP 的风控撞车预警
   const ipUsageCount = useMemo(() => {
@@ -230,7 +254,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     for (const a of accounts) {
       const nid = a.boundNodeId || agySeat?.boundNodeId || '';
       const ip = nodeMap.get(nid)?.exitIp;
-      if (ip && ip !== '待检测' && ip !== '物理网卡直出') {
+      if (isConcreteExitIp(ip)) {
         counts.set(ip, (counts.get(ip) ?? 0) + 1);
       }
     }
@@ -348,7 +372,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       if (content) {
         setRtText(content);
         setRtImportResults(null);
-        onToast(`已载入文件：${file.name}`);
+        onToast(t('accountsAgy.toast.fileLoaded', { name: file.name }));
       }
     };
     reader.readAsText(file, 'utf-8');
@@ -425,7 +449,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       try {
         const st = await api.getAgyOAuthStatus(oauthSessionId);
         if (settled) return;
-        if (st.message) setOauthStatusText(maskSensitiveText(st.message, privacyMode));
+        if (st.message) setOauthStatusText(formatBackendMsg(st.message));
         if (st.status === 'exchanging') {
           setOauthStatusTone('exchanging');
         } else if (st.status === 'completed') {
@@ -436,12 +460,16 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           setOauthStatusTone('idle');
           setOauthOpen(false);
           await onReload();
-          onToast(maskSensitiveText(st.message ?? `Google OAuth 授权入库成功：${st.account?.email ?? ''}`, privacyMode));
+          onToast(
+            st.message
+              ? formatBackendMsg(st.message)
+              : t('accountsAgy.toast.oauthSuccess', { email: maskEmail(st.account?.email ?? '', privacyMode) })
+          );
         } else if (st.status === 'error') {
           settled = true;
           setOauthStatusTone('error');
           setOauthSessionId(null);
-          if (st.message) onToast(maskSensitiveText(st.message, privacyMode));
+          if (st.message) onToast(formatBackendMsg(st.message));
         } else if (st.status === 'cancelled') {
           settled = true;
           setOauthStatusTone('idle');
@@ -457,7 +485,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       settled = true;
       window.clearInterval(timer);
     };
-  }, [oauthOpen, oauthSessionId, onReload, onToast, privacyMode]);
+  }, [oauthOpen, oauthSessionId, onReload, onToast, privacyMode, locale]);
 
   function closeVaultDrawer() {
     vaultReqSeqRef.current++;
@@ -493,7 +521,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     } catch (err) {
       if (vaultReqSeqRef.current !== seq) return;
       closeVaultDrawer();
-      onToast(err instanceof Error ? err.message : '读取加密凭据失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.vaultReadFailed'));
     } finally {
       if (vaultReqSeqRef.current === seq) {
         setLoadingVault(false);
@@ -572,9 +600,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       if (hasTargetVault) {
         await openVaultDrawerForAccount(acct, 180);
       }
-      onToast(maskSensitiveText(res.message, privacyMode));
+      onToast(formatBackendMsg(res.message));
     } catch (err) {
-      onToast(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '拉起专线隔离验证浏览器失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.launchVerifyFailed'));
     } finally {
       setBusyId(null);
     }
@@ -583,7 +611,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   async function copySecret(text: string | null | undefined, label: string) {
     if (!text) return;
     await navigator.clipboard?.writeText(text);
-    onToast(`已复制${label}`);
+    onToast(t('accountsAgy.toast.copiedItem', { label }));
   }
 
   async function handleCaptureLocal() {
@@ -592,9 +620,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     try {
       const res = await api.importLocalAgyAccount();
       await onReload();
-      onToast(`已捕获本机当前账号 (${maskEmail(res.account.email, privacyMode)}) 并加密入库`);
+      onToast(t('accountsAgy.toast.captureLocalSuccess', { email: maskEmail(res.account.email, privacyMode) }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '捕获本机账号失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.captureLocalFailed'));
     } finally {
       setCapturingLocal(false);
     }
@@ -605,10 +633,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     try {
       const res = await api.refreshAgyAccount(acct.id);
       await onReload();
-      onToast(`已通过「${res.nodeName}」检活 ${maskEmail(res.account.email, privacyMode)}`);
+      onToast(
+        t('accountsAgy.toast.refreshOneSuccess', {
+          node: translateNodeName(res.nodeName),
+          email: maskEmail(res.account.email, privacyMode)
+        })
+      );
     } catch (err) {
       await onReload();
-      onToast(err instanceof Error ? err.message : '账号刷新检活失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.refreshOneFailed'));
     } finally {
       setBusyId(null);
     }
@@ -629,7 +662,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         }
       }
       await onReload();
-      onToast(`批量检活完成：${okCnt} 个有效，${errCnt} 个异常`);
+      onToast(t('accountsAgy.toast.refreshAllDone', { ok: okCnt, err: errCnt }));
     } finally {
       setRefreshingAll(false);
     }
@@ -640,8 +673,8 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     if (acct.status === 'verify_required' || acct.status === 'region_blocked') {
       const tip =
         acct.status === 'region_blocked'
-          ? `账号 ${maskEmail(acct.email, privacyMode)} 当前绑定出口地区不受 Google Cloud Code 支持，直接切入可能导致 IDE 对话报错。\n建议先更换美/日/新等支持地区节点，是否仍要强制切号？`
-          : `账号 ${maskEmail(acct.email, privacyMode)} 尚未完成 Google 安全验证，直接切入可能导致 IDE 无法对话。\n建议先点击「🛡 专线隔离验证」，是否仍要强制切号？`;
+          ? t('accountsAgy.confirm.forceSwitchRegionBlocked', { email: maskEmail(acct.email, privacyMode) })
+          : t('accountsAgy.confirm.forceSwitchVerifyRequired', { email: maskEmail(acct.email, privacyMode) });
       if (!window.confirm(tip)) {
         return;
       }
@@ -657,14 +690,17 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         forceSwitch
       });
       setSwitchBanner({
-        title: `已切换至 ${maskEmail(res.switchedEmail, privacyMode)}（出口：${res.nodeName}）`,
+        title: t('accountsAgy.switchBanner.title', {
+          email: maskEmail(res.switchedEmail, privacyMode),
+          node: translateNodeName(res.nodeName)
+        }),
         steps: res.steps
       });
       await onReload();
-      onToast(res.message);
+      onToast(formatBackendMsg(res.message));
     } catch (err) {
       await onReload();
-      onToast(err instanceof Error ? maskSensitiveText(err.message, privacyMode) : '切号失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.switchFailed'));
     } finally {
       setBusyId(null);
     }
@@ -676,14 +712,19 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       await api.updateAgyAccount(acct.id, nodeId ? { boundNodeId: nodeId } : { clearBoundNode: true });
       const needsAutoRecheck = acct.status === 'region_blocked' || acct.status === 'verify_required';
       if (needsAutoRecheck) {
-        onToast('已切换专属出口线路，正在自动复检账号状态...');
+        onToast(t('accountsAgy.toast.nodeUpdatedRechecking'));
         try {
           const refreshed = await api.refreshAgyAccount(acct.id);
           await onReload();
           if (refreshed.account.status === 'valid') {
-            onToast(`🎉 切换至「${refreshed.nodeName}」后复检通过，账号已自动恢复正常！`);
+            onToast(t('accountsAgy.toast.nodeRecheckRecovered', { node: translateNodeName(refreshed.nodeName) }));
           } else {
-            onToast(`已通过「${refreshed.nodeName}」完成复检（当前状态：${refreshed.account.status}）`);
+            onToast(
+              t('accountsAgy.toast.nodeRecheckDone', {
+                node: translateNodeName(refreshed.nodeName),
+                status: translateAccountStatus(refreshed.account.status)
+              })
+            );
           }
           return;
         } catch {
@@ -691,16 +732,16 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         }
       }
       await onReload();
-      onToast(nodeId ? '已更新账号专属出口线路' : '已改为跟随 Antigravity 席位默认线路');
+      onToast(nodeId ? t('accountsAgy.toast.boundNodeUpdated') : t('accountsAgy.toast.boundNodeReset'));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '更新绑定线路失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.boundNodeUpdateFailed'));
     } finally {
       setBusyId(null);
     }
   }
 
   async function handleDelete(acct: AccountPublicDto) {
-    if (!window.confirm(`确定从账号池移除 ${maskEmail(acct.email, privacyMode)} 吗？（不影响本机当前已登录凭据）`)) {
+    if (!window.confirm(t('accountsAgy.confirm.deleteAccount', { email: maskEmail(acct.email, privacyMode) }))) {
       return;
     }
     setBusyId(acct.id);
@@ -708,9 +749,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       await api.deleteAgyAccount(acct.id);
       if (openVaultId === acct.id) closeVaultDrawer();
       await onReload();
-      onToast('已从账号池移除该账号');
+      onToast(t('accountsAgy.toast.accountDeleted'));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '删除账号失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.accountDeleteFailed'));
     } finally {
       setBusyId(null);
     }
@@ -729,14 +770,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       setOauthAuthUrl(res.authUrl);
       setOauthRedirectUri(res.redirectUri);
       setOauthStatusText(
-        res.message ??
-          (openBrowser
-            ? '已唤起默认浏览器，等待 Google 回调中（10 分钟内有效）...'
-            : '本地一次性环回监听已就绪，请打开或复制授权链接')
+        res.message
+          ? formatBackendMsg(res.message)
+          : openBrowser
+            ? t('accountsAgy.oauth.waitingCallbackBrowser')
+            : t('accountsAgy.oauth.listenerReadyCopy')
       );
       setOauthStatusTone('pending');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '启动 OAuth 授权失败';
+      const msg = err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.oauth.startFailed');
       setOauthStatusText(msg);
       setOauthStatusTone('error');
       onToast(msg);
@@ -773,9 +815,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       setOauthStatusTone('idle');
       setOauthOpen(false);
       await onReload();
-      onToast(`OAuth 授权入库成功：${maskEmail(res.account.email, privacyMode)}`);
+      onToast(t('accountsAgy.toast.oauthSuccess', { email: maskEmail(res.account.email, privacyMode) }));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '手动提交授权回调失败';
+      const msg = err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.oauth.manualSubmitFailed');
       setOauthStatusText(msg);
       setOauthStatusTone('error');
       onToast(msg);
@@ -806,17 +848,18 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       } else {
         setRtImportResults(res.results ?? []);
       }
-      const firstErr = (res.results ?? []).find(r => !r.ok)?.message;
+      const firstErrRaw = (res.results ?? []).find(r => !r.ok)?.message;
+      const firstErr = firstErrRaw ? formatBackendMsg(firstErrRaw) : undefined;
       const platHint = res.crossPlatform && (res.importedPlatforms?.length ?? 0) > 1
-        ? `（跨 ${res.importedPlatforms!.length} 个平台自动还原）`
+        ? tp('accountsAgy.import.crossPlatformRestoredHint', res.importedPlatforms!.length)
         : '';
       onToast(
         firstErr
-          ? `导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条（${firstErr}）`
-          : `导入完成：成功 ${res.importedCount} 条，失败 ${res.failedCount} 条${platHint}`
+          ? t('accountsAgy.toast.importDoneWithError', { ok: res.importedCount, fail: res.failedCount, error: firstErr })
+          : t('accountsAgy.toast.importDone', { ok: res.importedCount, fail: res.failedCount, hint: platHint })
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '导入失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.importFailed'));
     } finally {
       setRtImporting(false);
     }
@@ -853,9 +896,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       if (openVaultId === editAccount.id) closeVaultDrawer();
       setEditAccount(null);
       await onReload();
-      onToast('已加密更新账号备注与凭据档案');
+      onToast(t('accountsAgy.toast.editSaved'));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '保存账号信息失败');
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.editSaveFailed'));
     } finally {
       setSavingEdit(false);
     }
@@ -867,16 +910,16 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       <div className="agy-pool-summary">
         <div className="agy-pool-kpis">
           <div className="agy-kpi">
-            <span className="agy-kpi-label">当前本机激活账号</span>
+            <span className="agy-kpi-label">{t('accountsAgy.summary.activeAccountLabel')}</span>
             <span className="agy-kpi-val">
               <span className="dot-live" />
-              <span>{activeEmailTop ? maskEmail(activeEmailTop, privacyMode) : '未检测到或未入库'}</span>
+              <span>{activeEmailTop ? maskEmail(activeEmailTop, privacyMode) : t('accountsAgy.summary.notDetected')}</span>
               <TierBadge tier={activeAcctObj?.planTier} provider="antigravity" size="sm" />
             </span>
           </div>
           {tierDistribution.length > 0 ? (
             <div className="agy-kpi">
-              <span className="agy-kpi-label">账号池订阅分布</span>
+              <span className="agy-kpi-label">{t('accountsAgy.summary.tierDistributionLabel')}</span>
               <span className="agy-kpi-val" style={{ gap: 5, flexWrap: 'wrap' }}>
                 {tierDistribution.map(([tier, cnt]) => (
                   <span key={tier} style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
@@ -888,35 +931,37 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             </div>
           ) : (
             <div className="agy-kpi">
-              <span className="agy-kpi-label">凭证保险库</span>
+              <span className="agy-kpi-label">{t('accountsAgy.summary.vaultLabel')}</span>
               <span className="agy-kpi-val" style={{ color: 'var(--accent-emerald-text)' }}>
-                DPAPI / AES 密文托管 · {accounts.length} 个
+                {tp('accountsAgy.summary.vaultHostedCount', accounts.length)}
               </span>
             </div>
           )}
           <div className="agy-kpi">
-            <span className="agy-kpi-label">OAuth / 刷 Token 路由</span>
+            <span className="agy-kpi-label">{t('accountsAgy.summary.oauthRoutingLabel')}</span>
             <span className="agy-kpi-val" style={{ color: 'var(--accent-indigo)' }}>
-              各号独立绑定节点直出
+              {t('accountsAgy.summary.oauthRoutingVal')}
             </span>
           </div>
         </div>
 
         <div className="agy-pool-toolbar-actions">
           <button type="button" className="btn-pill btn-primary btn-sm" onClick={() => setOauthOpen(true)}>
-            ⊕ OAuth 授权
+            {t('accountsAgy.toolbar.oauthBtn')}
           </button>
           <button type="button" className="btn-pill btn-emerald-soft btn-sm" onClick={() => setRtOpen(true)}>
-            ⇣ 导入 RT / 密码 / 2FA
+            {t('accountsAgy.toolbar.importRtBtn')}
           </button>
           <button
             type="button"
             className={`btn-pill ${selectedIds.size > 0 ? 'btn-primary' : 'btn-soft'} btn-sm`}
             disabled={totalAllPlatformAccounts === 0}
-            title="导出已勾选账号、当前平台或全部 20 平台加密备份"
+            title={t('accountsAgy.toolbar.exportTitle')}
             onClick={() => triggerExport()}
           >
-            {selectedIds.size > 0 ? `⇡ 导出已选 (${selectedIds.size})` : '⇡ 导出账号'}
+            {selectedIds.size > 0
+              ? t('accountsAgy.toolbar.exportSelectedBtn', { count: selectedIds.size })
+              : t('accountsAgy.toolbar.exportBtn')}
           </button>
           <button
             type="button"
@@ -924,7 +969,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             disabled={capturingLocal}
             onClick={handleCaptureLocal}
           >
-            {capturingLocal ? '捕获中...' : '◎ 捕获本机当前号'}
+            {capturingLocal ? t('accountsAgy.toolbar.capturingLocal') : t('accountsAgy.toolbar.captureLocalBtn')}
           </button>
           <button
             type="button"
@@ -932,34 +977,50 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             disabled={refreshingAll || accounts.length === 0}
             onClick={handleRefreshAll}
           >
-            {refreshingAll ? '检活中...' : '↻ 全部检活'}
+            {refreshingAll ? t('accountsAgy.toolbar.refreshingAll') : t('accountsAgy.toolbar.refreshAllBtn')}
           </button>
           {onOpenSettings && (() => {
             const activeMins = data.preferences?.accountQuotaRefreshMinutes ?? 5;
             const smartRealtime = data.preferences?.accountQuotaSmartRealtime !== false && activeMins > 0;
             const refreshAll = Boolean(data.preferences?.accountQuotaRefreshAll);
             const inactiveMins = data.preferences?.inactiveAccountQuotaRefreshMinutes ?? 0;
-            const fmtShort = (m: number) => (m >= 1440 && m % 1440 === 0 ? `${m / 1440}天` : m >= 60 && m % 60 === 0 ? `${m / 60}h` : `${m}m`);
-            const activeShort = smartRealtime ? '智能实时' : (activeMins > 0 ? `${activeMins}m` : '关');
-            const activeFull = smartRealtime ? `智能准实时(空闲${activeMins}m)` : (activeMins > 0 ? `每 ${activeMins} 分钟` : '已关闭');
+            const fmtShort = (m: number) => (
+              m >= 1440 && m % 1440 === 0
+                ? t('accountsAgy.autoRefresh.shortDays', { count: m / 1440 })
+                : m >= 60 && m % 60 === 0
+                  ? t('accountsAgy.autoRefresh.shortHours', { count: m / 60 })
+                  : t('accountsAgy.autoRefresh.shortMins', { count: m })
+            );
+            const activeShort = smartRealtime
+              ? t('accountsAgy.autoRefresh.smartShort')
+              : (activeMins > 0 ? t('accountsAgy.autoRefresh.shortMins', { count: activeMins }) : t('accountsAgy.autoRefresh.offShort'));
+            const activeFull = smartRealtime
+              ? t('accountsAgy.autoRefresh.smartFull', { mins: activeMins })
+              : (activeMins > 0 ? t('accountsAgy.autoRefresh.everyMins', { mins: activeMins }) : t('accountsAgy.autoRefresh.disabled'));
             const label = refreshAll
-              ? (activeMins > 0 ? `${smartRealtime ? '智能实时' : `${activeMins}分钟`}(全部)` : '已关闭')
+              ? (activeMins > 0
+                  ? (smartRealtime
+                      ? t('accountsAgy.autoRefresh.labelSmartAll')
+                      : t('accountsAgy.autoRefresh.labelMinsAll', { mins: activeMins }))
+                  : t('accountsAgy.autoRefresh.disabled'))
               : inactiveMins > 0
-                ? `${activeShort} / 待命${fmtShort(inactiveMins)}`
-                : (smartRealtime ? '智能实时' : (activeMins > 0 ? `${activeMins}分钟` : '已关闭'));
+                ? t('accountsAgy.autoRefresh.labelWithStandby', { active: activeShort, standby: fmtShort(inactiveMins) })
+                : (smartRealtime
+                    ? t('accountsAgy.autoRefresh.smartShort')
+                    : (activeMins > 0 ? t('accountsAgy.autoRefresh.labelMins', { mins: activeMins }) : t('accountsAgy.autoRefresh.disabled')));
             const standbyDesc = refreshAll
-              ? (activeMins > 0 ? `每 ${activeMins} 分钟常规巡检` : '已关闭')
+              ? (activeMins > 0 ? t('accountsAgy.autoRefresh.standbyRegular', { mins: activeMins }) : t('accountsAgy.autoRefresh.disabled'))
               : inactiveMins > 0
-                ? `每 ${fmtShort(inactiveMins)}`
-                : (activeMins > 0 ? '每日 24h 低频错峰自检 + 7 天保活' : '已关闭');
+                ? t('accountsAgy.autoRefresh.standbyEvery', { interval: fmtShort(inactiveMins) })
+                : (activeMins > 0 ? t('accountsAgy.autoRefresh.standbySmartDaily') : t('accountsAgy.autoRefresh.disabled'));
             return (
               <button
                 type="button"
                 className="btn-pill btn-soft btn-sm"
-                title={`激活号：${activeFull} · 非使用中号：${standbyDesc}（点击前往系统设置调整）`}
+                title={t('accountsAgy.autoRefresh.btnTitle', { active: activeFull, standby: standbyDesc })}
                 onClick={onOpenSettings}
               >
-                ⚙ 自动刷新：{label}
+                {t('accountsAgy.autoRefresh.btnLabel', { label })}
               </button>
             );
           })()}
@@ -971,11 +1032,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         <div className="agy-policy-toggles">
           <label className="agy-inline-switch">
             <input type="checkbox" checked={autoRestart} onChange={e => setAutoRestart(e.target.checked)} />
-            <span>切号自动带 :{agyPort} 专线重启 Antigravity</span>
+            <span>{t('accountsAgy.policy.autoRestart', { port: agyPort })}</span>
           </label>
           <label className="agy-inline-switch">
             <input type="checkbox" checked={resetUsageAnchor} onChange={e => setResetUsageAnchor(e.target.checked)} />
-            <span>切号同时重置用量统计起点</span>
+            <span>{t('accountsAgy.policy.resetUsageAnchor')}</span>
           </label>
         </div>
         {(accounts.length >= 6 || verifyPendingCount > 0) && (
@@ -984,7 +1045,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               type="text"
               className="nordic-input"
               style={{ height: 30, width: 190, fontSize: 12 }}
-              placeholder="搜索邮箱 / 备注..."
+              placeholder={t('accountsAgy.filter.searchPlaceholder')}
               value={searchText}
               onChange={e => setSearchText(e.target.value)}
             />
@@ -993,14 +1054,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               className={`btn-pill btn-xs ${statusFilter === 'all' ? 'btn-primary' : 'btn-soft'}`}
               onClick={() => setStatusFilter('all')}
             >
-              全部
+              {t('common.actions.all')}
             </button>
             <button
               type="button"
               className={`btn-pill btn-xs ${statusFilter === 'valid' ? 'btn-primary' : 'btn-soft'}`}
               onClick={() => setStatusFilter('valid')}
             >
-              有效
+              {t('accountsAgy.filter.valid')}
             </button>
             {verifyPendingCount > 0 && (
               <button
@@ -1008,7 +1069,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 className={`btn-pill btn-xs ${statusFilter === 'verify' ? 'btn-amber-solid' : 'btn-amber-soft'}`}
                 onClick={() => setStatusFilter('verify')}
               >
-                ⚠ 待验证 ({verifyPendingCount})
+                {t('accountsAgy.filter.verifyCount', { count: verifyPendingCount })}
               </button>
             )}
             <button
@@ -1016,7 +1077,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               className={`btn-pill btn-xs ${statusFilter === 'revoked' ? 'btn-primary' : 'btn-soft'}`}
               onClick={() => setStatusFilter('revoked')}
             >
-              失效
+              {t('accountsAgy.filter.revoked')}
             </button>
           </div>
         )}
@@ -1026,7 +1087,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       {accounts.length > 0 && (
         <div className={`agy-bulk-select-bar ${selectedIds.size > 0 ? 'has-selection' : ''}`}>
           <div className="agy-bulk-left">
-            <label className="agy-bulk-check-label" title="全选或取消全选当前可见列表（卡片支持 Shift + 点击区间连选）">
+            <label className="agy-bulk-check-label" title={t('accountsAgy.bulk.selectAllTitle')}>
               <input
                 ref={selectAllRef}
                 type="checkbox"
@@ -1034,20 +1095,20 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 checked={allVisibleSelected}
                 onChange={handleToggleSelectAllVisible}
               />
-              <span>全选当前列表 ({filteredAccounts.length})</span>
+              <span>{t('accountsAgy.bulk.selectAllVisible', { count: filteredAccounts.length })}</span>
             </label>
             <button
               type="button"
               className="btn-pill btn-soft btn-xs"
               onClick={handleSelectOnlyValidVisible}
             >
-              仅选有效号
+              {t('accountsAgy.bulk.selectOnlyValid')}
             </button>
             {selectedIds.size > 0 && (
               <span className="agy-pill indigo mono">
                 {selectedIds.size > visibleSelectedCount
-                  ? `本页 ${visibleSelectedCount} / 跨平台共选 ${selectedIds.size} 个`
-                  : `已选 ${selectedIds.size} 个`}
+                  ? t('accountsAgy.bulk.selectedCrossPlatform', { visible: visibleSelectedCount, total: selectedIds.size })
+                  : tp('accountsAgy.bulk.selectedCount', selectedIds.size)}
               </span>
             )}
           </div>
@@ -1059,19 +1120,19 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   className="btn-pill btn-primary btn-xs"
                   onClick={() => triggerExport()}
                 >
-                  ⇡ 导出已选 ({selectedIds.size})
+                  {t('accountsAgy.toolbar.exportSelectedBtn', { count: selectedIds.size })}
                 </button>
                 <button
                   type="button"
                   className="btn-pill btn-soft btn-xs"
                   onClick={handleClearSelection}
                 >
-                  清空选择
+                  {t('accountsAgy.bulk.clearSelection')}
                 </button>
               </>
             ) : (
               <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                勾选卡片可批量或跨平台导出 · 支持 Shift 连选
+                {t('accountsAgy.bulk.selectionHint')}
               </span>
             )}
           </div>
@@ -1083,13 +1144,13 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
             <strong style={{ fontSize: 12.5 }}>{switchBanner.title}</strong>
             <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setSwitchBanner(null)}>
-              收起
+              {t('common.actions.hide')}
             </button>
           </div>
           <div className="agy-step-chips">
             {switchBanner.steps.map((st, idx) => (
               <span key={idx} className={`agy-step-chip ${st.ok ? 'ok' : 'err'}`}>
-                {st.ok ? '✓' : '✕'} {st.detail}
+                {st.ok ? '✓' : '✕'} {formatBackendMsg(st.detail)}
               </span>
             ))}
           </div>
@@ -1100,20 +1161,20 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       {accounts.length === 0 ? (
         <div className="nordic-card agy-empty-state">
           <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--text-primary)' }}>
-            Antigravity 账号池为空
+            {t('accountsAgy.empty.title')}
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', maxWidth: 560, lineHeight: 1.6 }}>
-            支持直接「捕获本机当前已登录号」留底，或通过「Google OAuth 授权 / 批量导入 RT（自动识别附带密码、辅助邮箱与 2FA 密钥）」添加多个账号，为每个账号绑定独立纯净住宅出口并一键切号启动。
+            {t('accountsAgy.empty.desc')}
           </div>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 6 }}>
             <button type="button" className="btn-pill btn-primary btn-sm" onClick={handleCaptureLocal}>
-              ◎ 一键捕获本机当前号
+              {t('accountsAgy.empty.captureBtn')}
             </button>
             <button type="button" className="btn-pill btn-emerald-soft btn-sm" onClick={() => setRtOpen(true)}>
-              ⇣ 导入 RT / 密码 / 2FA
+              {t('accountsAgy.toolbar.importRtBtn')}
             </button>
             <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setOauthOpen(true)}>
-              ⊕ Google OAuth 授权登录
+              {t('accountsAgy.empty.oauthBtn')}
             </button>
           </div>
         </div>
@@ -1143,6 +1204,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
             const isVerifyPending = acct.status === 'verify_required' || acct.status === 'region_blocked';
             const isVerifyingNow = verifyingIds.has(acct.id);
+            const boundNodeDisplay = boundNode
+              ? translateNodeName(boundNode.name)
+              : t('accountsAgy.node.followSeatDefaultShort');
 
             return (
               <div
@@ -1154,14 +1218,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   <div className="agy-card-id">
                     <label
                       className="agy-select-check-wrap"
-                      title="勾选导出此账号（按住 Shift 点击支持区间连选）"
+                      title={t('accountsAgy.card.selectTitle')}
                       onClick={e => e.stopPropagation()}
                     >
                       <input
                         type="checkbox"
                         className="agy-select-check-input"
                         checked={isSelected}
-                        aria-label={`选择导出账号 ${acct.email}`}
+                        aria-label={t('accountsAgy.card.selectAria', { email: acct.email })}
                         onClick={e => {
                           shiftKeyDownRef.current = e.shiftKey;
                         }}
@@ -1182,9 +1246,13 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                         <TierBadge tier={acct.planTier || acct.quota?.planTier} provider={acct.platform} size="sm" />
                       </div>
                       <div className="agy-meta-row">
-                        {acct.isActive && <span className="agy-pill emerald">● 当前使用中</span>}
+                        {acct.isActive && <span className="agy-pill emerald">{t('accountsAgy.card.activeBadge')}</span>}
                         <span className="agy-pill slate">
-                          {acct.source === 'oauth' ? 'OAuth 授权' : acct.source === 'local' ? '本机捕获' : 'RT 导入'}
+                          {acct.source === 'oauth'
+                            ? t('accountsAgy.card.sourceOauth')
+                            : acct.source === 'local'
+                              ? t('accountsAgy.card.sourceLocal')
+                              : t('accountsAgy.card.sourceRt')}
                         </span>
                         {acct.label && <span className="agy-label-txt">{acct.label}</span>}
                         {syncRel && <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>{syncRel}</span>}
@@ -1193,8 +1261,8 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   </div>
                   <span className={`agy-pill ${isCritQuota && acct.status === 'valid' ? 'coral' : (isLowQuota && acct.status === 'valid' ? 'amber' : expInfo.tone)} mono`}>
                     {isCritQuota && acct.status === 'valid'
-                      ? (hasBlockedByWeekly ? '周限额触顶' : '建议切号')
-                      : (isLowQuota && acct.status === 'valid' ? '配额偏低' : expInfo.text)}
+                      ? (hasBlockedByWeekly ? t('accountsAgy.card.weeklyLimitReached') : t('accountsAgy.card.suggestSwitch'))
+                      : (isLowQuota && acct.status === 'valid' ? t('accountsAgy.card.lowQuota') : expInfo.text)}
                   </span>
                 </div>
 
@@ -1212,22 +1280,25 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                         }
                       >
                         {hasBlockedByWeekly
-                          ? '⚠ 周配额已耗尽，已联动锁定对应 5h 窗口防误导'
+                          ? t('accountsAgy.quota.weeklyBlockedHeader')
                           : isLowQuota
-                            ? '⚠ 部分模型配额偏低，建议留意切号'
+                            ? t('accountsAgy.quota.lowQuotaHeader')
                             : (acct.quota?.planLabel
-                                ? `${acct.quota.planLabel} · 官方分组配额`
-                                : 'Antigravity 官方分组配额')}
+                                ? t('accountsAgy.quota.planHeader', { plan: acct.quota.planLabel })
+                                : t('accountsAgy.quota.defaultHeader'))}
                       </span>
                       {showActiveTelemetry && agyQuotaTelemetry ? (
                         <span
                           className="mono"
-                          title="当前 Antigravity 席位今日累计本地会话用量（切号时未勾选归零则延续当日累计）"
+                          title={t('accountsAgy.quota.todayUsageTitle')}
                         >
-                          今日 {formatCompactTokens(agyQuotaTelemetry.todayTokens)} · {agyQuotaTelemetry.todayRequests ?? 0} 次
+                          {t('accountsAgy.quota.todayUsage', {
+                            tokens: formatCompactTokens(agyQuotaTelemetry.todayTokens),
+                            reqs: agyQuotaTelemetry.todayRequests ?? 0
+                          })}
                         </span>
                       ) : isLegacyQuota ? (
-                        <span className="mono" style={{ color: 'var(--text-muted)' }}>旧缓存升级中</span>
+                        <span className="mono" style={{ color: 'var(--text-muted)' }}>{t('accountsAgy.quota.legacyUpgrading')}</span>
                       ) : syncRel ? (
                         <span className="mono">{syncRel}</span>
                       ) : null}
@@ -1236,7 +1307,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       <div className="acc-quota-grid">
                         {buckets.slice(0, 4).map(b => {
                           const isBlocked = Boolean(b.blockedByWeekly);
-                          const resetDisp = formatQuotaBucketResetLabel(b, acct.quota?.fetchedAt, clockNowMs);
+                          const resetDisp = formatQuotaBucketResetLabel(b, acct.quota?.fetchedAt, clockNowMs, locale);
                           return (
                             <div key={b.key} className={`q-cell ${isBlocked ? 'is-blocked' : ''}`}>
                               <div className="q-metric-top">
@@ -1256,12 +1327,12 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                               <div className="q-sub">
                                 <span style={isBlocked ? { color: 'var(--accent-coral-text)' } : undefined}>
                                   {isBlocked
-                                    ? '受 7d 上限阻断'
+                                    ? t('accountsAgy.quota.blockedBy7d')
                                     : b.remainingPercent <= 0
-                                      ? '已耗尽'
+                                      ? t('accountsAgy.quota.exhausted')
                                       : b.period === 'weekly'
-                                        ? '周剩余'
-                                        : '剩余配额'}
+                                        ? t('accountsAgy.quota.weeklyRemaining')
+                                        : t('accountsAgy.quota.remaining')}
                                 </span>
                                 {!isBlocked && (
                                   <span className="mono" title={resetDisp.title}>
@@ -1275,22 +1346,24 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       </div>
                     ) : isLegacyQuota ? (
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 11.5, color: 'var(--text-secondary)', padding: '6px 2px' }}>
-                        <span>后台正在自动同步新版 Gemini / Claude 5h &amp; 7d 官方配额…</span>
+                        <span>{t('accountsAgy.quota.legacySyncingDesc')}</span>
                         <button
                           type="button"
                           className="btn-pill btn-soft btn-xs"
                           disabled={isBusy}
                           onClick={() => void handleRefreshOne(acct)}
                         >
-                          {isBusy ? '同步中...' : '立即同步'}
+                          {isBusy ? t('accountsAgy.quota.syncingBtn') : t('accountsAgy.quota.syncNowBtn')}
                         </button>
                       </div>
                     ) : (
                       showActiveTelemetry && agyQuotaTelemetry && (
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }}>
-                          <span>本地会话免解密实测用量</span>
+                          <span>{t('accountsAgy.quota.localTelemetryLabel')}</span>
                           <span className="mono" style={{ color: 'var(--accent-emerald-text)' }}>
-                            {agyQuotaTelemetry.todayCacheSavedUsd > 0 ? `缓存省 $${agyQuotaTelemetry.todayCacheSavedUsd.toFixed(2)}` : `估算 $${agyQuotaTelemetry.todayCostUsd.toFixed(2)}`}
+                            {agyQuotaTelemetry.todayCacheSavedUsd > 0
+                              ? t('accountsAgy.quota.cacheSaved', { amount: agyQuotaTelemetry.todayCacheSavedUsd.toFixed(2) })
+                              : t('accountsAgy.quota.estCost', { amount: agyQuotaTelemetry.todayCostUsd.toFixed(2) })}
                           </span>
                         </div>
                       )
@@ -1300,41 +1373,44 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
                 {/* 专属出口线路绑定 */}
                 <div className="agy-binding-row">
-                  <span className="agy-binding-label">专属出口线路</span>
+                  <span className="agy-binding-label">{t('accountsAgy.card.boundNodeLabel')}</span>
                   <div style={{ flex: 1, minWidth: 0, maxWidth: 340 }}>
                     <CustomSelect
                       size="sm"
                       value={acct.boundNodeId ?? ''}
                       options={nodeOptions}
                       onChange={v => void handleUpdateBoundNode(acct, v)}
-                      ariaLabel="选择该账号专属出口线路"
+                      ariaLabel={t('accountsAgy.card.boundNodeAria')}
                     />
                   </div>
                 </div>
 
                 {sharedIpCount >= 2 && boundNode?.exitIp && (
                   <div className="agy-ip-warn">
-                    ⚠ 当前有 {sharedIpCount} 个账号共用出口 IP {maskIp(boundNode.exitIp, privacyMode)}，建议分配独立节点防关联
+                    {t('accountsAgy.card.sharedIpWarn', {
+                      count: sharedIpCount,
+                      ip: maskIp(boundNode.exitIp, privacyMode)
+                    })}
                   </div>
                 )}
 
                 {acct.status === 'verify_required' ? (
                   <div className="agy-verify-callout">
                     <div className="agy-verify-callout-head">
-                      <span className="agy-verify-badge">⚠ 需完成 Google 安全验证</span>
+                      <span className="agy-verify-badge">{t('accountsAgy.verify.requiredBadge')}</span>
                       {isVerifyingNow && (
-                        <span className="agy-verify-live-tag">● 伴随自动检测中 (每8s)</span>
+                        <span className="agy-verify-live-tag">{t('accountsAgy.verify.livePollingTag')}</span>
                       )}
                     </div>
                     <div className="agy-verify-callout-desc">
-                      {maskSensitiveText(
-                        acct.lastError || 'Google Cloud Code 要求完成账号安全或手机号验证后方可恢复配额与使用。',
-                        privacyMode
-                      )}
+                      {acct.lastError
+                        ? formatBackendMsg(acct.lastError)
+                        : t('accountsAgy.verify.requiredDefaultDesc')}
                     </div>
                     <div className="agy-verify-callout-route">
-                      将经由专属出口「{boundNode?.name ?? '跟随席位默认'}」在独立沙箱浏览器打开，不串本机 IP 与日常 Cookie
-                      {hasVault ? '（点击同时自动展开下方密码 / 2FA 抽屉）' : ''}
+                      {hasVault
+                        ? t('accountsAgy.verify.routeWithVault', { node: boundNodeDisplay })
+                        : t('accountsAgy.verify.routeDesc', { node: boundNodeDisplay })}
                     </div>
                     <div className="agy-verify-actions">
                       <button
@@ -1344,57 +1420,60 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                         onClick={() => void handleLaunchVerifyBrowser(acct, 'verify')}
                       >
                         {isBusy
-                          ? '启动隔离浏览器中...'
+                          ? t('accountsAgy.verify.launchingBtn')
                           : isVerifyingNow
-                            ? '🛡 隔离验证进行中（可查看/复开）'
-                            : '🛡 专线隔离验证'}
+                            ? t('accountsAgy.verify.inProgressBtn')
+                            : t('accountsAgy.verify.launchBtn')}
                       </button>
                       <button
                         type="button"
                         className="btn-pill btn-soft btn-xs"
                         disabled={isBusy}
-                        title="复制 Google 官方验证链接（用于外部指纹或代理浏览器）"
+                        title={t('accountsAgy.verify.copyUrlTitle')}
                         onClick={() =>
                           void copySecret(
                             acct.verifyUrl || 'https://accounts.google.com/',
-                            ' Google 官方验证链接'
+                            t('accountsAgy.verify.copyUrlLabel')
                           )
                         }
                       >
-                        复制验证链接
+                        {t('accountsAgy.verify.copyUrlBtn')}
                       </button>
                       <button
                         type="button"
                         className="btn-pill btn-soft btn-xs"
                         disabled={isBusy}
-                        title="若已在外部设备完成验证，可立即手动复检"
+                        title={t('accountsAgy.verify.recheckTitle')}
                         onClick={() => void handleRefreshOne(acct)}
                       >
-                        ↻ 立即复检
+                        {t('accountsAgy.verify.recheckBtn')}
                       </button>
                     </div>
                   </div>
                 ) : acct.status === 'region_blocked' ? (
                   <div className="agy-verify-callout is-region">
                     <div className="agy-verify-callout-head">
-                      <span className="agy-verify-badge">⚠ 出口节点地区受限</span>
+                      <span className="agy-verify-badge">{t('accountsAgy.verify.regionBlockedBadge')}</span>
                     </div>
                     <div className="agy-verify-callout-desc">
-                      {maskSensitiveText(
-                        acct.lastError || '当前绑定节点所在国家/地区不受 Google Cloud Code 支持。',
-                        privacyMode
-                      )}
+                      {acct.lastError
+                        ? formatBackendMsg(acct.lastError)
+                        : t('accountsAgy.verify.regionBlockedDefaultDesc')}
                     </div>
                     <div className="agy-verify-callout-route">
-                      直接在上方「专属出口线路」切换至美/日/新等支持地区节点，保存后将自动复检恢复绿灯。
+                      {t('accountsAgy.verify.regionBlockedGuide')}
                     </div>
                   </div>
                 ) : acct.lastError ? (
-                  <div className={`agy-err-banner ${acct.status === 'revoked' || acct.status === 'banned' ? 'is-crit' : ''}`} title={maskSensitiveText(acct.lastError, privacyMode)}>
+                  <div className={`agy-err-banner ${acct.status === 'revoked' || acct.status === 'banned' ? 'is-crit' : ''}`} title={formatBackendMsg(acct.lastError)}>
                     <span className="agy-err-badge">
-                      {acct.status === 'revoked' ? 'RT 失效' : acct.status === 'banned' ? '已封禁' : '刷新提示'}
+                      {acct.status === 'revoked'
+                        ? t('accountsAgy.card.errBadgeRevoked')
+                        : acct.status === 'banned'
+                          ? t('accountsAgy.card.errBadgeBanned')
+                          : t('accountsAgy.card.errBadgeRefresh')}
                     </span>
-                    <span>{maskSensitiveText(acct.lastError, privacyMode)}</span>
+                    <span>{formatBackendMsg(acct.lastError)}</span>
                   </div>
                 ) : null}
 
@@ -1403,30 +1482,30 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   <>
                     <div className="acc-vault-bar">
                       <span className="acc-vault-tags">
-                        <span>🔐 凭据档案</span>
-                        {acct.hasPassword && <span className="vault-mini-tag">密码</span>}
-                        {acct.hasTotp && <span className="vault-mini-tag">2FA 动态码</span>}
-                        {acct.hasRecoveryEmail && <span className="vault-mini-tag">辅邮</span>}
+                        <span>{t('accountsAgy.vault.title')}</span>
+                        {acct.hasPassword && <span className="vault-mini-tag">{t('accountsAgy.vault.tagPassword')}</span>}
+                        {acct.hasTotp && <span className="vault-mini-tag">{t('accountsAgy.vault.tagTotp')}</span>}
+                        {acct.hasRecoveryEmail && <span className="vault-mini-tag">{t('accountsAgy.vault.tagRecovery')}</span>}
                       </span>
                       <button
                         type="button"
                         className="vault-tiny-btn"
                         onClick={() => void handleToggleVault(acct)}
                       >
-                        {isVaultOpen ? '收起凭据 ▴' : '查询 / 复制 ▾'}
+                        {isVaultOpen ? t('accountsAgy.vault.collapseBtn') : t('accountsAgy.vault.expandBtn')}
                       </button>
                     </div>
 
                     {isVaultOpen && (
                       <div className="acc-vault-panel">
                         {loadingVault || !vaultSecrets || vaultSecrets.id !== acct.id ? (
-                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>正在从本地保险库按需解密...</div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{t('accountsAgy.vault.decrypting')}</div>
                         ) : (
                           <>
                             {vaultSecrets.password && (
                               <div className="vault-row">
                                 <div className="vault-field-left">
-                                  <span className="vault-k">登录密码</span>
+                                  <span className="vault-k">{t('accountsAgy.vault.passwordLabel')}</span>
                                   <span className="vault-v">
                                     {revealPassword && !privacyMode ? vaultSecrets.password : '••••••••••••'}
                                   </span>
@@ -1437,14 +1516,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                                     className="vault-tiny-btn"
                                     onClick={() => setRevealPassword(v => !v)}
                                   >
-                                    {revealPassword && !privacyMode ? '隐藏' : '显示'}
+                                    {revealPassword && !privacyMode ? t('accountsAgy.vault.hideBtn') : t('accountsAgy.vault.showBtn')}
                                   </button>
                                   <button
                                     type="button"
                                     className="vault-tiny-btn"
-                                    onClick={() => void copySecret(vaultSecrets.password, '登录密码')}
+                                    onClick={() => void copySecret(vaultSecrets.password, t('accountsAgy.vault.passwordLabel'))}
                                   >
-                                    复制
+                                    {t('common.actions.copy')}
                                   </button>
                                 </div>
                               </div>
@@ -1453,7 +1532,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                             {vaultSecrets.totpSecret && (
                               <div className="vault-row">
                                 <div className="vault-field-left">
-                                  <span className="vault-k">2FA 动态</span>
+                                  <span className="vault-k">{t('accountsAgy.vault.totpLabel')}</span>
                                   {vaultSecrets.totpCode ? (
                                     <>
                                       <span className="totp-code">
@@ -1471,7 +1550,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                                     </>
                                   ) : (
                                     <span style={{ color: 'var(--accent-coral-text)', fontSize: 11 }}>
-                                      {vaultSecrets.totpError ?? '密钥异常'}
+                                      {vaultSecrets.totpError
+                                        ? translateBackend(vaultSecrets.totpError)
+                                        : t('accountsAgy.vault.totpKeyError')}
                                     </span>
                                   )}
                                 </div>
@@ -1480,9 +1561,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                                     <button
                                       type="button"
                                       className="vault-tiny-btn emerald"
-                                      onClick={() => void copySecret(vaultSecrets.totpCode, ' 6 位 2FA 验证码')}
+                                      onClick={() => void copySecret(vaultSecrets.totpCode, t('accountsAgy.vault.copyCodeLabel'))}
                                     >
-                                      复制码
+                                      {t('accountsAgy.vault.copyCodeBtn')}
                                     </button>
                                   )}
                                   <button
@@ -1490,14 +1571,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                                     className="vault-tiny-btn"
                                     onClick={() => setRevealTotpSecret(v => !v)}
                                   >
-                                    {revealTotpSecret ? '隐秘钥' : '看密钥'}
+                                    {revealTotpSecret ? t('accountsAgy.vault.hideSecretBtn') : t('accountsAgy.vault.showSecretBtn')}
                                   </button>
                                   <button
                                     type="button"
                                     className="vault-tiny-btn"
-                                    onClick={() => void copySecret(vaultSecrets.totpSecret, ' 2FA 原始密钥')}
+                                    onClick={() => void copySecret(vaultSecrets.totpSecret, t('accountsAgy.vault.copySecretLabel'))}
                                   >
-                                    复制密钥
+                                    {t('accountsAgy.vault.copySecretBtn')}
                                   </button>
                                 </div>
                               </div>
@@ -1506,7 +1587,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                             {revealTotpSecret && vaultSecrets.totpSecret && (
                               <div className="vault-row">
                                 <div className="vault-field-left">
-                                  <span className="vault-k">2FA 密钥</span>
+                                  <span className="vault-k">{t('accountsAgy.vault.totpSecretLabel')}</span>
                                   <span className="vault-v">
                                     {privacyMode ? '••••••••••••' : vaultSecrets.totpSecret}
                                   </span>
@@ -1517,7 +1598,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                             {vaultSecrets.recoveryEmail && (
                               <div className="vault-row">
                                 <div className="vault-field-left">
-                                  <span className="vault-k">辅助邮箱</span>
+                                  <span className="vault-k">{t('accountsAgy.vault.recoveryEmailLabel')}</span>
                                   <span className="vault-v">
                                     {maskEmail(vaultSecrets.recoveryEmail, privacyMode)}
                                   </span>
@@ -1526,9 +1607,9 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                                   <button
                                     type="button"
                                     className="vault-tiny-btn"
-                                    onClick={() => void copySecret(vaultSecrets.recoveryEmail, '辅助邮箱')}
+                                    onClick={() => void copySecret(vaultSecrets.recoveryEmail, t('accountsAgy.vault.recoveryEmailLabel'))}
                                   >
-                                    复制
+                                    {t('common.actions.copy')}
                                   </button>
                                 </div>
                               </div>
@@ -1537,15 +1618,15 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                             <div className="vault-foot">
                               <span>
                                 {vaultHideSeconds > 30
-                                  ? `验证护航模式 · ${vaultHideSeconds}s 自动重新隐藏（过验后自动收起）`
-                                  : 'DPAPI / AES 按需解密 · 30s 自动重新隐藏'}
+                                  ? t('accountsAgy.vault.escortAutoHide', { seconds: vaultHideSeconds })
+                                  : t('accountsAgy.vault.defaultAutoHide')}
                               </span>
                               <div className="vault-actions">
                                 <button type="button" className="vault-tiny-btn" onClick={() => openEditModal(acct)}>
-                                  编辑
+                                  {t('accountsAgy.vault.editBtn')}
                                 </button>
                                 <button type="button" className="vault-tiny-btn" onClick={closeVaultDrawer}>
-                                  收起
+                                  {t('common.actions.hide')}
                                 </button>
                               </div>
                             </div>
@@ -1562,10 +1643,10 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       type="button"
                       className="btn-pill btn-amber-solid btn-xs"
                       disabled={isBusy}
-                      title="在账号专属出口的独立沙箱浏览器中重新走 Google OAuth 授权，原位复活此账号"
+                      title={t('accountsAgy.card.reauthTitle')}
                       onClick={() => void handleLaunchVerifyBrowser(acct, 'reauth')}
                     >
-                      {isBusy ? '启动隔离重授权...' : '🛡 隔离重授权'}
+                      {isBusy ? t('accountsAgy.card.reauthLaunching') : t('accountsAgy.card.reauthBtn')}
                     </button>
                   ) : (
                     <button
@@ -1575,12 +1656,12 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       onClick={() => void handleSwitch(acct)}
                     >
                       {isBusy
-                        ? '处理中...'
+                        ? t('accountsAgy.card.busyBtn')
                         : acct.isActive
-                          ? `▶ 重新专线启动 (:${agyPort})`
+                          ? t('accountsAgy.card.relaunchBtn', { port: agyPort })
                           : autoRestart
-                            ? '⇄ 切号并专线启动'
-                            : '⇄ 仅切换登录凭据'}
+                            ? t('accountsAgy.card.switchAndLaunchBtn')
+                            : t('accountsAgy.card.switchCredOnlyBtn')}
                     </button>
                   )}
                   <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
@@ -1591,30 +1672,30 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                         disabled={isBusy || acct.status === 'revoked'}
                         onClick={() => void handleSwitch(acct, false)}
                       >
-                        仅切凭据
+                        {t('accountsAgy.card.credOnlyShortBtn')}
                       </button>
                     )}
                     <button
                       type="button"
                       className="btn-pill btn-soft btn-xs"
-                      title="快捷导出该账号信息或凭据"
+                      title={t('accountsAgy.card.exportTitle')}
                       onClick={() => triggerExport({ singleAccountId: acct.id })}
                     >
-                      导出
+                      {t('accountsAgy.card.exportBtn')}
                     </button>
                     <button
                       type="button"
                       className="btn-pill btn-soft btn-xs"
-                      title="编辑备注与密码 / 2FA 凭据档案"
+                      title={t('accountsAgy.card.editTitle')}
                       onClick={() => openEditModal(acct)}
                     >
-                      {hasVault ? '编辑' : '+ 凭据'}
+                      {hasVault ? t('accountsAgy.card.editBtn') : t('accountsAgy.card.addCredBtn')}
                     </button>
                     <button
                       type="button"
                       className="btn-pill btn-soft btn-xs"
                       disabled={isBusy}
-                      title="经专属出口刷新 Token 检活"
+                      title={t('accountsAgy.card.refreshTitle')}
                       onClick={() => void handleRefreshOne(acct)}
                     >
                       ↻
@@ -1623,9 +1704,10 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       type="button"
                       className="btn-pill btn-danger-soft btn-xs"
                       disabled={isBusy}
+                      title={t('common.actions.delete')}
                       onClick={() => void handleDelete(acct)}
                     >
-                      删
+                      {t('accountsAgy.card.deleteShortBtn')}
                     </button>
                   </div>
                 </div>
@@ -1641,33 +1723,33 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           <div className="agy-modal-card" onClick={e => e.stopPropagation()}>
             <div className="agy-modal-head">
               <div>
-                <div className="agy-modal-title">Google OAuth 2.0 授权添加 Antigravity 账号</div>
+                <div className="agy-modal-title">{t('accountsAgy.oauth.title')}</div>
                 <div className="agy-modal-sub">
-                  启动一次性双栈本地环回监听，换码与拉取邮箱严格经由选定独立节点直出，绝不串 IP。
+                  {t('accountsAgy.oauth.subtitle')}
                 </div>
               </div>
               <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => void handleCloseOAuthModal()}>
-                关闭
+                {t('common.actions.close')}
               </button>
             </div>
 
             <div className="agy-field">
-              <label className="agy-field-label">① 指定该账号的专属出口线路</label>
+              <label className="agy-field-label">{t('accountsAgy.oauth.nodeLabel')}</label>
               <CustomSelect
                 size="sm"
                 value={oauthNodeId}
                 options={nodeOptions}
                 onChange={setOauthNodeId}
-                ariaLabel="OAuth 专属出口线路"
+                ariaLabel={t('accountsAgy.oauth.nodeAria')}
               />
             </div>
 
             <div className="agy-field">
-              <label className="agy-field-label">② 账号备注（可选）</label>
+              <label className="agy-field-label">{t('accountsAgy.oauth.remarkLabel')}</label>
               <input
                 type="text"
                 className="nordic-input"
-                placeholder="例如：主力 Pro 日区 / 团队协作号"
+                placeholder={t('accountsAgy.oauth.remarkPlaceholder')}
                 value={oauthLabel}
                 onChange={e => setOauthLabel(e.target.value)}
               />
@@ -1676,7 +1758,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             <div className="agy-oauth-box">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 12, fontWeight: 600 }}>
-                  {oauthSessionId ? '本地一次性回调监听运行中' : '准备启动本地环回监听'}
+                  {oauthSessionId ? t('accountsAgy.oauth.listenerRunning') : t('accountsAgy.oauth.listenerIdle')}
                 </span>
                 {oauthRedirectUri && <span className="agy-pill indigo mono">{oauthRedirectUri}</span>}
               </div>
@@ -1689,7 +1771,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   disabled={oauthBusy}
                   onClick={() => void handleStartOAuth(true)}
                 >
-                  ↗ 启动监听并打开浏览器授权
+                  {t('accountsAgy.oauth.startBrowserBtn')}
                 </button>
                 <button
                   type="button"
@@ -1697,13 +1779,13 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   disabled={oauthBusy}
                   onClick={async () => {
                     if (oauthAuthUrl) {
-                      await copySecret(oauthAuthUrl, '授权链接');
+                      await copySecret(oauthAuthUrl, t('accountsAgy.oauth.authUrlLabel'));
                     } else {
                       await handleStartOAuth(false);
                     }
                   }}
                 >
-                  {oauthAuthUrl ? '复制授权链接' : '生成链接'}
+                  {oauthAuthUrl ? t('accountsAgy.oauth.copyUrlBtn') : t('accountsAgy.oauth.generateUrlBtn')}
                 </button>
               </div>
 
@@ -1726,7 +1808,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
               {oauthSessionId && (
                 <div className="agy-field" style={{ marginTop: 4 }}>
-                  <label className="agy-field-label">外置 / 指纹浏览器兜底：粘贴回调 URL、查询串或授权码</label>
+                  <label className="agy-field-label">{t('accountsAgy.oauth.manualLabel')}</label>
                   <div style={{ display: 'flex', gap: 6 }}>
                     <input
                       type="text"
@@ -1742,7 +1824,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       disabled={oauthBusy || !oauthManualInput.trim()}
                       onClick={() => void handleSubmitManualOAuth()}
                     >
-                      提交
+                      {t('accountsAgy.oauth.submitBtn')}
                     </button>
                   </div>
                 </div>
@@ -1750,7 +1832,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             </div>
 
             <div className="agy-security-note">
-              🔒 已自动适配本机 Antigravity 客户端（含 <code>aicode</code> 完整权限），免手动配置任何密钥；内置 32 字节 CSRF <code>state</code> 校验与 10 分钟自动超时回收，换取的 Token 立即加密写入本地保险库。
+              {t('accountsAgy.oauth.securityNoteBefore')}
+              <code>aicode</code>
+              {t('accountsAgy.oauth.securityNoteMiddle')}
+              <code>state</code>
+              {t('accountsAgy.oauth.securityNoteAfter')}
             </div>
           </div>
         </div>
@@ -1762,19 +1848,23 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           <div className="agy-modal-card" onClick={e => e.stopPropagation()}>
             <div className="agy-modal-head">
               <div>
-                <div className="agy-modal-title">导入 RT 与账号凭据（自动解析密码 / 辅邮 / 2FA）</div>
+                <div className="agy-modal-title">{t('accountsAgy.import.title')}</div>
                 <div className="agy-modal-sub">
-                  支持纯 RT、<code>email----password----2fa----1//rt</code>、<code>email----password----辅邮----2fa----1//rt</code> 或 Cockpit Tools JSON。
+                  {t('accountsAgy.import.subPrefix')}
+                  <code>email----password----2fa----1//rt</code>
+                  {t('accountsAgy.import.subOr')}
+                  <code>{t('accountsAgy.import.subExample2')}</code>
+                  {t('accountsAgy.import.subSuffix')}
                 </div>
               </div>
               <button type="button" className="btn-pill btn-soft btn-xs" onClick={closeRtModal}>
-                关闭
+                {t('common.actions.close')}
               </button>
             </div>
 
             <div className="agy-field">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <label className="agy-field-label">粘贴导入内容（支持 RT / JSON / APH 跨平台包 / .aphbak 加密包）</label>
+                <label className="agy-field-label">{t('accountsAgy.import.pasteLabel')}</label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <input
                     ref={rtFileInputRef}
@@ -1788,14 +1878,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                     className="vault-tiny-btn"
                     onClick={() => rtFileInputRef.current?.click()}
                   >
-                    📂 读取文件
+                    {t('accountsAgy.import.readFileBtn')}
                   </button>
                   {rtPreview && !rtPreview.requiresPassphrase && (
                     <span className="agy-pill emerald">
-                      识别 {rtPreview.validCount}/{rtPreview.total} 条有效
+                      {t('accountsAgy.import.previewValid', { valid: rtPreview.validCount, total: rtPreview.total })}
                       {rtPreview.isBundle && (rtPreview.platforms?.length ?? 0) > 1
-                        ? ` · 跨 ${rtPreview.platforms!.length} 平台`
-                        : ` · 含 ${rtPreview.credentialCount} 组密码/2FA`}
+                        ? t('accountsAgy.import.previewCrossPlatform', { count: rtPreview.platforms!.length })
+                        : t('accountsAgy.import.previewCredCount', { count: rtPreview.credentialCount })}
                     </span>
                   )}
                 </div>
@@ -1803,7 +1893,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               <textarea
                 className="nordic-textarea mono"
                 rows={4}
-                placeholder={'1//0g...\nuser@gmail.com----Password123----backup@outlook.com----JBSWY3DPEHPK3PXP----1//0g...\n或粘贴 / 读取 .json / .aphbak 备份文件'}
+                placeholder={t('accountsAgy.import.textareaPlaceholder')}
                 value={rtText}
                 onChange={e => {
                   setRtText(e.target.value);
@@ -1816,22 +1906,22 @@ export const AntigravityAccountPool: React.FC<Props> = ({
               <div className="agy-passphrase-box">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <label className="agy-field-label" style={{ color: 'var(--accent-indigo)' }}>
-                    🔐 检测到 .aphbak 口令加密备份包，请输入解密口令
+                    {t('accountsAgy.import.aphbakLabel')}
                   </label>
                   {rtPreview?.encryptedBackup && !rtPreview.requiresPassphrase && (
-                    <span className="agy-pill emerald">解密成功 ✓</span>
+                    <span className="agy-pill emerald">{t('accountsAgy.import.aphbakDecrypted')}</span>
                   )}
                 </div>
                 <input
                   type="password"
                   className="nordic-input mono"
-                  placeholder="输入导出该 .aphbak 文件时设置的加密口令"
+                  placeholder={t('accountsAgy.import.aphbakPlaceholder')}
                   value={rtPassphrase}
                   onChange={e => setRtPassphrase(e.target.value)}
                 />
                 {rtPreview?.decryptError && (
                   <div style={{ fontSize: 11.5, color: 'var(--accent-coral-text)' }}>
-                    {rtPreview.decryptError}
+                    {translateBackend(rtPreview.decryptError)}
                   </div>
                 )}
               </div>
@@ -1857,8 +1947,8 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                     }}
                   >
                     {okCnt > 0
-                      ? `已成功加密入库 ${okCnt} 条，另有 ${failList.length} 条跳过 / 失败：`
-                      : `导入失败明细（共 ${failList.length} 条失败）`}
+                      ? t('accountsAgy.import.partialFailHeader', { ok: okCnt, fail: failList.length })
+                      : t('accountsAgy.import.allFailHeader', { fail: failList.length })}
                   </div>
                   {failList.slice(0, 8).map(r => (
                     <div key={`${r.lineNumber}-${r.message}`} className="agy-parse-row" style={{ alignItems: 'flex-start', gap: 8 }}>
@@ -1866,7 +1956,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                         #{r.lineNumber} {r.email ? maskEmail(r.email, privacyMode) : ''}
                       </span>
                       <span style={{ fontSize: 11, color: 'var(--accent-coral-text)', textAlign: 'right', wordBreak: 'break-word' }}>
-                        {r.message}
+                        {formatBackendMsg(r.message)}
                       </span>
                     </div>
                   ))}
@@ -1880,7 +1970,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   <div key={item.lineNumber} className="agy-parse-row">
                     <span className="mono" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                       {item.platformName && <span className="agy-pill slate">{item.platformName}</span>}
-                      <span>#{item.lineNumber} {item.email || '(待经专线换取邮箱)'}</span>
+                      <span>#{item.lineNumber} {item.email || t('accountsAgy.import.pendingEmail')}</span>
                     </span>
                     <span style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                       {item.hasRefreshToken ? (
@@ -1890,17 +1980,17 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                       ) : item.hasApiKey ? (
                         <span className="agy-pill indigo">Key ✓</span>
                       ) : (
-                        <span className="agy-pill coral">缺凭据</span>
+                        <span className="agy-pill coral">{t('accountsAgy.import.missingCred')}</span>
                       )}
-                      {item.hasPassword && <span className="agy-pill indigo">密码 ✓</span>}
+                      {item.hasPassword && <span className="agy-pill indigo">{t('accountsAgy.import.pillPassword')}</span>}
                       {item.hasTotp && <span className="agy-pill emerald">2FA ✓</span>}
-                      {item.hasRecoveryEmail && <span className="agy-pill slate">辅邮 ✓</span>}
+                      {item.hasRecoveryEmail && <span className="agy-pill slate">{t('accountsAgy.import.pillRecovery')}</span>}
                     </span>
                   </div>
                 ))}
                 {rtPreview.items.length > 6 && (
                   <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    ... 另有 {rtPreview.items.length - 6} 条待导入
+                    {tp('accountsAgy.import.moreItems', rtPreview.items.length - 6)}
                   </div>
                 )}
               </div>
@@ -1908,21 +1998,21 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
               <div className="agy-field">
-                <label className="agy-field-label">验证与默认绑定出口</label>
+                <label className="agy-field-label">{t('accountsAgy.import.defaultNodeLabel')}</label>
                 <CustomSelect
                   size="sm"
                   value={rtNodeId}
                   options={nodeOptions}
                   onChange={setRtNodeId}
-                  ariaLabel="导入默认绑定出口"
+                  ariaLabel={t('accountsAgy.import.defaultNodeAria')}
                 />
               </div>
               <div className="agy-field">
-                <label className="agy-field-label">批量备注前缀（可选）</label>
+                <label className="agy-field-label">{t('accountsAgy.import.labelPrefixLabel')}</label>
                 <input
                   type="text"
                   className="nordic-input"
-                  placeholder="如：日区备号池"
+                  placeholder={t('accountsAgy.import.labelPrefixPlaceholder')}
                   value={rtLabelPrefix}
                   onChange={e => setRtLabelPrefix(e.target.value)}
                 />
@@ -1931,16 +2021,16 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
             <label className="agy-inline-switch">
               <input type="checkbox" checked={rtSkipVerify} onChange={e => setRtSkipVerify(e.target.checked)} />
-              <span>仅离线加密入库（暂不向 Google 刷新验活，稍后再检活）</span>
+              <span>{t('accountsAgy.import.skipVerifyLabel')}</span>
             </label>
 
             <div className="agy-security-note">
-              🔒 所有 RT、密码、辅助邮箱与 2FA 密钥均经本地保险库加密保存，列表绝不吐出明文；展开卡片即可按需解密与实时算 6 位 2FA 码。
+              {t('accountsAgy.import.securityNote')}
             </div>
 
             <div className="agy-modal-footer">
               <button type="button" className="btn-pill btn-soft btn-sm" onClick={closeRtModal}>
-                取消
+                {t('common.actions.cancel')}
               </button>
               <button
                 type="button"
@@ -1948,7 +2038,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 disabled={rtImporting || !rtText.trim()}
                 onClick={() => void handleSubmitImportRt()}
               >
-                {rtImporting ? '正在加密导入...' : rtSkipVerify ? '离线加密导入' : '经专线验活并加密导入'}
+                {rtImporting
+                  ? t('accountsAgy.import.importingBtn')
+                  : rtSkipVerify
+                    ? t('accountsAgy.import.importOfflineBtn')
+                    : t('accountsAgy.import.importVerifyBtn')}
               </button>
             </div>
           </div>
@@ -1961,33 +2055,35 @@ export const AntigravityAccountPool: React.FC<Props> = ({
           <form className="agy-modal-card" onClick={e => e.stopPropagation()} onSubmit={handleSaveEdit}>
             <div className="agy-modal-head">
               <div>
-                <div className="agy-modal-title">编辑账号档案与凭据</div>
-                <div className="agy-modal-sub">{maskEmail(editAccount.email, privacyMode)} · 留空字段将保留原有密文不被清空</div>
+                <div className="agy-modal-title">{t('accountsAgy.edit.title')}</div>
+                <div className="agy-modal-sub">
+                  {t('accountsAgy.edit.subtitle', { email: maskEmail(editAccount.email, privacyMode) })}
+                </div>
               </div>
               <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setEditAccount(null)}>
-                关闭
+                {t('common.actions.close')}
               </button>
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr', gap: 10 }}>
               <div className="agy-field">
-                <label className="agy-field-label">账号备注</label>
+                <label className="agy-field-label">{t('accountsAgy.edit.remarkLabel')}</label>
                 <input
                   type="text"
                   className="nordic-input"
-                  placeholder="如：主力 Pro 日区"
+                  placeholder={t('accountsAgy.edit.remarkPlaceholder')}
                   value={editLabel}
                   onChange={e => setEditLabel(e.target.value)}
                 />
               </div>
               <div className="agy-field">
-                <label className="agy-field-label">订阅套餐角标</label>
+                <label className="agy-field-label">{t('accountsAgy.edit.tierLabel')}</label>
                 <select
                   className="nordic-input"
                   value={editPlanTier}
                   onChange={e => setEditPlanTier(e.target.value)}
                 >
-                  <option value="">自动识别</option>
+                  <option value="">{t('accountsAgy.edit.tierAuto')}</option>
                   <option value="ULTRA">★ ULTRA</option>
                   <option value="PRO">PRO</option>
                   <option value="FREE">FREE</option>
@@ -1998,12 +2094,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             <div className="agy-field">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <label className="agy-field-label">
-                  登录密码 {editAccount.hasPassword ? '(已加密托管)' : '(未保存)'}
+                  {t('accountsAgy.edit.passwordLabel', {
+                    state: editAccount.hasPassword ? t('accountsAgy.edit.stateStored') : t('accountsAgy.edit.stateEmpty')
+                  })}
                 </label>
                 {editAccount.hasPassword && (
                   <label className="agy-inline-switch" style={{ fontSize: 11 }}>
                     <input type="checkbox" checked={editClearPassword} onChange={e => setEditClearPassword(e.target.checked)} />
-                    <span>清空密码</span>
+                    <span>{t('accountsAgy.edit.clearPassword')}</span>
                   </label>
                 )}
               </div>
@@ -2011,7 +2109,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 type="password"
                 className="nordic-input mono"
                 disabled={editClearPassword}
-                placeholder={editAccount.hasPassword ? '留空保持原密码不变，输入新密码覆盖' : '可选：输入账号登录密码'}
+                placeholder={
+                  editAccount.hasPassword
+                    ? t('accountsAgy.edit.passwordPlaceholderKeep')
+                    : t('accountsAgy.edit.passwordPlaceholderNew')
+                }
                 value={editPassword}
                 onChange={e => setEditPassword(e.target.value)}
               />
@@ -2020,12 +2122,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             <div className="agy-field">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <label className="agy-field-label">
-                  2FA 密钥（Base32 或 otpauth:// URI） {editAccount.hasTotp ? '(已加密托管)' : '(未保存)'}
+                  {t('accountsAgy.edit.totpLabel', {
+                    state: editAccount.hasTotp ? t('accountsAgy.edit.stateStored') : t('accountsAgy.edit.stateEmpty')
+                  })}
                 </label>
                 {editAccount.hasTotp && (
                   <label className="agy-inline-switch" style={{ fontSize: 11 }}>
                     <input type="checkbox" checked={editClearTotp} onChange={e => setEditClearTotp(e.target.checked)} />
-                    <span>清空 2FA</span>
+                    <span>{t('accountsAgy.edit.clearTotp')}</span>
                   </label>
                 )}
               </div>
@@ -2033,7 +2137,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 type="text"
                 className="nordic-input mono"
                 disabled={editClearTotp}
-                placeholder={editAccount.hasTotp ? '留空保持原 2FA 密钥不变' : '例如 JBSWY3DPEHPK3PXP 或 otpauth://totp/...'}
+                placeholder={
+                  editAccount.hasTotp
+                    ? t('accountsAgy.edit.totpPlaceholderKeep')
+                    : t('accountsAgy.edit.totpPlaceholderNew')
+                }
                 value={editTotp}
                 onChange={e => setEditTotp(e.target.value)}
               />
@@ -2042,12 +2150,14 @@ export const AntigravityAccountPool: React.FC<Props> = ({
             <div className="agy-field">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <label className="agy-field-label">
-                  辅助邮箱 {editAccount.hasRecoveryEmail ? '(已加密托管)' : '(未保存)'}
+                  {t('accountsAgy.edit.recoveryLabel', {
+                    state: editAccount.hasRecoveryEmail ? t('accountsAgy.edit.stateStored') : t('accountsAgy.edit.stateEmpty')
+                  })}
                 </label>
                 {editAccount.hasRecoveryEmail && (
                   <label className="agy-inline-switch" style={{ fontSize: 11 }}>
                     <input type="checkbox" checked={editClearRecovery} onChange={e => setEditClearRecovery(e.target.checked)} />
-                    <span>清空辅邮</span>
+                    <span>{t('accountsAgy.edit.clearRecovery')}</span>
                   </label>
                 )}
               </div>
@@ -2055,7 +2165,11 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                 type="text"
                 className="nordic-input mono"
                 disabled={editClearRecovery}
-                placeholder={editAccount.hasRecoveryEmail ? '留空保持原辅助邮箱不变' : '可选：backup@outlook.com'}
+                placeholder={
+                  editAccount.hasRecoveryEmail
+                    ? t('accountsAgy.edit.recoveryPlaceholderKeep')
+                    : t('accountsAgy.edit.recoveryPlaceholderNew')
+                }
                 value={editRecovery}
                 onChange={e => setEditRecovery(e.target.value)}
               />
@@ -2063,10 +2177,10 @@ export const AntigravityAccountPool: React.FC<Props> = ({
 
             <div className="agy-modal-footer">
               <button type="button" className="btn-pill btn-soft btn-sm" onClick={() => setEditAccount(null)}>
-                取消
+                {t('common.actions.cancel')}
               </button>
               <button type="submit" className="btn-pill btn-primary btn-sm" disabled={savingEdit}>
-                {savingEdit ? '加密保存中...' : '加密保存档案'}
+                {savingEdit ? t('accountsAgy.edit.savingBtn') : t('accountsAgy.edit.saveBtn')}
               </button>
             </div>
           </form>

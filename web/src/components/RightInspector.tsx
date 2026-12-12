@@ -12,10 +12,12 @@ import {
   api,
   formatBytes,
   formatCompactTokens,
+  formatQuotaBucketResetLabel,
   formatRate,
   normalizeAgyQuotaBuckets,
   seatIdToAccountPlatform
 } from '../api';
+import { translateTakeoverMode as translateTakeoverModeWithLocale, useI18n } from '../i18n';
 import { maskEmail, maskEndpoint, maskIp, maskSensitiveText } from '../privacy';
 import {
   sendWindowCommand,
@@ -53,17 +55,6 @@ interface Props {
   onOpenBatch: () => void;
 }
 
-const COUNTRY_GUARD_OPTIONS: SelectOption[] = [
-  { value: '', label: '不限制出口地区', sublabel: '按绑定节点直接放行' },
-  { value: 'US', label: '🇺🇸 美国 (US)', sublabel: '推荐用于 Claude / OpenAI / Cursor' },
-  { value: 'JP', label: '🇯🇵 日本 (JP)', sublabel: '亚洲低延迟干净原生出口' },
-  { value: 'SG', label: '🇸🇬 新加坡 (SG)', sublabel: '东南亚低延迟节点' },
-  { value: 'GB', label: '🇬🇧 英国 (GB)', sublabel: '欧洲纯净住宅/原生 IP' },
-  { value: 'DE', label: '🇩🇪 德国 (DE)', sublabel: '欧洲原生出口' },
-  { value: 'CA', label: '🇨🇦 加拿大 (CA)', sublabel: '北美合规出口' },
-  { value: 'TW', label: '🇹🇼 台湾 (TW)', sublabel: '部分 Gemini 服务适用' }
-];
-
 const CLI_SEAT_IDS = new Set([
   'claude',
   'chatgpt',
@@ -92,6 +83,7 @@ export const RightInspector: React.FC<Props> = ({
   onToast,
   onOpenBatch
 }) => {
+  const { locale, t, translateBackend, translateNodeName } = useI18n();
   const [verifying, setVerifying] = useState(false);
   const [togglingSeatId, setTogglingSeatId] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
@@ -116,16 +108,55 @@ export const RightInspector: React.FC<Props> = ({
   const isUdpOnlyL2Bound = bound?.protocol === 'HYSTERIA2' || bound?.protocol === 'TUIC' || bound?.protocol === 'WIREGUARD';
   const snap = overview?.trafficSnapshots.find(t => t.seatId === seat?.id);
   const takeover = overview?.seatTakeovers?.find(t => t.seatId === seat?.id);
-  const expectedRouteLabel = relay && relay.enabled && bound && !isDirectPhysicalBound
+  const rawExpectedRouteLabel = relay && relay.enabled && bound && !isDirectPhysicalBound
     ? `${relay.name} → ${bound.name}`
     : (bound?.name ?? '');
+  const formatRouteLabel = (raw?: string | null) =>
+    raw ? raw.split(' → ').map(part => translateNodeName(part)).join(' → ') : '';
+  const displayExpectedRouteLabel = formatRouteLabel(rawExpectedRouteLabel);
+  const displayEffectiveNodeName = formatRouteLabel(snap?.effectiveNodeName);
   const isDoubleHopConfigured = Boolean(relay && relay.enabled && bound && !isDirectPhysicalBound);
-  const isDoubleHopRoute = Boolean(isDoubleHopConfigured && snap?.effectiveNodeName === expectedRouteLabel);
+  const isDoubleHopRoute = Boolean(isDoubleHopConfigured && snap?.effectiveNodeName === rawExpectedRouteLabel);
   const isFailoverRoute = Boolean(
     snap?.effectiveNodeName &&
-    expectedRouteLabel &&
-    snap.effectiveNodeName !== expectedRouteLabel
+    rawExpectedRouteLabel &&
+    snap.effectiveNodeName !== rawExpectedRouteLabel
   );
+
+  const countryGuardOptions: SelectOption[] = useMemo(() => [
+    { value: '', label: t('overview.inspector.countryGuard.anyLabel'), sublabel: t('overview.inspector.countryGuard.anySub') },
+    { value: 'US', label: t('overview.inspector.countryGuard.usLabel'), sublabel: t('overview.inspector.countryGuard.usSub') },
+    { value: 'JP', label: t('overview.inspector.countryGuard.jpLabel'), sublabel: t('overview.inspector.countryGuard.jpSub') },
+    { value: 'SG', label: t('overview.inspector.countryGuard.sgLabel'), sublabel: t('overview.inspector.countryGuard.sgSub') },
+    { value: 'GB', label: t('overview.inspector.countryGuard.gbLabel'), sublabel: t('overview.inspector.countryGuard.gbSub') },
+    { value: 'DE', label: t('overview.inspector.countryGuard.deLabel'), sublabel: t('overview.inspector.countryGuard.deSub') },
+    { value: 'CA', label: t('overview.inspector.countryGuard.caLabel'), sublabel: t('overview.inspector.countryGuard.caSub') },
+    { value: 'TW', label: t('overview.inspector.countryGuard.twLabel'), sublabel: t('overview.inspector.countryGuard.twSub') }
+  ], [t]);
+
+  const formatCompactWindowReset = (resetsAt?: string | null): string | null => {
+    if (!resetsAt) return null;
+    const resetTs = Date.parse(resetsAt);
+    if (!Number.isFinite(resetTs)) return null;
+    const diffSec = Math.floor((resetTs - Date.now()) / 1000);
+    if (diffSec <= 0) return t('overview.inspector.quotaResetDueShort');
+    if (diffSec <= 60) return t('overview.inspector.quotaResetSoonShort');
+    const hours = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    if (hours >= 24) {
+      return t('overview.inspector.quotaResetDaysHoursShort', {
+        days: Math.floor(hours / 24),
+        hours: hours % 24
+      });
+    }
+    if (hours > 0) {
+      return t('overview.inspector.quotaResetHoursMinsShort', {
+        hours,
+        mins: String(mins).padStart(2, '0')
+      });
+    }
+    return t('overview.inspector.quotaResetMinsShort', { mins });
+  };
 
   useEffect(() => {
     setRiskReport(null);
@@ -149,21 +180,21 @@ export const RightInspector: React.FC<Props> = ({
   const nodeOptions: SelectOption[] = useMemo(() => {
     return selectableNodes.map(n => ({
       value: n.id,
-      label: n.name,
+      label: translateNodeName(n.name),
       sublabel: n.protocol === 'DIRECT_PHYSICAL'
-        ? '本机物理硬件直出'
-        : `${maskEndpoint(n.host, n.port, privacyMode)}${n.requiresSidecarEngine ? ' · sing-box' : ''}${n.allowInsecure && !n.insecureApproved ? ' · 待批准' : ''}`,
+        ? t('overview.inspector.nodeDirectPhysicalSub')
+        : `${maskEndpoint(n.host, n.port, privacyMode)}${n.requiresSidecarEngine ? ' · sing-box' : ''}${n.allowInsecure && !n.insecureApproved ? ` · ${t('overview.inspector.nodeInsecurePending')}` : ''}`,
       tag: n.protocol === 'DIRECT_PHYSICAL' ? 'DIRECT' : n.protocol,
       dotColor: n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8')
     }));
-  }, [selectableNodes, privacyMode]);
+  }, [selectableNodes, privacyMode, t, translateNodeName]);
 
   const relayOptions: SelectOption[] = useMemo(() => {
     const base: SelectOption[] = [
       {
         value: '',
-        label: '直连落地（无中转）',
-        sublabel: '不经二次跳板，直接由物理网卡连向绑定线路',
+        label: t('overview.inspector.relayDirectLabel'),
+        sublabel: t('overview.inspector.relayDirectSub'),
         dotColor: '#64748B'
       }
     ];
@@ -179,18 +210,19 @@ export const RightInspector: React.FC<Props> = ({
       const protoTag = n.requiresSidecarEngine
         ? (bound?.requiresSidecarEngine ? 'L2·detour' : 'L2')
         : 'L1';
+      const displayName = translateNodeName(n.name);
       base.push({
         value: n.id,
-        label: n.enabled ? n.name : `${n.name}（已禁用）`,
+        label: n.enabled ? displayName : t('overview.inspector.relayDisabledName', { name: displayName }),
         sublabel: !n.enabled
-          ? '该中转节点已被禁用，请切换可用节点或恢复直连'
+          ? t('overview.inspector.relayDisabledSub')
           : `${n.protocol} · ${maskEndpoint(n.host, n.port, privacyMode)}`,
         tag: protoTag,
         dotColor: !n.enabled ? '#EF4444' : (n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8'))
       });
     }
     return base;
-  }, [selectableNodes, seat?.boundNodeId, seat?.relayNodeId, isDirectPhysicalBound, isUdpOnlyL2Bound, bound?.requiresSidecarEngine, privacyMode]);
+  }, [selectableNodes, seat?.boundNodeId, seat?.relayNodeId, isDirectPhysicalBound, isUdpOnlyL2Bound, bound?.requiresSidecarEngine, privacyMode, t, translateNodeName]);
 
   async function handleBindRelay(relayNodeId: string) {
     if (!seat) return;
@@ -198,14 +230,22 @@ export const RightInspector: React.FC<Props> = ({
       await api.updateSeat(seat.id, { relayNodeId });
       await onReload();
       if (!relayNodeId) {
-        onToast(`${seat.name} 已恢复直连落地（取消前置中转）`);
+        onToast(t('overview.inspector.relayClearedToast', { seat: seat.name }));
       } else {
         const target = nodes.find(n => n.id === relayNodeId);
-        const hopHint = bound?.requiresSidecarEngine ? '（sing-box 原生 detour 双跳）' : '';
-        onToast(`${seat.name} 已开启双跳链式加速${hopHint}：${target?.name ?? relayNodeId} → ${bound?.name ?? '落地线路'}`);
+        const relayName = target ? translateNodeName(target.name) : relayNodeId;
+        const exitName = bound ? translateNodeName(bound.name) : t('overview.inspector.exitNodeFallback');
+        onToast(
+          t(
+            bound?.requiresSidecarEngine
+              ? 'overview.inspector.relaySetDetourToast'
+              : 'overview.inspector.relaySetToast',
+            { seat: seat.name, relay: relayName, exit: exitName }
+          )
+        );
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '设置前置中转失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.relaySetFailedToast'));
     }
   }
 
@@ -213,8 +253,8 @@ export const RightInspector: React.FC<Props> = ({
     const base: SelectOption[] = [
       {
         value: '',
-        label: '无显式备用',
-        sublabel: '主线路失败时仅依同分组策略容灾或直接熔断',
+        label: t('overview.inspector.fallbackNoneLabel'),
+        sublabel: t('overview.inspector.fallbackNoneSub'),
         dotColor: '#64748B'
       }
     ];
@@ -222,14 +262,14 @@ export const RightInspector: React.FC<Props> = ({
       if (n.id === seat?.boundNodeId) continue;
       base.push({
         value: n.id,
-        label: n.name,
+        label: translateNodeName(n.name),
         sublabel: `${n.protocol} · ${maskEndpoint(n.host, n.port, privacyMode)}`,
         tag: n.requiresSidecarEngine ? 'L2' : 'L1',
         dotColor: n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8')
       });
     }
     return base;
-  }, [selectableNodes, seat?.boundNodeId, privacyMode]);
+  }, [selectableNodes, seat?.boundNodeId, privacyMode, t, translateNodeName]);
 
   async function handleBindFallback(fallbackNodeId: string) {
     if (!seat) return;
@@ -237,13 +277,14 @@ export const RightInspector: React.FC<Props> = ({
       await api.updateSeat(seat.id, { fallbackNodeId });
       await onReload();
       if (!fallbackNodeId) {
-        onToast(`${seat.name} 已清除显式备用容灾线路`);
+        onToast(t('overview.inspector.fallbackClearedToast', { seat: seat.name }));
       } else {
         const target = nodes.find(n => n.id === fallbackNodeId);
-        onToast(`${seat.name} 显式备用线路已设为：${target?.name ?? fallbackNodeId}`);
+        const targetName = target ? translateNodeName(target.name) : fallbackNodeId;
+        onToast(t('overview.inspector.fallbackSetToast', { seat: seat.name, node: targetName }));
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '设置备用线路失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.fallbackSetFailedToast'));
     }
   }
 
@@ -251,8 +292,8 @@ export const RightInspector: React.FC<Props> = ({
     const base: SelectOption[] = [
       {
         value: '',
-        label: '关闭（全走主线路）',
-        sublabel: '全部流量走主节点；开启后 GitHub/npm/插件商店自动分流机房省流',
+        label: t('overview.inspector.devSplitOffLabel'),
+        sublabel: t('overview.inspector.devSplitOffSub'),
         dotColor: '#64748B'
       }
     ];
@@ -260,14 +301,14 @@ export const RightInspector: React.FC<Props> = ({
       if (n.id === seat?.boundNodeId) continue;
       base.push({
         value: n.id,
-        label: n.name,
-        sublabel: `${n.protocol} · 仅承载开发下载，AI 域名永远锁定主线路`,
+        label: translateNodeName(n.name),
+        sublabel: t('overview.inspector.devSplitNodeSub', { protocol: n.protocol }),
         tag: n.requiresSidecarEngine ? 'L2' : 'L1',
         dotColor: n.status === 'offline' ? '#F27973' : (n.status === 'online' ? '#34D399' : '#94A3B8')
       });
     }
     return base;
-  }, [selectableNodes, seat?.boundNodeId]);
+  }, [selectableNodes, seat?.boundNodeId, t, translateNodeName]);
 
   async function handleBindDevSplit(devSplitNodeId: string) {
     if (!seat) return;
@@ -275,13 +316,14 @@ export const RightInspector: React.FC<Props> = ({
       await api.updateSeat(seat.id, { devSplitNodeId });
       await onReload();
       if (!devSplitNodeId) {
-        onToast(`${seat.name} 已关闭省流智能分流`);
+        onToast(t('overview.inspector.devSplitClearedToast', { seat: seat.name }));
       } else {
         const target = nodes.find(n => n.id === devSplitNodeId);
-        onToast(`${seat.name} 省流分流已指向「${target?.name ?? devSplitNodeId}」（AI 域名仍锁死主线路）`);
+        const targetName = target ? translateNodeName(target.name) : devSplitNodeId;
+        onToast(t('overview.inspector.devSplitSetToast', { seat: seat.name, node: targetName }));
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '设置省流分流节点失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.devSplitSetFailedToast'));
     }
   }
 
@@ -290,16 +332,20 @@ export const RightInspector: React.FC<Props> = ({
     const targetSeatId = seat.id;
     setCheckingRisk(true);
     try {
-      onToast(`正在为 ${seat.name} 执行 5 维防泄露风控体检...`);
+      onToast(t('overview.inspector.riskStartToast', { seat: seat.name }));
       const res = await api.runSeatRiskCheck(targetSeatId);
       if (selectedSeatId === targetSeatId) {
         setRiskReport(res);
       }
       await onReload();
-      const label = res.overall === 'ok' ? '全项健康' : (res.overall === 'warn' ? '存在优化项' : '检出高危风险');
-      onToast(`${seat.name} 5 维防泄露体检完成：${label}`);
+      const label = res.overall === 'ok'
+        ? t('overview.inspector.riskOverallOk')
+        : (res.overall === 'warn'
+            ? t('overview.inspector.riskOverallWarn')
+            : t('overview.inspector.riskOverallCritical'));
+      onToast(t('overview.inspector.riskDoneToast', { seat: seat.name, result: label }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '风控体检执行失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.riskFailedToast'));
     } finally {
       setCheckingRisk(false);
     }
@@ -310,9 +356,9 @@ export const RightInspector: React.FC<Props> = ({
     try {
       await api.updateSeat(seat.id, { enabled });
       await onReload();
-      onToast(`${seat.name} 已${enabled ? '启用独立端口' : '暂停监听'}`);
+      onToast(t(enabled ? 'overview.inspector.seatEnabledToast' : 'overview.inspector.seatPausedToast', { seat: seat.name }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '切换席位状态失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.controls.toggleSeatFailedToast'));
     }
   }
 
@@ -323,14 +369,18 @@ export const RightInspector: React.FC<Props> = ({
       const updated = await api.updateSeat(seat.id, { boundNodeId: nodeId });
       await onReload();
       const target = nodes.find(n => n.id === nodeId);
+      const targetName = target ? translateNodeName(target.name) : nodeId;
       const relayAutoCleared = hadRelay && !updated.relayNodeId;
       onToast(
-        relayAutoCleared
-          ? `${seat.name} 已切换出口：${target?.name ?? nodeId}（已自动关闭冲突的前置中转）`
-          : `${seat.name} 已切换出口：${target?.name ?? nodeId}`
+        t(
+          relayAutoCleared
+            ? 'overview.inspector.bindNodeClearedRelayToast'
+            : 'overview.inspector.bindNodeToast',
+          { seat: seat.name, node: targetName }
+        )
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '绑定失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.bindNodeFailedToast'));
     }
   }
 
@@ -339,9 +389,13 @@ export const RightInspector: React.FC<Props> = ({
     try {
       await api.updateSeat(seat.id, { expectedCountryCode: code });
       await onReload();
-      onToast(code ? `${seat.name} 已启用出口国家硬门禁：仅允许 ${code}` : `${seat.name} 已取消出口国家限制`);
+      onToast(
+        code
+          ? t('overview.inspector.countryGuardSetToast', { seat: seat.name, code })
+          : t('overview.inspector.countryGuardClearedToast', { seat: seat.name })
+      );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '更新出口国家门禁失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.countryGuardFailedToast'));
     }
   }
 
@@ -354,9 +408,9 @@ export const RightInspector: React.FC<Props> = ({
       if (selectedSeatId === targetSeatId) {
         setLastCountryCheck(res.check);
       }
-      onToast(maskSensitiveText(res.check.reason, privacyMode));
+      onToast(maskSensitiveText(translateBackend(res.check.reason), privacyMode));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '出口国家检测失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.countryCheckFailedToast'));
     } finally {
       setCheckingCountry(false);
     }
@@ -367,9 +421,9 @@ export const RightInspector: React.FC<Props> = ({
     try {
       await api.updateSeat(seat.id, { acknowledgeDrift: true });
       await onReload();
-      onToast(`${seat.name} 已确认锁定当前快照线路`);
+      onToast(t('overview.inspector.driftAckToast', { seat: seat.name }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '确认快照线路失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.driftAckFailedToast'));
     }
   }
 
@@ -378,9 +432,14 @@ export const RightInspector: React.FC<Props> = ({
     try {
       await api.updateSeat(seat.id, { killSwitchEnabled });
       await onReload();
-      onToast(`${seat.name} 防串 IP 熔断锁已${killSwitchEnabled ? '开启' : '关闭'}`);
+      onToast(
+        t(
+          killSwitchEnabled ? 'overview.inspector.killSwitchOnToast' : 'overview.inspector.killSwitchOffToast',
+          { seat: seat.name }
+        )
+      );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '更新熔断锁失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.killSwitchFailedToast'));
     }
   }
 
@@ -395,9 +454,9 @@ export const RightInspector: React.FC<Props> = ({
       const res = await api.setSeatTakeover(targetSeatId, next);
       onApplyTakeover?.(targetSeatId, res.seat, res.seatTakeovers);
       await onReload();
-      onToast(res.message);
+      onToast(translateBackend(res.message));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '接管操作失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.takeoverFailedToast'));
     } finally {
       setTogglingSeatId(prev => (prev === targetSeatId ? null : prev));
     }
@@ -409,9 +468,9 @@ export const RightInspector: React.FC<Props> = ({
     try {
       const res = await api.launchSeatApp(seat.id);
       await onReload();
-      onToast(res.message);
+      onToast(translateBackend(res.message));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '启动失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.launchFailedToast'));
     } finally {
       setLaunching(false);
     }
@@ -422,9 +481,9 @@ export const RightInspector: React.FC<Props> = ({
     setFocusing(true);
     try {
       const res = await api.focusSeatApp(seat.id);
-      onToast(res.message);
+      onToast(translateBackend(res.message));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '唤起窗口失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.focusFailedToast'));
     } finally {
       setFocusing(false);
     }
@@ -432,16 +491,16 @@ export const RightInspector: React.FC<Props> = ({
 
   async function handleRestartSeatWithGuard() {
     if (!seat || restarting) return;
-    if ((seat.id === 'agy' || seat.id === 'antigravity') && !window.confirm('检测到 Antigravity 正在运行，重启会中断未保存会话。确定要优雅重启并重连专线吗？')) {
+    if ((seat.id === 'agy' || seat.id === 'antigravity') && !window.confirm(t('overview.inspector.restartAgyConfirm'))) {
       return;
     }
     setRestarting(true);
     try {
       const res = await api.restartSeatApp(seat.id);
       await onReload();
-      onToast(res.message);
+      onToast(translateBackend(res.message));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '重启重连失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.restartFailedToast'));
     } finally {
       setRestarting(false);
     }
@@ -492,7 +551,7 @@ export const RightInspector: React.FC<Props> = ({
       const minPct = buckets.length > 0 ? Math.min(...buckets.map(b => b.remainingPercent)) : null;
       const tierShort = norm ? norm.text.replace(/^★\s*/, '') : '';
       const tag = isBanned
-        ? '已封禁'
+        ? t('overview.inspector.accountBannedTag')
         : tierShort && minPct !== null
           ? `${tierShort} · ${minPct}%`
           : (tierShort || (minPct !== null ? `${minPct}%` : undefined));
@@ -500,41 +559,41 @@ export const RightInspector: React.FC<Props> = ({
         value: a.id,
         label: maskEmail(a.email, privacyMode),
         sublabel: isBanned
-          ? '账号已封禁 / 停用 · 禁止切换'
-          : `${a.label ? `${a.label} · ` : ''}${n ? n.name : '跟随席位默认'}`,
+          ? t('overview.inspector.accountBannedSub')
+          : `${a.label ? `${a.label} · ` : ''}${n ? translateNodeName(n.name) : t('overview.inspector.accountFollowSeatDefault')}`,
         tag,
         dotColor: (isBanned || a.status === 'revoked') ? '#F27973' : (a.isActive ? '#34D399' : '#6C78FF')
       };
     });
-  }, [seatPlatformAccounts, nodes, privacyMode]);
+  }, [seatPlatformAccounts, nodes, privacyMode, t, translateNodeName]);
 
   async function handleQuickSwitchAccount(accountId: string) {
     if (!seatAccountPlatform || !accountId || switchingAccount || accountId === activePlatformAccountId) return;
     const target = seatPlatformAccounts.find(a => a.id === accountId);
     if (target?.status === 'banned') {
-      onToast('该账号已检测到封禁/停用状态，已锁定禁止切换');
+      onToast(t('overview.inspector.accountBannedToast'));
       return;
     }
     setSwitchingAccount(true);
     try {
       if (seatAccountPlatform === 'antigravity') {
-        onToast('正在切换 Antigravity 账号并联动专线重启...');
+        onToast(t('overview.inspector.switchingAgyToast'));
         const res = await api.switchAgyAccount(accountId, { autoRestart: true, syncSeatNode: true });
         await onReload();
-        onToast(maskSensitiveText(res.message, privacyMode));
+        onToast(maskSensitiveText(translateBackend(res.message), privacyMode));
       } else {
         const shouldCloseIde = ['cursor', 'windsurf', 'trae', 'codebuddy'].includes(seatAccountPlatform);
-        onToast(`正在切换 ${activeSeatPool?.displayName ?? seatAccountPlatform} 激活账号...`);
+        onToast(t('overview.inspector.switchingPlatformToast', { platform: activeSeatPool?.displayName ?? seatAccountPlatform }));
         const res = await api.switchPlatformAccount(seatAccountPlatform, accountId, {
           syncSeatNode: true,
           launchTerminal: false,
           closeRunningApp: shouldCloseIde
         });
         await onReload();
-        onToast(maskSensitiveText(res.message, privacyMode));
+        onToast(maskSensitiveText(translateBackend(res.message), privacyMode));
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '快捷切号失败');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.switchAccountFailedToast'));
     } finally {
       setSwitchingAccount(false);
     }
@@ -548,7 +607,7 @@ export const RightInspector: React.FC<Props> = ({
     await navigator.clipboard?.writeText(cmd);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
-    onToast(`已复制 ${seat.name} (:${seat.localPort}) 环境变量`);
+    onToast(t('overview.inspector.copiedEnvToast', { seat: seat.name, port: seat.localPort }));
   }
 
   async function handleVerifyTunnelOrNode() {
@@ -556,23 +615,24 @@ export const RightInspector: React.FC<Props> = ({
     setVerifying(true);
     try {
       if (seat.enabled) {
-        onToast(`正在经由 :${seat.localPort} 发起全链路实流验真...`);
+        onToast(t('overview.inspector.verifyingTunnelToast', { port: seat.localPort }));
         const res = await api.verifySeatTunnel(seat.id);
         await onReload();
+        const localizedMsg = translateBackend(res.message);
         const safeMsg = privacyMode && res.exitIp && res.exitIp !== '—'
-          ? res.message.split(res.exitIp).join(maskIp(res.exitIp, true))
-          : res.message;
+          ? localizedMsg.split(res.exitIp).join(maskIp(res.exitIp, true))
+          : localizedMsg;
         onToast(safeMsg);
       } else if (bound) {
-        onToast(`正在直绑物理网卡验真 ${bound.name}...`);
+        onToast(t('overview.inspector.verifyingNodeToast', { node: translateNodeName(bound.name) }));
         const res = await api.verifyNode(bound.id);
         await onReload();
         onToast(res.status === 'online'
-          ? `验真通过：${maskIp(res.exitIp, privacyMode)} (${res.latencyMs ?? 1} ms)`
-          : `验真失败：${res.ispSummary}`);
+          ? t('overview.inspector.verifyNodePassToast', { ip: maskIp(res.exitIp, privacyMode), ms: res.latencyMs ?? 1 })
+          : t('overview.inspector.verifyNodeFailToast', { reason: translateBackend(res.ispSummary) }));
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '验真超时或失败，已自动停止');
+      onToast(err instanceof Error ? translateBackend(err.message) : t('overview.inspector.verifyTimeoutToast'));
       void onReload();
     } finally {
       setVerifying(false);
@@ -593,38 +653,39 @@ export const RightInspector: React.FC<Props> = ({
   const totalBytes = (snap?.bytesTx ?? 0) + (snap?.bytesRx ?? 0);
 
   const isGeminiDesktopSeat = seat?.id?.split(':inst:')[0].toLowerCase() === 'gemini-desktop';
-  const geminiIsModeA = Boolean(takeover?.modeSummary?.includes('模式 A'));
+  const geminiIsModeA = translateTakeoverModeWithLocale(takeover?.modeSummary, 'en').includes('Mode A');
+  const seatPort = seat?.localPort ?? '';
 
   let takeoverDotClass = 'idle';
-  let takeoverHintText = '仅端口监听 · 点击上方「一键接管」接入流量';
+  let takeoverHintText = t('overview.inspector.takeoverHintListenOnly');
   if (isGeminiDesktopSeat) {
     if (takeover?.isTakenOver) {
       takeoverDotClass = 'ok';
       takeoverHintText = geminiIsModeA
-        ? `Clash 进程热桥接已生效 · 原版客户端直通 :${seat?.localPort}`
-        : `独立桌面容器直连已就绪 · 免 Clash 直通 :${seat?.localPort}`;
+        ? t('overview.inspector.takeoverHintGeminiModeAActive', { port: seatPort })
+        : t('overview.inspector.takeoverHintGeminiModeBActive', { port: seatPort });
     } else if (takeover?.isProcessRunning && totalBytes === 0) {
       takeoverDotClass = 'warn';
-      takeoverHintText = `进程运行中尚未接入 · 点击上方重启切入 :${seat?.localPort}`;
+      takeoverHintText = t('overview.inspector.takeoverHintGeminiRunning', { port: seatPort });
     } else {
       takeoverHintText = geminiIsModeA
-        ? `检测到 Clash 引流 · 点击「专线启动」自动热桥接原版客户端`
-        : `免 Clash 独立桌面容器模式 · 点击「专线启动」直通 :${seat?.localPort}`;
+        ? t('overview.inspector.takeoverHintGeminiModeAIdle')
+        : t('overview.inspector.takeoverHintGeminiModeBIdle', { port: seatPort });
     }
   } else if (takeover?.isTakenOver) {
     takeoverDotClass = 'ok';
     takeoverHintText = totalBytes === 0 && takeover.isProcessRunning
-      ? `已接管配置 · 重启 ${seat?.name ?? ''} 后即走 :${seat?.localPort}`
-      : `已接管配置 · 自动导流至 :${seat?.localPort}`;
+      ? t('overview.inspector.takeoverHintTakenOverRestart', { seat: seat?.name ?? '', port: seatPort })
+      : t('overview.inspector.takeoverHintTakenOverActive', { port: seatPort });
   } else if (takeover?.isProcessRunning && totalBytes === 0) {
     takeoverDotClass = 'warn';
-    takeoverHintText = `进程正在运行但未接管 · 需接入 :${seat?.localPort}`;
+    takeoverHintText = t('overview.inspector.takeoverHintRunningUnproxied', { port: seatPort });
   } else if (!seat?.enabled) {
-    takeoverHintText = '席位未启用 · 打开右上开关或一键接管';
+    takeoverHintText = t('overview.inspector.takeoverHintSeatDisabled');
   }
 
   return (
-    <aside className="right-inspector" aria-label="选中席位规格与线路雷达">
+    <aside className="right-inspector" aria-label={t('overview.inspector.asideAria')}>
       {/* 右上角集成无边框原生窗口三键 */}
       <div
         className="inspector-win-bar"
@@ -638,8 +699,8 @@ export const RightInspector: React.FC<Props> = ({
           <button
             type="button"
             className="win-ctrl-btn"
-            title="最小化到任务栏"
-            aria-label="最小化"
+            title={t('overview.inspector.winMinimizeTitle')}
+            aria-label={t('overview.inspector.winMinimizeAria')}
             onClick={() => sendWindowCommand({ type: 'window:minimize' })}
           >
             <WinMinIcon />
@@ -647,8 +708,8 @@ export const RightInspector: React.FC<Props> = ({
           <button
             type="button"
             className="win-ctrl-btn"
-            title={maximized ? '还原窗口大小' : '最大化窗口'}
-            aria-label="最大化或还原"
+            title={maximized ? t('overview.inspector.winRestoreTitle') : t('overview.inspector.winMaximizeTitle')}
+            aria-label={t('overview.inspector.winMaxRestoreAria')}
             onClick={() => sendWindowCommand({ type: 'window:toggleMaximize' })}
           >
             <WinMaxIcon maximized={maximized} />
@@ -656,8 +717,8 @@ export const RightInspector: React.FC<Props> = ({
           <button
             type="button"
             className="win-ctrl-btn close"
-            title="收起至系统托盘（保持后台独立代理在线）"
-            aria-label="关闭并收起至托盘"
+            title={t('overview.inspector.winCloseToTrayTitle')}
+            aria-label={t('overview.inspector.winCloseToTrayAria')}
             onClick={() => sendWindowCommand({ type: 'window:hideToTray' })}
           >
             <WinCloseIcon />
@@ -678,10 +739,10 @@ export const RightInspector: React.FC<Props> = ({
                   <TierBadge tier={effectivePlanTier} provider={seat.id} size="sm" />
                 </div>
                 <div className="num" style={{ fontSize: 11.5, color: 'var(--insp-sub)', marginTop: 3 }}>
-                  <span className="mono">127.0.0.1:{seat.localPort}</span> · {seat.enabled ? '独立端口监听中' : '已暂停'}
+                  <span className="mono">127.0.0.1:{seat.localPort}</span> · {seat.enabled ? t('overview.inspector.portListening') : t('overview.inspector.portPaused')}
                 </div>
               </div>
-              <label className="nordic-switch" title="启停该 AI 独立端口">
+              <label className="nordic-switch" title={t('overview.inspector.toggleSeatTooltip')}>
                 <input
                   type="checkbox"
                   checked={seat.enabled}
@@ -705,16 +766,16 @@ export const RightInspector: React.FC<Props> = ({
                       type="button"
                       className="smart-cta-btn tone-indigo"
                       disabled={launching}
-                      title={`携带 127.0.0.1:${seat.localPort} 独立专线环境变量新开终端`}
+                      title={t('overview.inspector.cliLaunchTooltip', { port: seat.localPort })}
                       onClick={handleLaunchWithProxy}
                     >
                       <PlayLaunchIcon size={13} />
-                      <span>{launching ? '正在打开专线终端...' : `新开专线终端 (:${seat.localPort})`}</span>
+                      <span>{launching ? t('overview.inspector.cliLaunchingBtn') : t('overview.inspector.cliLaunchBtn', { port: seat.localPort })}</span>
                     </button>
                     <button
                       type="button"
                       className="smart-cta-icon-btn"
-                      title="复制终端代理环境变量"
+                      title={t('overview.inspector.copyEnvTooltip')}
                       onClick={handleCopyEnv}
                     >
                       {copied ? <CheckTinyIcon size={13} /> : <CopyIcon size={13} />}
@@ -730,11 +791,11 @@ export const RightInspector: React.FC<Props> = ({
                       type="button"
                       className="smart-cta-btn tone-indigo"
                       disabled={launching}
-                      title={`携带 127.0.0.1:${seat.localPort} 专线代理与防泄露参数启动 ${seat.name}`}
+                      title={t('overview.inspector.appLaunchTooltip', { port: seat.localPort, seat: seat.name })}
                       onClick={handleLaunchWithProxy}
                     >
                       <PlayLaunchIcon size={13} />
-                      <span>{launching ? `正在启动 ${seat.name}...` : `专线启动 ${seat.name} (:${seat.localPort})`}</span>
+                      <span>{launching ? t('overview.inspector.appLaunchingBtn', { seat: seat.name }) : t('overview.inspector.appLaunchBtn', { seat: seat.name, port: seat.localPort })}</span>
                     </button>
                   </div>
                 );
@@ -747,16 +808,16 @@ export const RightInspector: React.FC<Props> = ({
                       type="button"
                       className="smart-cta-btn tone-emerald"
                       disabled={focusing}
-                      title={`${seat.name} 已在专线保护下运行，点击立即还原并置顶窗口`}
+                      title={t('overview.inspector.appFocusTooltip', { seat: seat.name })}
                       onClick={handleFocusWindow}
                     >
-                      <span>{focusing ? '正在唤起窗口...' : `唤起 ${seat.name} 窗口`}</span>
+                      <span>{focusing ? t('overview.inspector.appFocusingBtn') : t('overview.inspector.appFocusBtn', { seat: seat.name })}</span>
                     </button>
                     <button
                       type="button"
                       className="smart-cta-icon-btn"
                       disabled={restarting}
-                      title={`优雅重启并重连 ${seat.name} 独立专线 (:${seat.localPort})`}
+                      title={t('overview.inspector.appRestartTooltip', { seat: seat.name, port: seat.localPort })}
                       onClick={handleRestartSeatWithGuard}
                     >
                       <RefreshSpinIcon size={13} spinning={restarting} />
@@ -771,18 +832,18 @@ export const RightInspector: React.FC<Props> = ({
                     type="button"
                     className="smart-cta-btn tone-amber"
                     disabled={restarting}
-                    title={`检测到 ${seat.name} 正在运行但尚未走本席位专线，点击重启并切入 :${seat.localPort}`}
+                    title={t('overview.inspector.appRestartTakeoverTooltip', { seat: seat.name, port: seat.localPort })}
                     onClick={handleRestartSeatWithGuard}
                   >
                     <RefreshSpinIcon size={13} spinning={restarting} />
-                    <span>{restarting ? '正在重启切入专线...' : `重启并切入专线 (:${seat.localPort})`}</span>
+                    <span>{restarting ? t('overview.inspector.appRestartingBtn') : t('overview.inspector.appRestartTakeoverBtn', { port: seat.localPort })}</span>
                   </button>
                   <button
                     type="button"
                     className="smart-cta-icon-btn"
                     disabled={focusing}
-                    title={`直接唤起已有 ${seat.name} 窗口`}
-                    aria-label={`唤起 ${seat.name} 窗口`}
+                    title={t('overview.inspector.appFocusExistingTooltip', { seat: seat.name })}
+                    aria-label={t('overview.inspector.appFocusBtn', { seat: seat.name })}
                     onClick={handleFocusWindow}
                   >
                     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -799,43 +860,43 @@ export const RightInspector: React.FC<Props> = ({
               type="button"
               disabled={togglingTakeover}
               className={`takeover-cta-bar ${takeover?.isTakenOver ? 'is-on' : 'is-off'}`}
-              title={takeover?.statusHint ?? '一键无损写入或还原该应用的独立代理配置'}
+              title={takeover?.statusHint ? translateBackend(takeover.statusHint) : t('overview.inspector.takeoverBarTooltip')}
               onClick={handleToggleTakeover}
             >
               <span className="takeover-cta-left">
                 <PlugTakeoverIcon size={14} />
                 <span className="takeover-cta-label">
                   {togglingTakeover
-                    ? '正在处理代理接管...'
+                    ? t('overview.inspector.takeoverProcessing')
                     : (takeover?.isTakenOver
-                        ? `已接管 ${seat.name} 代理配置`
-                        : `一键接管 ${seat.name} 代理配置`)}
+                        ? t('overview.inspector.takeoverActiveLabel', { seat: seat.name })
+                        : t('overview.inspector.takeoverInactiveLabel', { seat: seat.name }))}
                 </span>
               </span>
               <span className="takeover-cta-pill">
-                {togglingTakeover ? '...' : (takeover?.isTakenOver ? '点击还原' : '立即接管')}
+                {togglingTakeover ? '...' : (takeover?.isTakenOver ? t('overview.inspector.takeoverRestorePill') : t('overview.inspector.takeoverEnablePill'))}
               </span>
             </button>
 
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                 <span className="inspector-kicker">
-                  {throughputMode === 'realtime' ? '实时直出吞吐' : '累计直出吞吐'}
+                  {throughputMode === 'realtime' ? t('overview.inspector.throughputRealtimeKicker') : t('overview.inspector.throughputCumulativeKicker')}
                 </span>
-                <div className="inspector-mode-switch" role="group" aria-label="切换实时或累计吞吐显示">
+                <div className="inspector-mode-switch" role="group" aria-label={t('overview.inspector.throughputSwitchAria')}>
                   <button
                     type="button"
                     className={`inspector-mode-btn ${throughputMode === 'realtime' ? 'active' : ''}`}
                     onClick={() => onChangeThroughputMode('realtime')}
                   >
-                    实时
+                    {t('overview.inspector.throughputRealtimeBtn')}
                   </button>
                   <button
                     type="button"
                     className={`inspector-mode-btn ${throughputMode === 'cumulative' ? 'active' : ''}`}
                     onClick={() => onChangeThroughputMode('cumulative')}
                   >
-                    累计
+                    {t('overview.inspector.throughputCumulativeBtn')}
                   </button>
                 </div>
               </div>
@@ -843,7 +904,7 @@ export const RightInspector: React.FC<Props> = ({
               <div
                 className="inspector-big-metric num"
                 style={{ cursor: 'pointer' }}
-                title="点击切换「实时速率 / 累计总量」"
+                title={t('overview.inspector.throughputToggleTooltip')}
                 onClick={() => onChangeThroughputMode(throughputMode === 'realtime' ? 'cumulative' : 'realtime')}
               >
                 {throughputMode === 'realtime'
@@ -851,11 +912,11 @@ export const RightInspector: React.FC<Props> = ({
                   : `↑ ${formatBytes(snap?.bytesTx ?? 0)} / ↓ ${formatBytes(snap?.bytesRx ?? 0)}`}
               </div>
 
-              <div className="inspector-takeover-sub" title={takeover?.statusHint ?? ''}>
+              <div className="inspector-takeover-sub" title={takeover?.statusHint ? translateBackend(takeover.statusHint) : ''}>
                 <span className={`inspector-takeover-dot ${takeoverDotClass}`} />
                 <span className="num">
                   {throughputMode === 'realtime' && totalBytes > 0
-                    ? `累计 ↑ ${formatBytes(snap?.bytesTx ?? 0)} / ↓ ${formatBytes(snap?.bytesRx ?? 0)}`
+                    ? t('overview.inspector.throughputCumulativeSub', { tx: formatBytes(snap?.bytesTx ?? 0), rx: formatBytes(snap?.bytesRx ?? 0) })
                     : takeoverHintText}
                 </span>
               </div>
@@ -886,62 +947,76 @@ export const RightInspector: React.FC<Props> = ({
 
               const seatLower = seat.id.toLowerCase();
               const managedQuotaSuffix = seatAccountPlatform === 'cursor'
-                ? '月度配额'
+                ? t('overview.inspector.quotaSuffixMonthly')
                 : seatAccountPlatform === 'copilot'
-                  ? '高级请求'
+                  ? t('overview.inspector.quotaSuffixPremiumReq')
                   : seatAccountPlatform === 'kiro' || seatAccountPlatform === 'windsurf'
-                    ? 'Credits 配额'
+                    ? t('overview.inspector.quotaSuffixCredits')
                     : seatAccountPlatform === 'zed'
-                      ? 'AI 用量'
+                      ? t('overview.inspector.quotaSuffixAiUsage')
                       : seatAccountPlatform === 'trae'
-                        ? '快速请求'
+                        ? t('overview.inspector.quotaSuffixFastReq')
                         : seatAccountPlatform === 'codebuddy'
-                          ? '资源包额度'
-                          : '官方 5h / 7d';
+                          ? t('overview.inspector.quotaSuffixResourcePack')
+                          : t('overview.inspector.quotaSuffixOfficial5h7d');
               const providerTitle = hasManagedLiveBuckets
                 ? `${activePlatformAccount?.quota?.planLabel || activeSeatPool?.displayName || seat.name} · ${managedQuotaSuffix}`
                 : seatLower === 'chatgpt' || seatLower === 'codex'
-                  ? 'Codex · 官方 5h / 7d'
+                  ? `Codex · ${t('overview.inspector.quotaSuffixOfficial5h7d')}`
                   : seatLower === 'claude'
-                    ? 'Claude · 官方 5h / 7d'
+                    ? `Claude · ${t('overview.inspector.quotaSuffixOfficial5h7d')}`
                     : seatLower === 'cursor'
-                      ? 'Cursor · 月度配额'
+                      ? `Cursor · ${t('overview.inspector.quotaSuffixMonthly')}`
                       : seatLower.includes('copilot') || seatLower === 'vscode'
-                        ? 'Copilot · 高级请求'
+                        ? `Copilot · ${t('overview.inspector.quotaSuffixPremiumReq')}`
                         : seatLower === 'kiro'
-                          ? 'Kiro · Credits 配额'
+                          ? `Kiro · ${t('overview.inspector.quotaSuffixCredits')}`
                           : seatLower === 'windsurf'
-                            ? 'Windsurf · Credits 配额'
+                            ? `Windsurf · ${t('overview.inspector.quotaSuffixCredits')}`
                             : seatLower === 'zed'
-                              ? 'Zed · AI 用量'
+                              ? `Zed · ${t('overview.inspector.quotaSuffixAiUsage')}`
                               : seatLower === 'trae'
-                                ? 'Trae · 快速请求'
+                                ? `Trae · ${t('overview.inspector.quotaSuffixFastReq')}`
                                 : seatLower === 'codebuddy'
-                                  ? 'CodeBuddy · 资源包额度'
+                                  ? `CodeBuddy · ${t('overview.inspector.quotaSuffixResourcePack')}`
                                   : `${seat.name} · 5h / 7d`;
 
               const agyRefreshMin = overview?.preferences?.accountQuotaRefreshMinutes ?? 5;
               const smartRealtime = overview?.preferences?.accountQuotaSmartRealtime !== false && agyRefreshMin > 0;
-              const refreshTag = smartRealtime ? '智能实时' : (agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '手动刷');
+              const refreshTag = smartRealtime
+                ? t('overview.inspector.quotaRefreshSmart')
+                : (agyRefreshMin > 0
+                    ? t('overview.inspector.quotaRefreshEveryMin', { mins: agyRefreshMin })
+                    : t('overview.inspector.quotaRefreshManual'));
               const managedSyncHint = (() => {
                 const iso = activePlatformAccount?.quota?.fetchedAt ?? activePlatformAccount?.lastRefreshedAt;
                 if (!iso) return refreshTag;
                 const ts = Date.parse(iso);
-                if (!Number.isFinite(ts)) return smartRealtime ? '智能实时' : (agyRefreshMin > 0 ? `每${agyRefreshMin}m刷` : '实时');
+                if (!Number.isFinite(ts)) {
+                  return smartRealtime
+                    ? t('overview.inspector.quotaRefreshSmart')
+                    : (agyRefreshMin > 0
+                        ? t('overview.inspector.quotaRefreshEveryMin', { mins: agyRefreshMin })
+                        : t('common.quotaTime.realtime'));
+                }
                 const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
-                const age = mins < 1 ? '刚刚' : mins < 60 ? `${mins}m前` : `${Math.floor(mins / 60)}h前`;
+                const age = mins < 1
+                  ? t('overview.inspector.quotaAgeJustNow')
+                  : mins < 60
+                    ? t('overview.inspector.quotaAgeMins', { mins })
+                    : t('overview.inspector.quotaAgeHours', { hours: Math.floor(mins / 60) });
                 return agyRefreshMin > 0 ? `${age} · ${refreshTag}` : age;
               })();
 
               const sourceLabel = hasManagedLiveBuckets
                 ? managedSyncHint
                 : seatQuotaCard?.sourceKind === 'oauth_api'
-                  ? (seatLower === 'chatgpt' || seatLower === 'codex' ? 'wham/usage' : '官方 OAuth')
+                  ? (seatLower === 'chatgpt' || seatLower === 'codex' ? 'wham/usage' : t('overview.inspector.quotaSourceOAuth'))
                   : seatQuotaCard?.sourceKind === 'external_cli'
-                    ? 'CLI 实时'
+                    ? t('overview.inspector.quotaSourceCli')
                     : seatQuotaCard?.sourceKind === 'native_log'
-                      ? '会话实测'
-                      : '本地遥测';
+                      ? t('overview.inspector.quotaSourceNativeLog')
+                      : t('overview.inspector.quotaSourceLocal');
 
               const showFooter = Boolean(
                 seatQuotaCard && (
@@ -963,8 +1038,18 @@ export const RightInspector: React.FC<Props> = ({
                       {livePlatformBuckets.slice(0, 4).map((b, bIdx) => {
                         const isBlocked = Boolean(b.blockedByWeekly);
                         const isUnlimited = b.period === 'unlimited';
-                        const shortLabel = CANONICAL_AGY_BUCKET_META[b.key]?.shortLabel ?? b.label.replace(/\s*·\s*/g, ' ');
-                        const shortReset = (b.resetHint ?? '').replace(/\s*重置$/, '');
+                        const shortLabel = CANONICAL_AGY_BUCKET_META[b.key]?.shortLabel ?? translateBackend(b.label.replace(/\s*·\s*/g, ' '));
+                        const resetMeta = formatQuotaBucketResetLabel(
+                          b,
+                          activePlatformAccount?.quota?.fetchedAt,
+                          Date.now(),
+                          locale
+                        );
+                        const shortReset = isUnlimited
+                          ? t('overview.inspector.quotaUnlimitedShort')
+                          : (b.resetAt && b.remainingPercent < 100
+                              ? formatCompactWindowReset(b.resetAt)
+                              : translateBackend(resetMeta.text)) || t('common.quotaTime.realtime');
                         const spanFull = livePlatformBuckets.length === 3 && bIdx === 2;
                         return (
                           <div key={b.key} className={`q-cell ${isBlocked ? 'is-blocked' : ''} ${spanFull ? 'span-full' : ''}`}>
@@ -984,9 +1069,13 @@ export const RightInspector: React.FC<Props> = ({
                             </div>
                             <div className="q-sub">
                               <span style={isBlocked ? { color: 'var(--accent-coral-text)' } : undefined}>
-                                {isBlocked ? '7d 耗尽' : isUnlimited ? '无限制' : '余'}
+                                {isBlocked
+                                  ? t('overview.inspector.quotaWeeklyExhausted')
+                                  : isUnlimited
+                                    ? t('overview.inspector.quotaUnlimited')
+                                    : t('overview.inspector.quotaRemainShort')}
                               </span>
-                              {!isBlocked && <span className="mono">{shortReset || (isUnlimited ? '不限量' : '实时')}</span>}
+                              {!isBlocked && <span className="mono cell-ellipsis">{shortReset}</span>}
                             </div>
                           </div>
                         );
@@ -996,16 +1085,24 @@ export const RightInspector: React.FC<Props> = ({
                     <div className={`ipq-bars ${seatWindows.length === 1 ? 'single' : ''}`}>
                       {seatWindows.slice(0, 2).map(w => {
                         const usedPct = w.usedPercent != null ? Math.max(0, Math.min(100, Math.round(w.usedPercent))) : null;
-                        const isRemainMode = w.usedDisplay.startsWith('余 ');
+                        // 识别 Codex 原生剩余百分比格式（兼容中文「余 XX%」和 codex- 窗口键）
+                        const isRemainMode = w.key.startsWith('codex-') || w.usedDisplay.startsWith('\u4f59 ');
                         const barPct = usedPct != null ? (isRemainMode ? Math.max(0, 100 - usedPct) : usedPct) : null;
+                        const cleanUsedDisplay = translateBackend(w.usedDisplay.replace(/\s*Tokens$/i, ''));
                         const topRight = isRemainMode && barPct != null
                           ? `${barPct}%`
-                          : (usedPct != null ? `${usedPct}%` : w.usedDisplay.replace(/\s*Tokens$/i, ''));
-                        const shortSub = (w.subDisplay ?? (w.isNativeServerPercent ? '官方' : '本地')).replace(/\s*后重置$/, '');
+                          : (usedPct != null ? `${usedPct}%` : cleanUsedDisplay);
+                        const shortSub =
+                          formatCompactWindowReset(w.resetsAt) ||
+                          (w.subDisplay
+                            ? translateBackend(w.subDisplay)
+                            : (w.isNativeServerPercent
+                                ? t('overview.inspector.quotaSourceOfficialShort')
+                                : t('overview.inspector.quotaSourceLocalShort')));
                         return (
                           <div key={w.key} className="q-cell">
                             <div className="q-metric-top">
-                              <span className="q-name">{w.label}</span>
+                              <span className="q-name">{translateBackend(w.label)}</span>
                               <span className={`q-pct ${w.tone}`}>{topRight}</span>
                             </div>
                             {barPct != null && (
@@ -1017,8 +1114,10 @@ export const RightInspector: React.FC<Props> = ({
                               </div>
                             )}
                             <div className="q-sub">
-                              <span className="cell-ellipsis">{isRemainMode ? '剩余' : w.usedDisplay.replace(/\s*Tokens$/i, '')}</span>
-                              <span className="mono">{shortSub}</span>
+                              <span className="cell-ellipsis">
+                                {isRemainMode ? t('overview.inspector.quotaRemainingLabel') : cleanUsedDisplay}
+                              </span>
+                              <span className="mono cell-ellipsis">{shortSub}</span>
                             </div>
                           </div>
                         );
@@ -1030,16 +1129,25 @@ export const RightInspector: React.FC<Props> = ({
                     <div className="ipq-foot num">
                       <span>
                         {seatQuotaCard.todayTokens > 0
-                          ? `今日 ${formatCompactTokens(seatQuotaCard.todayTokens)}${seatQuotaCard.todayRequests ? ` · ${seatQuotaCard.todayRequests} 次` : ''}`
-                          : (seatQuotaCard.creditsBadge ?? '用量同步中')}
+                          ? (seatQuotaCard.todayRequests
+                              ? t('overview.inspector.quotaTodayWithReq', {
+                                  tokens: formatCompactTokens(seatQuotaCard.todayTokens),
+                                  requests: seatQuotaCard.todayRequests
+                                })
+                              : t('overview.inspector.quotaTodayTokens', {
+                                  tokens: formatCompactTokens(seatQuotaCard.todayTokens)
+                                }))
+                          : (seatQuotaCard.creditsBadge
+                              ? translateBackend(seatQuotaCard.creditsBadge)
+                              : t('overview.inspector.quotaSyncing'))}
                       </span>
                       <span style={{ color: (seatQuotaCard.todayCacheSavedUsd > 0 || seatQuotaCard.creditsBadge) ? 'var(--insp-latency-ok)' : 'var(--insp-sub)' }}>
                         {seatQuotaCard.todayCacheSavedUsd > 0
-                          ? `缓存省 $${seatQuotaCard.todayCacheSavedUsd.toFixed(2)}`
+                          ? t('overview.inspector.quotaCacheSaved', { amount: seatQuotaCard.todayCacheSavedUsd.toFixed(2) })
                           : seatQuotaCard.creditsBadge
-                            ? seatQuotaCard.creditsBadge
+                            ? translateBackend(seatQuotaCard.creditsBadge)
                             : seatQuotaCard.todayCostUsd > 0
-                              ? `估算 $${seatQuotaCard.todayCostUsd.toFixed(2)}`
+                              ? t('overview.inspector.quotaEstCost', { amount: seatQuotaCard.todayCostUsd.toFixed(2) })
                               : ''}
                       </span>
                     </div>
@@ -1051,13 +1159,15 @@ export const RightInspector: React.FC<Props> = ({
             {seatQuotaCard && (seatQuotaCard.latestContextTokens ?? 0) > 0 && (() => {
               const ctxTokens = seatQuotaCard.latestContextTokens ?? 0;
               const ctxCap = ctxTokens > 512_000 ? 1_000_000 : 512_000;
+              const ctxCapLabel = ctxCap === 1_000_000 ? '1M' : '512K';
               const ctxPct = Math.min(100, Math.round((ctxTokens * 100) / ctxCap));
               const ctxTone = ctxPct >= 85 ? 'critical' : (ctxPct >= 65 ? 'warn' : 'indigo');
-              const leftLabel = `上下文 ${formatCompactTokens(ctxTokens)} / ${ctxCap === 1_000_000 ? '1M' : '512K'}`;
+              const usedCompact = formatCompactTokens(ctxTokens);
+              const leftLabel = t('overview.inspector.contextLabel', { used: usedCompact, cap: ctxCapLabel });
               return (
               <div
                 className="insp-quota-strip"
-                title={`最近会话上下文: ${formatCompactTokens(ctxTokens)} / ${ctxCap === 1_000_000 ? '1M' : '512K'} (${ctxPct}%)`}
+                title={t('overview.inspector.contextTooltip', { used: usedCompact, cap: ctxCapLabel, pct: ctxPct })}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 10.5, gap: 6 }}>
                   <span className="cell-ellipsis num" style={{ color: 'var(--insp-val)', fontWeight: 600 }}>
@@ -1089,14 +1199,21 @@ export const RightInspector: React.FC<Props> = ({
               {(() => {
                 const seatRisk = overview?.seatRiskAlerts?.find(a => a.seatId === seat.id);
                 if (!seatRisk || seatRisk.level === 'ok') return null;
+                const localizedRiskTooltip = [...seatRisk.reasons, seatRisk.timezoneMismatchHint]
+                  .filter(Boolean)
+                  .map(line => translateBackend(line))
+                  .join('\n');
+                const localizedRiskSummary = translateBackend(
+                  seatRisk.summary || seatRisk.reasons[0] || seatRisk.timezoneMismatchHint
+                );
                 return (
                   <div className={`insp-risk-banner ${seatRisk.level === 'critical' ? 'is-critical' : 'is-warn'}`}>
                     <div style={{ display: 'flex', alignItems: 'flex-start', gap: 5, minWidth: 0 }}>
                       <span style={{ flexShrink: 0, display: 'inline-flex', marginTop: 2 }}>
                         <AlertTriangleIcon size={12} />
                       </span>
-                      <span style={{ lineHeight: 1.35 }} title={[...seatRisk.reasons, seatRisk.timezoneMismatchHint].filter(Boolean).join('\n')}>
-                        {seatRisk.summary || seatRisk.reasons[0] || seatRisk.timezoneMismatchHint}
+                      <span style={{ lineHeight: 1.35 }} title={localizedRiskTooltip}>
+                        {localizedRiskSummary}
                       </span>
                     </div>
                     {seatRisk.recommendedNodeId && (
@@ -1104,10 +1221,10 @@ export const RightInspector: React.FC<Props> = ({
                         type="button"
                         className="btn-pill btn-indigo btn-sm btn-tbl"
                         style={{ flexShrink: 0, height: 22, padding: '0 8px', fontSize: 10.5 }}
-                        title={`一键切换至池内最高分纯净节点：${seatRisk.recommendedNodeName}`}
+                        title={t('overview.inspector.switchCleanNodeTooltip', { node: translateNodeName(seatRisk.recommendedNodeName ?? '') })}
                         onClick={() => void handleBindNode(seatRisk.recommendedNodeId!)}
                       >
-                        换纯净线 ({seatRisk.recommendedNodeScore}分)
+                        {t('overview.inspector.switchCleanNodeBtn', { score: seatRisk.recommendedNodeScore ?? '' })}
                       </button>
                     )}
                   </div>
@@ -1117,7 +1234,7 @@ export const RightInspector: React.FC<Props> = ({
                 <div className="insp-drift-banner">
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <AlertTriangleIcon size={12} />
-                    <span>订阅已更新，仍锁定原出口快照防漂移</span>
+                    <span>{t('overview.inspector.driftBannerText')}</span>
                   </span>
                   <button
                     type="button"
@@ -1125,14 +1242,14 @@ export const RightInspector: React.FC<Props> = ({
                     style={{ height: 22, padding: '0 8px', fontSize: 10.5 }}
                     onClick={handleAckDrift}
                   >
-                    确认
+                    {t('common.actions.confirm')}
                   </button>
                 </div>
               )}
 
               {seatAccountPlatform && seatPlatformAccounts.length > 0 && (
                 <div className="spec-row">
-                  <span className="spec-key">当前账号</span>
+                  <span className="spec-key">{t('overview.inspector.specAccount')}</span>
                   <CustomSelect
                     variant="light"
                     size="sm"
@@ -1140,13 +1257,13 @@ export const RightInspector: React.FC<Props> = ({
                     value={activePlatformAccountId}
                     options={platformAccountOptions}
                     onChange={id => void handleQuickSwitchAccount(id)}
-                    ariaLabel={`快切 ${activeSeatPool?.displayName ?? seat.name} 激活账号`}
+                    ariaLabel={t('overview.inspector.specAccountAria', { platform: activeSeatPool?.displayName ?? seat.name })}
                   />
                 </div>
               )}
 
               <div className="spec-row">
-                <span className="spec-key">绑定线路</span>
+                <span className="spec-key">{t('overview.inspector.specExitNode')}</span>
                 <CustomSelect
                   variant="light"
                   size="sm"
@@ -1154,15 +1271,15 @@ export const RightInspector: React.FC<Props> = ({
                   value={seat.boundNodeId ?? ''}
                   options={nodeOptions}
                   onChange={handleBindNode}
-                  ariaLabel="为当前选中席位选择出口线路"
+                  ariaLabel={t('overview.inspector.specExitNodeAria')}
                 />
               </div>
 
               <div className="spec-row">
-                <span className="spec-key">前置中转</span>
+                <span className="spec-key">{t('overview.inspector.specRelay')}</span>
                 {isDirectPhysicalBound ? (
                   <span className="spec-val" style={{ color: '#94A3B8', fontSize: 12 }}>
-                    物理直出无需前置中转
+                    {t('overview.inspector.relayNotNeeded')}
                   </span>
                 ) : (
                   <CustomSelect
@@ -1172,13 +1289,13 @@ export const RightInspector: React.FC<Props> = ({
                     value={seat.relayNodeId ?? ''}
                     options={relayOptions}
                     onChange={handleBindRelay}
-                    ariaLabel="为当前席位选择可选前置高速中转节点"
+                    ariaLabel={t('overview.inspector.specRelayAria')}
                   />
                 )}
               </div>
 
               <div className="spec-row">
-                <span className="spec-key">备用容灾</span>
+                <span className="spec-key">{t('overview.inspector.specFallback')}</span>
                 <CustomSelect
                   variant="light"
                   size="sm"
@@ -1186,13 +1303,13 @@ export const RightInspector: React.FC<Props> = ({
                   value={seat.fallbackNodeId ?? ''}
                   options={fallbackOptions}
                   onChange={handleBindFallback}
-                  ariaLabel="为主线路宕机时指定显式备用容灾线路"
+                  ariaLabel={t('overview.inspector.specFallbackAria')}
                 />
               </div>
 
               <div className="spec-row">
-                <span className="spec-key" title="AI 认证与推理域名永远锁死主住宅线路，GitHub / npm / PyPI / 插件商店等大流量自动走廉价机房节点">
-                  省流分流
+                <span className="spec-key" title={t('overview.inspector.specDevSplitTooltip')}>
+                  {t('overview.inspector.specDevSplit')}
                 </span>
                 <CustomSelect
                   variant="light"
@@ -1201,7 +1318,7 @@ export const RightInspector: React.FC<Props> = ({
                   value={seat.devSplitNodeId ?? ''}
                   options={devSplitOptions}
                   onChange={handleBindDevSplit}
-                  ariaLabel="为开发下载资源选择省流分流节点"
+                  ariaLabel={t('overview.inspector.specDevSplitAria')}
                 />
               </div>
 
@@ -1209,10 +1326,11 @@ export const RightInspector: React.FC<Props> = ({
                 <div
                   className="insp-drift-banner"
                   style={{ padding: '5px 9px' }}
-                  title="所选前置中转节点已禁用或不存在；熔断锁开启时将拒绝回退直连"
+                  title={t('overview.inspector.relayUnavailableTooltip')}
                 >
                   <span className="cell-ellipsis" style={{ maxWidth: '100%' }}>
-                    中转不可用：<strong>前置中转已禁用或缺失（熔断保护中）</strong>
+                    {t('overview.inspector.relayUnavailablePrefix')}
+                    <strong>{t('overview.inspector.relayUnavailableStrong')}</strong>
                   </span>
                 </div>
               )}
@@ -1221,11 +1339,15 @@ export const RightInspector: React.FC<Props> = ({
                 <div
                   className="insp-route-banner"
                   style={{ padding: '5px 9px' }}
-                  title={expectedRouteLabel}
+                  title={displayExpectedRouteLabel}
                 >
                   <span className="cell-ellipsis" style={{ maxWidth: '100%' }}>
-                    {isDoubleHopRoute ? '双跳生效：' : (bound?.requiresSidecarEngine ? '原生双跳就绪：' : '双跳已配置：')}
-                    <strong className="mono">{expectedRouteLabel}</strong>
+                    {isDoubleHopRoute
+                      ? t('overview.inspector.doubleHopActivePrefix')
+                      : (bound?.requiresSidecarEngine
+                          ? t('overview.inspector.doubleHopDetourReadyPrefix')
+                          : t('overview.inspector.doubleHopConfiguredPrefix'))}
+                    <strong className="mono">{displayExpectedRouteLabel}</strong>
                   </span>
                 </div>
               )}
@@ -1234,21 +1356,22 @@ export const RightInspector: React.FC<Props> = ({
                 <div
                   className="insp-drift-banner"
                   style={{ padding: '5px 9px' }}
-                  title={snap.effectiveNodeName}
+                  title={displayEffectiveNodeName}
                 >
                   <span className="cell-ellipsis" style={{ maxWidth: '100%' }}>
-                    容灾切换：<strong className="mono">{snap.effectiveNodeName}</strong>
+                    {t('overview.inspector.failoverActivePrefix')}
+                    <strong className="mono">{displayEffectiveNodeName}</strong>
                   </span>
                 </div>
               )}
 
               <div className="spec-row">
-                <span className="spec-key">真实出口 IP</span>
+                <span className="spec-key">{t('overview.inspector.specExitIp')}</span>
                 <span className="spec-val num">{maskIp(bound?.exitIp, privacyMode)}</span>
               </div>
 
               <div className="spec-row">
-                <span className="spec-key">国家门禁</span>
+                <span className="spec-key">{t('overview.inspector.specCountryGuard')}</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <CustomSelect
@@ -1256,9 +1379,9 @@ export const RightInspector: React.FC<Props> = ({
                       size="sm"
                       minMenuWidth={228}
                       value={seat.expectedCountryCode ?? ''}
-                      options={COUNTRY_GUARD_OPTIONS}
+                      options={countryGuardOptions}
                       onChange={handleExpectedCountryChange}
-                      ariaLabel="设置启动前出口国家门禁"
+                      ariaLabel={t('overview.inspector.specCountryGuardAria')}
                     />
                   </div>
                   <button
@@ -1266,43 +1389,46 @@ export const RightInspector: React.FC<Props> = ({
                     className="inspector-mini-btn off"
                     style={{ padding: '0 7px', flexShrink: 0 }}
                     disabled={checkingCountry}
-                    title={lastCountryCheck?.reason ?? '立即核验出口国家/地区'}
+                    title={lastCountryCheck?.reason ? translateBackend(lastCountryCheck.reason) : t('overview.inspector.checkCountryTooltip')}
                     onClick={handleCheckCountryNow}
                   >
                     <GlobeGuardIcon size={11} />
-                    <span>{checkingCountry ? '测' : (lastCountryCheck?.observedCountry ?? '核验')}</span>
+                    <span>{checkingCountry ? t('overview.inspector.checkCountryBusy') : (lastCountryCheck?.observedCountry ?? t('overview.inspector.checkCountryBtn'))}</span>
                   </button>
                 </div>
               </div>
 
               <div className="spec-row">
-                <span className="spec-key">延迟 / 状态</span>
+                <span className="spec-key">{t('overview.inspector.specLatencyStatus')}</span>
                 <span
                   className="spec-val num"
                   style={{ color: bound?.status === 'offline' ? 'var(--insp-latency-err)' : (bound?.latencyMs ? 'var(--insp-latency-ok)' : 'var(--insp-latency-idle)') }}
                   title={
                     bound?.jitterMs != null || bound?.lossRatePct != null
-                      ? `历史抖动: ±${bound.jitterMs ?? 0}ms · 近期丢包/失败率: ${bound.lossRatePct ?? 0}%`
+                      ? t('overview.inspector.latencyDetailTooltip', { jitter: bound.jitterMs ?? 0, loss: bound.lossRatePct ?? 0 })
                       : undefined
                   }
                 >
                   {bound?.latencyMs
-                    ? `${bound.latencyMs} ms${bound.jitterMs ? ` · ±${bound.jitterMs}` : ''}${bound.lossRatePct && bound.lossRatePct > 0 ? ` · 丢${bound.lossRatePct}%` : ' · 在线'}`
-                    : (bound?.status === 'offline' ? '连接超时' : '待验真')}
+                    ? `${bound.latencyMs} ms${bound.jitterMs ? ` · ±${bound.jitterMs}` : ''}${bound.lossRatePct && bound.lossRatePct > 0 ? t('overview.inspector.latencyLossSuffix', { loss: bound.lossRatePct }) : t('overview.inspector.latencyOnlineSuffix')}`
+                    : (bound?.status === 'offline' ? t('overview.inspector.statusTimeout') : t('overview.inspector.statusUnverified'))}
                 </span>
               </div>
 
               <div className="spec-row">
-                <span className="spec-key">并发 / 熔断</span>
+                <span className="spec-key">{t('overview.inspector.specConcurrency')}</span>
                 <span className="spec-val num">
-                  {snap?.activeConnections ?? 0} 活跃流 · {snap?.killSwitchBlockedCount ?? 0} 次拦截
+                  {t('overview.inspector.concurrencyVal', {
+                    active: snap?.activeConnections ?? 0,
+                    blocked: snap?.killSwitchBlockedCount ?? 0
+                  })}
                 </span>
               </div>
 
               <div className="spec-row">
-                <span className="spec-key">防串熔断锁</span>
+                <span className="spec-key">{t('overview.inspector.specKillSwitch')}</span>
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <label className="nordic-switch" title="开启后断线绝不回退本地宽带或 Clash">
+                  <label className="nordic-switch" title={t('overview.inspector.killSwitchTooltip')}>
                     <input
                       type="checkbox"
                       checked={seat.killSwitchEnabled}
@@ -1325,7 +1451,7 @@ export const RightInspector: React.FC<Props> = ({
                 onClick={handleCopyEnv}
               >
                 {copied ? <CheckTinyIcon size={12} /> : <CopyIcon size={13} />}
-                <span>{copied ? '已复制' : '复制变量'}</span>
+                <span>{copied ? t('common.actions.copied') : t('overview.inspector.copyEnvShortBtn')}</span>
               </button>
               <button
                 type="button"
@@ -1336,11 +1462,11 @@ export const RightInspector: React.FC<Props> = ({
                   color: 'var(--insp-val)',
                   border: '1px solid var(--insp-border)'
                 }}
-                title={seat.enabled ? `通过 127.0.0.1:${seat.localPort} 实流验证全链路连通并测试直出吞吐` : '直绑物理网卡验真绑定线路'}
+                title={seat.enabled ? t('overview.inspector.verifyTunnelTooltip', { port: seat.localPort }) : t('overview.inspector.verifyNodeTooltip')}
                 onClick={handleVerifyTunnelOrNode}
               >
                 {verifying ? <RefreshSpinIcon size={13} spinning /> : <RadarVerifyIcon size={13} />}
-                <span>{verifying ? '验真中' : (seat.enabled ? '全链路验真' : '出口验真')}</span>
+                <span>{verifying ? t('overview.inspector.verifyingBtn') : (seat.enabled ? t('overview.inspector.verifyTunnelBtn') : t('overview.inspector.verifyNodeBtn'))}</span>
               </button>
             </div>
 
@@ -1355,11 +1481,11 @@ export const RightInspector: React.FC<Props> = ({
                 color: 'var(--insp-val)',
                 border: '1px solid var(--insp-border)'
               }}
-              title="一键执行 5 维防泄露风控体检：IP 资产与 Spamhaus 黑名单 / CF 拦截盾 / DNS 泄露 / 时区与 WebRTC / 并发与同 IP 撞车"
+              title={t('overview.inspector.riskCheckTooltip')}
               onClick={() => void handleRunRiskCheck()}
             >
               {checkingRisk ? <RefreshSpinIcon size={12} spinning /> : <GlobeGuardIcon size={12} />}
-              <span>{checkingRisk ? '正在执行 5 维防泄露体检...' : '一键 5 维防泄露风控体检'}</span>
+              <span>{checkingRisk ? t('overview.inspector.riskCheckingBtn') : t('overview.inspector.riskCheckBtn')}</span>
             </button>
 
             {riskReport && (
@@ -1376,18 +1502,25 @@ export const RightInspector: React.FC<Props> = ({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11 }}>
                   <span style={{ fontWeight: 700, color: 'var(--insp-val)' }}>
-                    风控体检报告 · {riskReport.overall === 'ok' ? '健康' : (riskReport.overall === 'warn' ? '需留意' : '高危')}
+                    {t('overview.inspector.riskReportTitle', {
+                      status: riskReport.overall === 'ok'
+                        ? t('overview.inspector.riskStatusOk')
+                        : (riskReport.overall === 'warn'
+                            ? t('overview.inspector.riskStatusWarn')
+                            : t('overview.inspector.riskStatusCritical'))
+                    })}
                   </span>
                   <button
                     type="button"
                     style={{ border: 'none', background: 'transparent', color: 'var(--insp-sub)', fontSize: 10.5, cursor: 'pointer', padding: 0 }}
                     onClick={() => setRiskReport(null)}
                   >
-                    收起
+                    {t('common.actions.hide')}
                   </button>
                 </div>
                 {riskReport.checks.map(item => {
                   const dotColor = item.status === 'ok' ? '#34D399' : (item.status === 'warn' ? '#FBBF24' : '#F27973');
+                  const localizedDetail = translateBackend(item.detail);
                   return (
                     <div
                       key={item.key}
@@ -1402,18 +1535,22 @@ export const RightInspector: React.FC<Props> = ({
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 10.5 }}>
-                        <span style={{ fontWeight: 600, color: 'var(--insp-val)' }}>{item.title}</span>
+                        <span style={{ fontWeight: 600, color: 'var(--insp-val)' }}>{translateBackend(item.title)}</span>
                         <span style={{ color: dotColor, fontWeight: 700, flexShrink: 0 }}>
-                          {item.status === 'ok' ? '通过' : (item.status === 'warn' ? '提醒' : '高危')}
+                          {item.status === 'ok'
+                            ? t('overview.inspector.riskItemOk')
+                            : (item.status === 'warn'
+                                ? t('overview.inspector.riskItemWarn')
+                                : t('overview.inspector.riskItemCritical'))}
                         </span>
                       </div>
-                      <div style={{ fontSize: 10.5, color: dotColor, lineHeight: 1.35 }}>{item.summary}</div>
+                      <div style={{ fontSize: 10.5, color: dotColor, lineHeight: 1.35 }}>{translateBackend(item.summary)}</div>
                       <div style={{ fontSize: 10, color: 'var(--insp-sub)', lineHeight: 1.35 }}>
-                        {privacyMode ? item.detail.replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, m => maskIp(m, true)) : item.detail}
+                        {privacyMode ? localizedDetail.replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, m => maskIp(m, true)) : localizedDetail}
                       </div>
                       {item.status !== 'ok' && (
                         <div style={{ fontSize: 10, color: 'var(--insp-val)', opacity: 0.88, lineHeight: 1.35 }}>
-                          建议：{item.advice}
+                          {t('overview.inspector.riskAdvicePrefix', { advice: translateBackend(item.advice) })}
                         </div>
                       )}
                     </div>
@@ -1441,14 +1578,14 @@ export const RightInspector: React.FC<Props> = ({
                 }}
                 onClick={() => setShowConnections(v => !v)}
               >
-                <span>近期穿透审计 ({recentConns.length})</span>
-                <span>{showConnections ? '收起 ▲' : '展开 ▼'}</span>
+                <span>{t('overview.inspector.recentAuditTitle', { count: recentConns.length })}</span>
+                <span>{showConnections ? t('overview.inspector.collapseArrow') : t('overview.inspector.expandArrow')}</span>
               </button>
               {showConnections && (
                 <div className="insp-conn-list" style={{ marginTop: 6 }}>
                   {recentConns.length === 0 ? (
                     <div style={{ fontSize: 10.5, color: 'var(--insp-sub)', padding: '6px 4px' }}>
-                      暂无连接记录（接管后发起对话或点「全链路验真」即可观测）
+                      {t('overview.inspector.recentAuditEmpty')}
                     </div>
                   ) : (
                     recentConns.slice(0, 8).map((c, i) => (
@@ -1467,7 +1604,7 @@ export const RightInspector: React.FC<Props> = ({
             </div>
           </div>
         ) : (
-          <div style={{ color: 'var(--insp-sub)', fontSize: 12 }}>正在同步席位配置...</div>
+          <div style={{ color: 'var(--insp-sub)', fontSize: 12 }}>{t('overview.inspector.syncingSeatConfig')}</div>
         )}
       </div>
 
@@ -1477,8 +1614,8 @@ export const RightInspector: React.FC<Props> = ({
           className="inspector-footer-node"
           title={
             bound
-              ? `${bound.name}${bound.exitIp && bound.exitIp !== '—' ? ` · ${maskIp(bound.exitIp, privacyMode)}` : ''}${bound.ispSummary ? ` · ${bound.ispSummary}` : ''}`
-              : '未绑定独立出口线路'
+              ? `${translateNodeName(bound.name)}${bound.exitIp && bound.exitIp !== '—' ? ` · ${maskIp(bound.exitIp, privacyMode)}` : ''}${bound.ispSummary ? ` · ${translateBackend(bound.ispSummary)}` : ''}`
+              : t('overview.inspector.unboundExitNode')
           }
         >
           <span
@@ -1491,7 +1628,7 @@ export const RightInspector: React.FC<Props> = ({
             }`}
           />
           <span className="inspector-footer-name">
-            {bound?.name ?? '未绑定线路'}
+            {bound ? translateNodeName(bound.name) : t('overview.seats.unboundNode')}
           </span>
           {bound && (
             <span
@@ -1505,10 +1642,10 @@ export const RightInspector: React.FC<Props> = ({
           type="button"
           className="inspector-footer-import"
           onClick={onOpenBatch}
-          title="快速导入静态代理线路或机场订阅"
+          title={t('overview.inspector.footerImportTooltip')}
         >
           <PlusIcon size={12} />
-          <span>导入线路</span>
+          <span>{t('overview.inspector.footerImportBtn')}</span>
         </button>
       </div>
     </aside>
