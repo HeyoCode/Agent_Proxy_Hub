@@ -2,6 +2,18 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.9.1] - 2026-12-14
+
+### 🔧 修复 macOS Apple Silicon 安装包「已损坏，无法打开」并完善标准 DMG 体验
+- **修复 `.app` Bundle 密封规范与由内向外 Ad-hoc 代码签名**：
+  - 将前端静态资源从违规的 `Contents/MacOS/wwwroot` 迁至 Apple 官方标准的 `Contents/Resources/wwwroot`，并在 Rust 宿主 `resolve_wwwroot` 中原生优先兼容探测，彻底消除 Gatekeeper 对非代码资源混入 `Contents/MacOS/` 的损坏判定。
+  - 在构建期自动清理扩展属性并按由内向外顺序对 `aph` CLI、`AgentProxyHub` 主程序及整个 `AgentProxyHub.app` 执行 `codesign --force --sign -`，加入 `codesign --verify --deep --strict --verbose=2` 强制校验门禁。
+- **补全原生高清应用图标与标准拖拽式 DMG 布局**：
+  - 构建期使用 `sips` + `iconutil` 自动生成多分辨率 `AppIcon.icns` 并补齐 `Info.plist` 元数据（`CFBundleIconFile`、`CFBundlePackageType`、`LSMinimumSystemVersion` 与三语本地化声明）。
+  - 通过独立 `dmg-staging` 目录（`ditto` 保签名复制复检）生成 DMG，内置 `Applications` 快捷方式与中/英/俄三语《首次安装必读》，并在 Release 说明与三语 README 中补充首次去隔离命令指引。
+
+---
+
 ## [v2.9.0] - 2026-12-12
 
 ### 🌍 全面适配英语（English）与俄语（Русский）全链路多语言体验
