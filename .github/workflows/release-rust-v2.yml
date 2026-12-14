@@ -195,6 +195,8 @@ jobs:
               echo "${CHANGELOG_SECTION}"
               echo ""
             fi
+            echo "> **macOS (Apple Silicon) 首次安装提示 / First-Launch Note**: 请先将 \`AgentProxyHub.app\` 拖入 \`Applications\`（应用程序）文件夹；若因浏览器下载隔离属性提示“已损坏 / is damaged”，请在终端执行 \`xattr -cr /Applications/AgentProxyHub.app\` 后即可正常打开。"
+            echo ""
             if [ -n "${PREV_TAG}" ]; then
               echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
             fi

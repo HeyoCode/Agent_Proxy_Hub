@@ -160,6 +160,24 @@ async fn host_rest_api_and_security_guard_end_to_end() {
         aph_host::resolve_wwwroot(Some(&custom_dir)).as_deref(),
         Some(custom_dir.as_path())
     );
+    // 验证 macOS 标准 .app Bundle 资源目录（Contents/MacOS/AgentProxyHub -> Contents/Resources/wwwroot）
+    let fake_app_contents = tmp.path().join("AgentProxyHub.app").join("Contents");
+    let fake_mac_exe = fake_app_contents.join("MacOS").join("AgentProxyHub");
+    let fake_mac_res_wwwroot = fake_app_contents.join("Resources").join("wwwroot");
+    std::fs::create_dir_all(fake_mac_exe.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&fake_mac_res_wwwroot).unwrap();
+    std::fs::write(fake_mac_res_wwwroot.join("index.html"), "<!doctype html>").unwrap();
+    assert_eq!(
+        aph_host::resolve_wwwroot_with_context(None, Some(&fake_mac_exe), None).as_deref(),
+        Some(fake_mac_res_wwwroot.as_path())
+    );
+    // 验证同级 Contents/MacOS/wwwroot（Windows 或旧布局）存在时依然兼容
+    let fake_sibling_wwwroot = fake_app_contents.join("MacOS").join("wwwroot");
+    std::fs::create_dir_all(&fake_sibling_wwwroot).unwrap();
+    assert_eq!(
+        aph_host::resolve_wwwroot_with_context(None, Some(&fake_mac_exe), None).as_deref(),
+        Some(fake_sibling_wwwroot.as_path())
+    );
     let index_resp = client.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(index_resp.status().as_u16(), 200);
     let index_html = index_resp.text().await.unwrap();

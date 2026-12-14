@@ -66,8 +66,8 @@ Always download installers from the **official GitHub Releases** page — never 
 
 | Platform | Official Installer Asset | Size / Runtime | Highlights |
 | :--- | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `AgentProxyHub-Setup-v2.6.3-win-x64.exe` | **~5.6 MB** · Zero .NET | Per-user install without admin rights, bundles `aph.exe` CLI, supports `/PORTABLE=1` portable mode, silent tray autostart, and **in-app 1-click SHA-256 verified auto-upgrade** |
-| **macOS (Apple Silicon)** | `AgentProxyHub-v2.6.3-macos-arm64.dmg` | **~7.0 MB** · Native arm64 | Native menu-bar tray & desktop host, bundles `aph` CLI, drag to `Applications` to run |
+| **Windows 10 / 11 (x64)** | `AgentProxyHub-Setup-v<version>-win-x64.exe` | **~6.3 MB** · Zero .NET | Per-user install without admin rights, bundles `aph.exe` CLI, supports `/PORTABLE=1` portable mode, silent tray autostart, and **in-app 1-click SHA-256 verified auto-upgrade** |
+| **macOS (Apple Silicon)** | `AgentProxyHub-v<version>-macos-arm64.dmg` | **~8.3 MB** · Native arm64 | Native menu-bar tray & desktop host, bundles `aph` CLI, drag to `Applications` to run (if Gatekeeper blocks on first launch, run `xattr -cr /Applications/AgentProxyHub.app`) |
 | **Integrity Checksums** | `SHA256SUMS.txt` | Published per release | Verify SHA-256 digests before installation |
 
 > [!TIP]
@@ -283,8 +283,8 @@ flowchart LR
 
 ### Step 1: Download & Install
 Download from [**GitHub Releases Latest**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases/latest):
-- **Windows**: Run `AgentProxyHub-Setup-v2.6.3-win-x64.exe` (no admin required, bundles `aph.exe`)
-- **macOS**: Open `AgentProxyHub-v2.6.3-macos-arm64.dmg` and drag into `Applications`
+- **Windows**: Run `AgentProxyHub-Setup-v<version>-win-x64.exe` (no admin required, bundles `aph.exe`)
+- **macOS**: Open `AgentProxyHub-v<version>-macos-arm64.dmg` and drag `AgentProxyHub.app` into `Applications`. Because this open-source build is ad-hoc signed without paid Apple Notarization, if macOS reports `"AgentProxyHub" is damaged` on first launch, run `xattr -cr /Applications/AgentProxyHub.app` in Terminal to clear the browser quarantine attribute.
 
 ### Step 2: Import Proxies & Run 1-Click 5D Purity Check
 1. Open **Proxy Pool → Batch Import** to paste standalone residential proxies (`SOCKS5 / HTTP(S) / Trojan / SS / SS-2022 / VLESS / Hysteria2 / TUIC / WireGuard`) or managed **subscription URLs** (auto-parses Clash YAML / Base64 & traffic quota headers).

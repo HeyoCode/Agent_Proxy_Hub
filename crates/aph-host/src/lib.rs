@@ -17,5 +17,5 @@ pub use coordinator::{
 };
 pub use server::{
     bind_exclusive_loopback, build_router, open_url_in_default_browser, resolve_wwwroot,
-    start_hub_server, RunningHubServer,
+    resolve_wwwroot_with_context, start_hub_server, RunningHubServer,
 };

@@ -66,8 +66,8 @@
 
 | 平台 | 官方安装包文件 | 体积 / 运行要求 | 特性说明 |
 | :--- | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `AgentProxyHub-Setup-v2.6.3-win-x64.exe` | 约 **5.6 MB** · 零 .NET 依赖 | 免管理员用户级安装，内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式、开机静默最小化托盘与应用内 **SHA-256 校验一键自动覆盖升级** |
-| **macOS (Apple Silicon)** | `AgentProxyHub-v2.6.3-macos-arm64.dmg` | 约 **7.0 MB** · 原生 arm64 | 原生菜单栏托盘与窗口宿主，内置 `aph` CLI，拖拽至 `Applications` 即可使用 |
+| **Windows 10 / 11 (x64)** | `AgentProxyHub-Setup-v<version>-win-x64.exe` | 约 **6.3 MB** · 零 .NET 依赖 | 免管理员用户级安装，内置 `aph.exe` CLI，支持 `/PORTABLE=1` 便携模式、开机静默最小化托盘与应用内 **SHA-256 校验一键自动覆盖升级** |
+| **macOS (Apple Silicon)** | `AgentProxyHub-v<version>-macos-arm64.dmg` | 约 **8.3 MB** · 原生 arm64 | 原生菜单栏托盘与窗口宿主，内置 `aph` CLI，拖拽至 `Applications` 即可使用（首次如遇 Gatekeeper 拦截可执行 `xattr -cr /Applications/AgentProxyHub.app`） |
 | **完整性校验** | `SHA256SUMS.txt` | 随每次 Release 同步发布 | 可核对安装包哈希确保零篡改 |
 
 > [!TIP]
@@ -283,8 +283,8 @@ flowchart LR
 
 ### 第 1 步：下载并安装
 前往 [**GitHub Releases Latest**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases/latest) 下载安装：
-- **Windows**：运行 `AgentProxyHub-Setup-v2.6.3-win-x64.exe`（默认免管理员安装，自动带入 `aph.exe`）
-- **macOS**：打开 `AgentProxyHub-v2.6.3-macos-arm64.dmg` 并拖入「应用程序」
+- **Windows**：运行 `AgentProxyHub-Setup-v<version>-win-x64.exe`（默认免管理员安装，自动带入 `aph.exe`）
+- **macOS**：打开 `AgentProxyHub-v<version>-macos-arm64.dmg` 并将 `AgentProxyHub.app` 拖入「应用程序（Applications）」文件夹；因开源版未绑定付费 Apple 公证，如首次打开提示“已损坏”或“无法验证开发者”，在终端执行 `xattr -cr /Applications/AgentProxyHub.app` 清除浏览器下载隔离属性后即可正常打开
 
 ### 第 2 步：导入线路并一键 5 维纯净度体检
 1. 打开左侧 **「独立线路池」→「批量导入线路」**，可粘贴独立静态住宅代理（支持 `SOCKS5 / HTTP(S) / Trojan / SS / SS-2022 / VLESS / Hysteria2 / TUIC / WireGuard`）或直接托管 **机场订阅 URL**（自动识别 Clash YAML 与 Base64，并自动提取剩余流量进度卡）。

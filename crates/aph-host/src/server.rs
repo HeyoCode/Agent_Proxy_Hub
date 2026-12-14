@@ -304,22 +304,38 @@ impl RunningHubServer {
     }
 }
 
-/// 解析前端静态资源目录（发布态优先读取同级 `wwwroot`，开发态沿祖先目录查找 `web/dist`）
+/// 解析前端静态资源目录（发布态优先读取同级 `wwwroot` 与 macOS `.app/Contents/Resources/wwwroot`，开发态沿祖先目录查找 `web/dist`）
 pub fn resolve_wwwroot(custom: Option<&Path>) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    resolve_wwwroot_with_context(custom, exe.as_deref(), cwd.as_deref())
+}
+
+/// 可测试纯路径解析器：按显式指定 -> 可执行文件同级 `wwwroot` -> macOS Bundle `../Resources/wwwroot` -> 工作目录 `wwwroot` -> 开发态 `web/dist` 顺序探测
+pub fn resolve_wwwroot_with_context(
+    custom: Option<&Path>,
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(p) = custom {
         if p.is_dir() {
             return Some(p.to_path_buf());
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bundled = dir.join("wwwroot");
-            if bundled.is_dir() {
-                return Some(bundled);
+    if let Some(dir) = current_exe.and_then(Path::parent) {
+        let bundled = dir.join("wwwroot");
+        if bundled.is_dir() {
+            return Some(bundled);
+        }
+        // macOS 标准 .app Bundle：可执行文件位于 Contents/MacOS/，静态资源必须放在 Contents/Resources/wwwroot
+        if let Some(contents_dir) = dir.parent() {
+            let mac_res_wwwroot = contents_dir.join("Resources").join("wwwroot");
+            if mac_res_wwwroot.is_dir() {
+                return Some(mac_res_wwwroot);
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = current_dir {
         let local = cwd.join("wwwroot");
         if local.is_dir() {
             return Some(local);
@@ -327,17 +343,15 @@ pub fn resolve_wwwroot(custom: Option<&Path>) -> Option<PathBuf> {
     }
     // 开发态：兼容 target/debug、target/release、target/<triple>/release、
     // target/debug/build/<crate>/<hash>/out 以及从子 crate 目录启动的多种布局
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for anc in dir.ancestors().take(8) {
-                let candidate = anc.join("web").join("dist");
-                if candidate.join("index.html").is_file() {
-                    return Some(candidate);
-                }
+    if let Some(dir) = current_exe.and_then(Path::parent) {
+        for anc in dir.ancestors().take(8) {
+            let candidate = anc.join("web").join("dist");
+            if candidate.join("index.html").is_file() {
+                return Some(candidate);
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = current_dir {
         for anc in cwd.ancestors().take(5) {
             let candidate = anc.join("web").join("dist");
             if candidate.join("index.html").is_file() {
@@ -3823,6 +3837,13 @@ fn localized_release_table(locale: &str) -> &'static [(&'static str, &'static [&
     if locale == "ru" {
         &[
             (
+                "2.9.1",
+                &[
+                    "Исправлена ошибка «Приложение повреждено» на macOS Apple Silicon: веб-ресурсы перенесены в стандартный путь Contents/Resources/wwwroot, добавлена пошаговая подпись ad-hoc codesign и строгая проверка целостности при сборке.",
+                    "Добавлена автоматическая генерация иконки AppIcon.icns, полные метаданные Info.plist, ссылка на Applications и трёхъязычная инструкция первого запуска внутри DMG.",
+                ],
+            ),
+            (
                 "2.9.0",
                 &[
                     "Полная локализация на английский (English) и русский (Русский) языки: 1 895 строго типизированных ключей во всех 16 экранах, системном трее и мини-окне с синхронизацией в реальном времени.",
@@ -3872,6 +3893,13 @@ fn localized_release_table(locale: &str) -> &'static [(&'static str, &'static [&
         ]
     } else {
         &[
+            (
+                "2.9.1",
+                &[
+                    "Fixed the macOS Apple Silicon \"is damaged and can't be opened\" installer error by moving static assets to standard Contents/Resources/wwwroot and adding inside-out ad-hoc codesign with strict verification.",
+                    "Added native AppIcon.icns generation, complete Info.plist metadata, an Applications drag target symlink, and a tri-lingual first-launch guide inside the DMG.",
+                ],
+            ),
             (
                 "2.9.0",
                 &[

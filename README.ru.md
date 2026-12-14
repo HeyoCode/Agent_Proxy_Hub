@@ -66,8 +66,8 @@
 
 | Платформа | Официальный файл | Размер / Требования | Особенности |
 | :--- | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `AgentProxyHub-Setup-v2.6.3-win-x64.exe` | **~5.6 МБ** · Без .NET | Установка на уровне пользователя без прав администратора, включает CLI `aph.exe`, портативный режим `/PORTABLE=1`, тихий автозапуск в трей и **автообновление в 1 клик с проверкой SHA-256** |
-| **macOS (Apple Silicon)** | `AgentProxyHub-v2.6.3-macos-arm64.dmg` | **~7.0 МБ** · Нативный arm64 | Нативный клиент в строке меню, включает CLI `aph`, достаточно перетащить в `Applications` |
+| **Windows 10 / 11 (x64)** | `AgentProxyHub-Setup-v<version>-win-x64.exe` | **~6.3 МБ** · Без .NET | Установка на уровне пользователя без прав администратора, включает CLI `aph.exe`, портативный режим `/PORTABLE=1`, тихий автозапуск в трей и **автообновление в 1 клик с проверкой SHA-256** |
+| **macOS (Apple Silicon)** | `AgentProxyHub-v<version>-macos-arm64.dmg` | **~8.3 МБ** · Нативный arm64 | Нативный клиент в строке меню, включает CLI `aph`, перетащите в `Applications` (при предупреждении Gatekeeper выполните `xattr -cr /Applications/AgentProxyHub.app`) |
 | **Контрольные суммы** | `SHA256SUMS.txt` | В каждом релизе | Проверка целостности установщика перед запуском |
 
 > [!TIP]
@@ -283,8 +283,8 @@ flowchart LR
 
 ### Шаг 1: Скачайте и установите
 Перейдите на [**GitHub Releases Latest**](https://github.com/HeyoCode/Agent_Proxy_Hub/releases/latest):
-- **Windows**: запустите `AgentProxyHub-Setup-v2.6.3-win-x64.exe` (без прав администратора, включает `aph.exe`)
-- **macOS**: откройте `AgentProxyHub-v2.6.3-macos-arm64.dmg` и перетащите в `Applications`
+- **Windows**: запустите `AgentProxyHub-Setup-v<version>-win-x64.exe` (без прав администратора, включает `aph.exe`)
+- **macOS**: откройте `AgentProxyHub-v<version>-macos-arm64.dmg` и перетащите `AgentProxyHub.app` в папку `Applications`. Поскольку сборка с открытым исходным кодом подписана ad-hoc без платного нотариального заверения Apple, если при первом запуске macOS пишет «повреждено», выполните в Терминале `xattr -cr /Applications/AgentProxyHub.app`.
 
 ### Шаг 2: Импортируйте прокси и запустите 5-мерную проверку чистоты
 1. В разделе **Пул прокси → Пакетный импорт** вставьте резидентные узлы (`SOCKS5 / HTTP(S) / Trojan / SS / SS-2022 / VLESS / Hysteria2 / TUIC / WireGuard`) или URL **подписок** (авторазбор Clash YAML / Base64 и остатка трафика).
