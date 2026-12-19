@@ -73,6 +73,7 @@ pub struct UpstreamConnector {
     sidecar: Option<Arc<SingBoxSidecarManager>>,
     strict_tls: Arc<ClientConfig>,
     insecure_tls: Arc<ClientConfig>,
+    allow_loopback_target_for_test: std::sync::atomic::AtomicBool,
 }
 
 impl UpstreamConnector {
@@ -99,7 +100,20 @@ impl UpstreamConnector {
             sidecar,
             strict_tls: Arc::new(strict_tls),
             insecure_tls: Arc::new(insecure_tls),
+            allow_loopback_target_for_test: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set_allow_loopback_target_for_test(&self, allow: bool) {
+        self.allow_loopback_target_for_test
+            .store(allow, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn allow_loopback_target_for_test(&self) -> bool {
+        self.allow_loopback_target_for_test
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn nic_manager(&self) -> &Arc<PhysicalNicManager> {
@@ -492,6 +506,13 @@ impl UpstreamConnector {
         settings: &IsolationSettings,
     ) -> io::Result<BoxedStream> {
         let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+        let allow_loopback = self.allow_loopback_target_for_test();
+        if !allow_loopback && is_forbidden_proxy_target_host(clean) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("安全拦截：禁止物理网卡直连环回或链路本地目标 ({clean})"),
+            ));
+        }
         if !settings.enable_ipv6 && Self::is_ipv6_literal(clean) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -506,6 +527,12 @@ impl UpstreamConnector {
                 .resolve_host(clean, &settings.doh_server_ip, settings.enable_ipv6)
                 .await?
         };
+        if !allow_loopback && is_forbidden_proxy_target_ip(ip) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("安全拦截：目标 {clean} 解析到禁止直连的环回或链路本地地址 ({ip})"),
+            ));
+        }
 
         let remote = SocketAddr::new(ip, port);
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -516,6 +543,43 @@ impl UpstreamConnector {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "物理网卡直连目标超时"))?
     }
+}
+
+/// 判断目标 IP 是否属于代理/直连禁止访问的环回、未指定、链路本地/云元数据或广播地址（防 SSRF / DNS Rebinding）
+pub fn is_forbidden_proxy_target_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_link_local()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_proxy_target_ip(IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// 判断目标主机名或 IP 字面量是否属于禁止代理转发的环回/链路本地目标
+pub fn is_forbidden_proxy_target_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean == "localhost" || clean.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return is_forbidden_proxy_target_ip(ip);
+    }
+    false
 }
 
 async fn resolve_system_ip(host: &str, enable_ipv6: bool) -> io::Result<IpAddr> {

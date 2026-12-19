@@ -19,6 +19,11 @@ import { CustomSelect, SelectOption } from './CustomSelect';
 import { SeatBrandIcon } from './Icons';
 import { TierBadge } from './TierBadge';
 import { maskApiKeyValue, maskEmail, maskGeneric, maskIp, maskSensitiveText, maskUrlHost } from '../privacy';
+import {
+  evaluateAccountRouteRisk,
+  evaluateSeatRouteHealth,
+  formatNodeEndpoint
+} from '../utils/routeHealth';
 
 interface Props {
   data: OverviewResponse;
@@ -27,6 +32,8 @@ interface Props {
   privacyMode?: boolean;
   focusVerifyTarget?: AgyVerifyFocusTarget | null;
   onReload: () => Promise<void>;
+  onOpenNodes?: () => void;
+  onOpenTakeover?: () => void;
   onOpenSettings?: () => void;
   onToast: (msg: string) => void;
 }
@@ -447,6 +454,8 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
   privacyMode = false,
   focusVerifyTarget,
   onReload,
+  onOpenNodes,
+  onOpenTakeover,
   onOpenSettings,
   onToast
 }) => {
@@ -694,7 +703,13 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     return () => window.clearInterval(timer);
   }, []);
   const [refreshingAll, setRefreshingAll] = useState(false);
-  const [switchBanner, setSwitchBanner] = useState<{ title: string; steps: AccountSwitchStep[] } | null>(null);
+  const [switchingSeatNode, setSwitchingSeatNode] = useState(false);
+  const [switchBanner, setSwitchBanner] = useState<{
+    tone: 'ok' | 'warn' | 'error';
+    title: string;
+    detail?: string;
+    steps: AccountSwitchStep[];
+  } | null>(null);
 
   // 加密凭据按需抽屉
   const [openVaultId, setOpenVaultId] = useState<string | null>(null);
@@ -858,8 +873,32 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     setImportNodeId(seat?.boundNodeId ?? '');
   }, [activePlatform, seat?.boundNodeId]);
 
+  const seatRouteHealth = useMemo(
+    () => evaluateSeatRouteHealth(seat, data.nodes),
+    [seat, data.nodes]
+  );
+
   const nodeOptions: SelectOption[] = useMemo(() => {
-    const base: SelectOption[] = [{ value: '', label: t('accountsMulti.node.followSeatDefault', { name: spec.name }) }];
+    const sn = seatRouteHealth.seatNode;
+    const followLabel = sn
+      ? t('accountsMulti.node.followSeatDefaultWithNode', {
+          name: spec.name,
+          node: translateNodeName(sn.name),
+          status: seatRouteHealth.hasOfflineAlert
+            ? t('accountsAgy.node.statusOfflineShort')
+            : sn.status === 'online'
+              ? t('accountsAgy.node.statusOnlineShort')
+              : t('accountsAgy.node.statusUnverifiedShort')
+        })
+      : t('accountsMulti.node.followSeatDefault', { name: spec.name });
+    const followDotColor = sn
+      ? seatRouteHealth.hasOfflineAlert
+        ? '#F27973'
+        : sn.status === 'online'
+          ? '#34D399'
+          : '#94A3B8'
+      : undefined;
+    const base: SelectOption[] = [{ value: '', label: followLabel, dotColor: followDotColor }];
     for (const n of data.nodes) {
       const displayName = translateNodeName(n.name);
       const score = n.purity?.score != null
@@ -870,14 +909,18 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
         : isConcreteIp(n.exitIp)
           ? ` (${maskIp(n.exitIp, privacyMode)})`
           : '';
+      const offlineTag =
+        n.protocol !== 'DIRECT_PHYSICAL' && (!n.enabled || n.status === 'offline')
+          ? ` · ${t('accountsAgy.node.statusOfflineShort')}`
+          : '';
       base.push({
         value: n.id,
-        label: `${displayName}${score}${ip}`,
+        label: `${displayName}${offlineTag}${score}${ip}`,
         dotColor: n.status === 'online' ? '#34D399' : n.status === 'offline' ? '#F27973' : '#94A3B8'
       });
     }
     return base;
-  }, [data.nodes, privacyMode, spec.name, t, translateNodeName]);
+  }, [data.nodes, privacyMode, spec.name, seatRouteHealth, t, translateNodeName]);
 
   const ipUsageCount = useMemo(() => {
     const counts = new Map<string, number>();
@@ -1187,25 +1230,76 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     }
   }
 
+  async function handleQuickSwitchSeatToRecommended() {
+    const targetNode = seatRouteHealth.recommendedOnlineNode;
+    if (!seat || !targetNode || switchingSeatNode) return;
+    setSwitchingSeatNode(true);
+    try {
+      await api.updateSeat(seat.id, { boundNodeId: targetNode.id, relayNodeId: '' });
+      await onReload();
+      onToast(
+        t('accountsAgy.routeAlert.switchedSeatToast', {
+          node: translateNodeName(targetNode.name)
+        })
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? maskSensitiveText(translateBackend(err.message), privacyMode)
+          : t('accountsAgy.toast.boundNodeUpdateFailed')
+      );
+    } finally {
+      setSwitchingSeatNode(false);
+    }
+  }
+
   async function handleSwitch(acct: AccountPublicDto, opts?: { launchTerminal?: boolean; isolatedHome?: boolean; closeRunningApp?: boolean }) {
     const targetPlatform = activePlatform;
     const targetName = spec.name;
     const willLaunch = opts?.launchTerminal ?? launchOnSwitch;
+    let forceSwitch = false;
+    const routeRisk = evaluateAccountRouteRisk(acct, seat, data.nodes);
+    if (routeRisk.needsPreSwitchConfirm && routeRisk.effectiveNode) {
+      const nodeLabel = translateNodeName(routeRisk.effectiveNode.name);
+      const ep = formatNodeEndpoint(routeRisk.effectiveNode, privacyMode);
+      const nodeDisplay = ep ? `${nodeLabel} (${ep})` : nodeLabel;
+      const tip = routeRisk.isExplicitNode
+        ? t('accountsAgy.confirm.offlineExclusiveNode', { node: nodeDisplay })
+        : t('accountsAgy.confirm.offlineSeatNoFallback', { node: nodeDisplay });
+      if (!window.confirm(tip)) {
+        setSwitchBanner({
+          tone: 'error',
+          title: t('accountsMulti.banner.switchFailedTitle', {
+            name: targetName,
+            email: maskEmail(acct.email, privacyMode)
+          }),
+          detail: tip,
+          steps: []
+        });
+        return;
+      }
+      forceSwitch = true;
+    }
+
     setBusyId(acct.id);
     try {
       const res = await api.switchPlatformAccount(targetPlatform, acct.id, {
         syncSeatNode,
         launchTerminal: willLaunch,
         isolatedHome: opts?.isolatedHome ?? (willLaunch && Boolean(spec.supportsIsolatedHome) && isolatedGeminiHome),
-        closeRunningApp: opts?.closeRunningApp ?? (Boolean(spec.supportsCloseIde) && closeRunningIde)
+        closeRunningApp: opts?.closeRunningApp ?? (Boolean(spec.supportsCloseIde) && closeRunningIde),
+        forceSwitch
       });
       if (activePlatformRef.current === targetPlatform) {
+        const hasWarn = Boolean(res.failoverFrom || res.warning || res.steps.some(st => !st.ok));
         setSwitchBanner({
+          tone: hasWarn ? 'warn' : 'ok',
           title: t('accountsMulti.banner.switchedTitle', {
             name: targetName,
             email: maskEmail(res.switchedEmail, privacyMode),
             node: translateNodeName(res.nodeName)
           }),
+          detail: res.warning ? maskSensitiveText(translateBackend(res.warning), privacyMode) : undefined,
           steps: res.steps
         });
       }
@@ -1213,7 +1307,19 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
       onToast(maskSensitiveText(translateBackend(res.message), privacyMode));
     } catch (err) {
       await onReload();
-      onToast(err instanceof Error ? maskSensitiveText(translateBackend(err.message), privacyMode) : t('accountsMulti.toast.switchFailed'));
+      const errMsg = err instanceof Error ? maskSensitiveText(translateBackend(err.message), privacyMode) : t('accountsMulti.toast.switchFailed');
+      if (activePlatformRef.current === targetPlatform) {
+        setSwitchBanner({
+          tone: 'error',
+          title: t('accountsMulti.banner.switchFailedTitle', {
+            name: targetName,
+            email: maskEmail(acct.email, privacyMode)
+          }),
+          detail: errMsg,
+          steps: []
+        });
+      }
+      onToast(errMsg);
     } finally {
       setBusyId(null);
     }
@@ -1546,6 +1652,8 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
           onOpenExport={openExportModal}
           focusVerifyTarget={focusVerifyTarget}
           onReload={onReload}
+          onOpenNodes={onOpenNodes}
+          onOpenTakeover={onOpenTakeover}
           onOpenSettings={onOpenSettings}
           onToast={onToast}
         />
@@ -1856,21 +1964,95 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
             </div>
           )}
 
+          {seatRouteHealth.hasOfflineAlert && (
+            <div className="agy-route-offline-alert" role="alert">
+              <div className="agy-route-offline-body">
+                <div className="agy-route-offline-head">
+                  <span className="agy-route-offline-badge">{t('accountsAgy.routeAlert.badge')}</span>
+                  <strong>
+                    {seatRouteHealth.hasRelayIssue
+                      ? t('accountsAgy.routeAlert.relayOfflineTitle', {
+                          node: seatRouteHealth.relayNode
+                            ? translateNodeName(seatRouteHealth.relayNode.name)
+                            : (seat?.relayNodeId ?? '')
+                        })
+                      : t('accountsAgy.routeAlert.seatOfflineTitle', {
+                          node: seatRouteHealth.seatNode
+                            ? translateNodeName(seatRouteHealth.seatNode.name)
+                            : '',
+                          endpoint: formatNodeEndpoint(seatRouteHealth.seatNode, privacyMode)
+                            ? ` (${formatNodeEndpoint(seatRouteHealth.seatNode, privacyMode)})`
+                            : ''
+                        })}
+                  </strong>
+                </div>
+                <div className="agy-route-offline-desc">
+                  {seatRouteHealth.recommendedOnlineNode
+                    ? t('accountsAgy.routeAlert.descWithFallback', {
+                        fallback: translateNodeName(seatRouteHealth.recommendedOnlineNode.name)
+                      })
+                    : t('accountsAgy.routeAlert.descNoFallback')}
+                </div>
+              </div>
+              <div className="agy-route-offline-actions">
+                {seatRouteHealth.recommendedOnlineNode && (
+                  <button
+                    type="button"
+                    className="btn-pill btn-amber-solid btn-xs"
+                    disabled={switchingSeatNode}
+                    onClick={() => void handleQuickSwitchSeatToRecommended()}
+                  >
+                    {switchingSeatNode
+                      ? t('accountsAgy.routeAlert.switchingBtn')
+                      : t('accountsAgy.routeAlert.switchToNodeBtn', {
+                          node: translateNodeName(seatRouteHealth.recommendedOnlineNode.name)
+                        })}
+                  </button>
+                )}
+                {onOpenTakeover && (
+                  <button type="button" className="btn-pill btn-soft btn-xs" onClick={onOpenTakeover}>
+                    {t('accountsAgy.routeAlert.configRelayBtn')}
+                  </button>
+                )}
+                {onOpenNodes && (
+                  <button type="button" className="btn-pill btn-soft btn-xs" onClick={onOpenNodes}>
+                    {t('accountsAgy.routeAlert.openNodesBtn')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {switchBanner && (
-            <div className="agy-switch-banner">
+            <div
+              className={`agy-switch-banner ${switchBanner.tone === 'error' ? 'is-error' : switchBanner.tone === 'warn' ? 'is-warn' : ''}`}
+              role={switchBanner.tone === 'error' ? 'alert' : 'status'}
+            >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <strong style={{ fontSize: 12.5 }}>{switchBanner.title}</strong>
-                <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setSwitchBanner(null)}>
-                  {t('common.actions.hide')}
-                </button>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {switchBanner.tone === 'error' && onOpenNodes && (
+                    <button type="button" className="btn-pill btn-soft btn-xs" onClick={onOpenNodes}>
+                      {t('accountsAgy.routeAlert.openNodesBtn')}
+                    </button>
+                  )}
+                  <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setSwitchBanner(null)}>
+                    {t('common.actions.hide')}
+                  </button>
+                </div>
               </div>
-              <div className="agy-step-chips">
-                {switchBanner.steps.map((s, idx) => (
-                  <span key={idx} className={`agy-step-chip ${s.ok ? 'ok' : 'err'}`}>
-                    {s.ok ? '✓' : '✕'} {maskSensitiveText(translateBackend(s.detail), privacyMode)}
-                  </span>
-                ))}
-              </div>
+              {switchBanner.detail && (
+                <div style={{ fontSize: 12, lineHeight: 1.5 }}>{switchBanner.detail}</div>
+              )}
+              {switchBanner.steps.length > 0 && (
+                <div className="agy-step-chips">
+                  {switchBanner.steps.map((s, idx) => (
+                    <span key={idx} className={`agy-step-chip ${s.ok ? 'ok' : 'err'}`}>
+                      {s.ok ? '✓' : '✕'} {maskSensitiveText(translateBackend(s.detail), privacyMode)}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -2157,6 +2339,32 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                         />
                       </div>
                     </div>
+
+                    {(() => {
+                      const risk = evaluateAccountRouteRisk(acct, seat, data.nodes);
+                      if (!risk.isOfflineOrDisabled || !risk.effectiveNode) return null;
+                      const ep = formatNodeEndpoint(risk.effectiveNode, privacyMode);
+                      const nodeWithEp = ep
+                        ? `${translateNodeName(risk.effectiveNode.name)} (${ep})`
+                        : translateNodeName(risk.effectiveNode.name);
+                      return (
+                        <div className={`agy-err-banner ${risk.needsPreSwitchConfirm ? 'is-crit' : ''}`}>
+                          <span className="agy-err-badge">
+                            {t('accountsAgy.card.offlineNodeBadge')}
+                          </span>
+                          <span>
+                            {risk.isExplicitNode
+                              ? t('accountsAgy.card.offlineExclusiveWarn', { node: nodeWithEp })
+                              : risk.willAutoFailover && risk.recommendedOnlineNode
+                                ? t('accountsAgy.card.offlineFollowFailoverWarn', {
+                                    node: nodeWithEp,
+                                    fallback: translateNodeName(risk.recommendedOnlineNode.name)
+                                  })
+                                : t('accountsAgy.card.offlineFollowNoFallbackWarn', { node: nodeWithEp })}
+                          </span>
+                        </div>
+                      );
+                    })()}
 
                     {sharedIpCount >= 2 && boundNode?.exitIp && (
                       <div className="agy-ip-warn">

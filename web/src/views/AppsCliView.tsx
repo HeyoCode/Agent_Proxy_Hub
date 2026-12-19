@@ -24,6 +24,7 @@ interface Props {
   focusVerifyTarget?: AgyVerifyFocusTarget | null;
   onReload: () => Promise<void>;
   onApplyTakeover?: (seatId: string, updatedSeat?: AppSeat, seatTakeovers?: SeatTakeoverStatus[]) => void;
+  onOpenNodes?: () => void;
   onOpenSettings?: () => void;
   onToast: (msg: string) => void;
 }
@@ -36,6 +37,7 @@ export const AppsCliView: React.FC<Props> = ({
   focusVerifyTarget,
   onReload,
   onApplyTakeover,
+  onOpenNodes,
   onOpenSettings,
   onToast
 }) => {
@@ -449,6 +451,8 @@ export const AppsCliView: React.FC<Props> = ({
           privacyMode={privacyMode}
           focusVerifyTarget={focusVerifyTarget}
           onReload={onReload}
+          onOpenNodes={onOpenNodes}
+          onOpenTakeover={() => setSubView('takeover')}
           onOpenSettings={onOpenSettings}
           onToast={onToast}
         />

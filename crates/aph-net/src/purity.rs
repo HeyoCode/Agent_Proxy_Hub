@@ -15,7 +15,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DATACENTER_KEYWORDS: &[&str] = &[
@@ -200,6 +200,8 @@ static SHARED_INTEL_HTTP: Lazy<Client> = Lazy::new(|| {
 
 static IP_INTEL_CACHE: Lazy<Mutex<HashMap<String, (PurityRawSignals, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+static IP_INFLIGHT_LOCKS: Lazy<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 static PEERING_DB_CACHE: Lazy<Mutex<HashMap<String, (Option<String>, Instant)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -214,7 +216,45 @@ impl NodePurityAnalyzer {
             .is_ok_and(|ip| !is_private_or_loopback(ip))
     }
 
-    /// 对单个拥有公网 ExitIp 的节点执行多源交叉五维纯净度体检
+    /// 归一化计算 AI 实测摘要签名，用于检测 AI 可达性变化并触发维度 4 与总分同步刷新
+    pub fn compute_ai_probe_signature(ai_reachability: &[String]) -> String {
+        let (ok_cnt, fail_cnt, cf) = summarize_ai_reachability(ai_reachability);
+        format!("ok:{ok_cnt},fail:{fail_cnt},cf:{}", if cf { 1 } else { 0 })
+    }
+
+    /// 判断节点纯净度报告是否需要刷新（出口 IP 变更、AI 实测态变更、低置信度冷却到期、或超过 24h）
+    pub fn needs_refresh(node: &ProxyNode, force: bool) -> bool {
+        if node.is_info_entry() || node.protocol == ProxyProtocol::DIRECT_PHYSICAL {
+            return false;
+        }
+        if force {
+            return true;
+        }
+        let Some(ref rep) = node.purity else {
+            return true;
+        };
+        // 若当前已获取有效公网出口 IP，且与报告记录的出口 IP 不一致，立即失效重评
+        let cur_ip = node.exit_ip.trim();
+        if Self::is_valid_public_exit_ip(Some(cur_ip)) {
+            match rep.analyzed_exit_ip.as_deref().map(str::trim) {
+                Some(prev) if prev.eq_ignore_ascii_case(cur_ip) => {}
+                _ => return true,
+            }
+        }
+        // 若 AI 实测状态（可达数 / 全挂 / CF 盾）已变更，需要同步更新维度 4 与总分
+        let cur_sig = Self::compute_ai_probe_signature(&node.ai_reachability);
+        if rep.ai_probe_signature.as_deref() != Some(cur_sig.as_str()) {
+            return true;
+        }
+        let elapsed = Local::now().fixed_offset() - rep.checked_at;
+        // 低置信度（外部情报临时受限）缩短为 30 分钟后自动允许补测
+        if rep.confidence.eq_ignore_ascii_case("low") && elapsed.num_minutes() >= 30 {
+            return true;
+        }
+        elapsed.num_hours() >= 24
+    }
+
+    /// 对单个拥有公网 ExitIp 的节点执行多源交叉五维纯净度体检（同出口 IP 自动并发去重）
     pub async fn analyze_node(
         node: &ProxyNode,
         settings: &IsolationSettings,
@@ -227,6 +267,20 @@ impl NodePurityAnalyzer {
         if is_private_or_loopback(ip_addr) {
             return None;
         }
+
+        let ip_key = ip.to_lowercase();
+        let ip_lock = {
+            let mut locks = IP_INFLIGHT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if locks.len() > MAX_INTEL_CACHE_ENTRIES {
+                locks.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            Arc::clone(
+                locks
+                    .entry(ip_key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _ip_guard = ip_lock.lock().await;
 
         let mut signals = PurityRawSignals {
             exit_ip: ip.to_string(),
@@ -248,8 +302,8 @@ impl NodePurityAnalyzer {
             .filter(|s| !s.is_empty());
 
         if let Ok(cache) = IP_INTEL_CACHE.lock() {
-            if let Some((snap, ts)) = cache.get(&ip.to_lowercase()) {
-                if ts.elapsed() < Duration::from_secs(600)
+            if let Some((snap, ts)) = cache.get(&ip_key) {
+                if ts.elapsed() < Duration::from_secs(1800)
                     && (ipqs_key.is_none() || snap.ipqs_fraud_score.is_some())
                     && (ipapi_key.is_none() || snap.data_sources.iter().any(|s| s == "ipapi.is"))
                 {
@@ -288,7 +342,7 @@ impl NodePurityAnalyzer {
 
         // 主源均不可用时仅回退 HTTPS-only ipwho.is
         if !got_primary {
-            fetch_ipwhois_fallback(http, ip, &mut signals).await;
+            got_primary |= fetch_ipwhois_fallback(http, ip, &mut signals).await;
         }
 
         if let (Some(ptr), src) = ptr_res {
@@ -335,15 +389,16 @@ impl NodePurityAnalyzer {
             signals.data_sources.push("RIPEstat".to_string());
         }
 
-        if !signals.data_sources.is_empty() {
+        // 仅在命中主情报源或至少 2 个独立源时写入缓存，避免限流/瞬断的残缺结果被长时间缓存
+        if got_primary || signals.data_sources.len() >= 2 {
             if let Ok(mut cache) = IP_INTEL_CACHE.lock() {
-                prune_cache(&mut cache, Duration::from_secs(900));
+                prune_cache(&mut cache, Duration::from_secs(1800));
                 let mut snap = PurityRawSignals {
                     exit_ip: ip.to_string(),
                     ..PurityRawSignals::default()
                 };
                 copy_intel_fields(&signals, &mut snap);
-                cache.insert(ip.to_lowercase(), (snap, Instant::now()));
+                cache.insert(ip_key, (snap, Instant::now()));
             }
             if let Ok(mut pdb_cache) = PEERING_DB_CACHE.lock() {
                 prune_cache(&mut pdb_cache, Duration::from_secs(86400));
@@ -643,22 +698,23 @@ impl NodePurityAnalyzer {
         });
 
         // 维度 4：AI 平台实测与 Cloudflare 盾牌（15 分）
-        let reachable_count = s
-            .ai_reachability
-            .iter()
-            .filter(|x| {
-                x.to_lowercase().contains("ms") && !x.contains('×') && !x.contains('✕')
-            })
-            .count();
-        let cf_blocked = s.cloudflare_challenged || detect_cf_challenge(&s.ai_reachability);
+        let (reachable_count, failed_ai_count, cf_from_tags) =
+            summarize_ai_reachability(&s.ai_reachability);
+        let cf_blocked = s.cloudflare_challenged || cf_from_tags;
         let (dim4_score, dim4_detail) = if cf_blocked {
             risk_flags.push("命中 CF 拦截盾".to_string());
             recs.push("出口已触发 Cloudflare 拦截或地区封禁，建议更换纯净住宅落地。".to_string());
             (0, "命中 Cloudflare 403 / 1020 拦截盾".to_string())
         } else if reachable_count >= 3 {
             (15, "Claude / ChatGPT / Antigravity 全部直通无盾".to_string())
-        } else if reachable_count >= 1 {
-            (9, format!("部分 AI 平台可达 ({reachable_count}/3)"))
+        } else if reachable_count == 2 {
+            (11, "部分 AI 平台可达 (2/3)".to_string())
+        } else if reachable_count == 1 {
+            (7, "部分 AI 平台可达 (1/3)".to_string())
+        } else if failed_ai_count > 0 {
+            risk_flags.push("AI 平台实测均不可达".to_string());
+            recs.push("该出口虽然能获取公网 IP，但 Claude / ChatGPT / Antigravity 端点均未通，不建议用于主力 AI 席位。".to_string());
+            (1, format!("AI 平台实测不可达 (0/{failed_ai_count})"))
         } else {
             (6, "尚未完成三大 AI 平台实测".to_string())
         };
@@ -800,6 +856,8 @@ impl NodePurityAnalyzer {
             cloudflare_challenged: cf_blocked,
             risk_flags: dedup_preserve_order(&risk_flags),
             recommendations: dedup_preserve_order(&recs),
+            analyzed_exit_ip: (!s.exit_ip.trim().is_empty()).then(|| s.exit_ip.trim().to_string()),
+            ai_probe_signature: Some(Self::compute_ai_probe_signature(&s.ai_reachability)),
             dimensions: dims,
             checked_at: now_override.unwrap_or_else(|| Local::now().fixed_offset()),
         }
@@ -1081,6 +1139,26 @@ fn detect_cf_challenge(reachability: &[String]) -> bool {
         let l = r.to_lowercase();
         l.contains("1020") || r.contains("CF盾") || l.contains("challenge")
     })
+}
+
+fn summarize_ai_reachability(reachability: &[String]) -> (usize, usize, bool) {
+    let mut ok = 0usize;
+    let mut fail = 0usize;
+    let mut cf = false;
+    for raw in reachability {
+        let lower = raw.to_lowercase();
+        if lower.contains("1020") || raw.contains("CF盾") || lower.contains("challenge") {
+            cf = true;
+            fail += 1;
+            continue;
+        }
+        if lower.contains("ms") && !raw.contains('×') && !raw.contains('✕') {
+            ok += 1;
+        } else if raw.contains('×') || raw.contains('✕') || lower.contains("http 4") || lower.contains("http 5") {
+            fail += 1;
+        }
+    }
+    (ok, fail, cf)
 }
 
 fn dedup_preserve_order(items: &[String]) -> Vec<String> {

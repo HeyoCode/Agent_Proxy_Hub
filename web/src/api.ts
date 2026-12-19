@@ -78,6 +78,8 @@ export interface NodePurityReport {
   cloudflareChallenged: boolean;
   riskFlags: string[];
   recommendations: string[];
+  analyzedExitIp?: string | null;
+  aiProbeSignature?: string | null;
   dimensions: NodePurityDimension[];
   checkedAt: string;
 }
@@ -1020,6 +1022,37 @@ export interface StorageCleanupResult {
   stats: StorageStatsDto;
 }
 
+const API_TOKEN_STORAGE_KEY = 'aph_api_token';
+
+/**
+ * 读取当前本地控制面会话令牌：
+ * 1) 优先 Tauri 宿主通过 initialization_script 注入的内存全局变量 window.__APH_API_TOKEN__；
+ * 2) 若通过外部浏览器带 ?aph_token=... 进入，则转存 sessionStorage 并立即从地址栏抹除；
+ * 3) 回退读取 sessionStorage 缓存。
+ */
+export function getApiToken(): string {
+  if (typeof window === 'undefined') return '';
+  const injected = (window as unknown as { __APH_API_TOKEN__?: unknown }).__APH_API_TOKEN__;
+  if (typeof injected === 'string' && injected.trim().length > 0) {
+    return injected.trim();
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const queryToken = params.get('aph_token')?.trim();
+    if (queryToken) {
+      window.sessionStorage.setItem(API_TOKEN_STORAGE_KEY, queryToken);
+      params.delete('aph_token');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState(null, '', nextUrl);
+      return queryToken;
+    }
+    return window.sessionStorage.getItem(API_TOKEN_STORAGE_KEY)?.trim() ?? '';
+  } catch {
+    return '';
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit, timeoutMs = 8000): Promise<T> {
   const ctrl = new AbortController();
   const extSignal = init?.signal;
@@ -1039,6 +1072,8 @@ async function requestJson<T>(url: string, init?: RequestInit, timeoutMs = 8000)
     ctrl.abort();
   }, Math.max(1500, timeoutMs));
 
+  const apiToken = getApiToken();
+
   try {
     const res = await fetch(url, {
       ...init,
@@ -1046,6 +1081,7 @@ async function requestJson<T>(url: string, init?: RequestInit, timeoutMs = 8000)
       headers: {
         'Content-Type': 'application/json',
         'Accept-Language': activeApiLocale,
+        ...(apiToken ? { 'X-APH-Token': apiToken } : {}),
         ...(init?.headers ?? {})
       }
     });
@@ -1088,7 +1124,7 @@ export const api = {
     requestJson<{ analyzed: number; totalCandidates: number; skippedOffline?: number; skippedNoExitIp?: number; nodes: ProxyNode[] }>(
       `/api/nodes/purity-all${force ? '?force=true' : ''}`,
       { method: 'POST' },
-      70000
+      190000
     ),
   addManualNode: (body: {
     protocol: ProxyProtocol;
@@ -1122,7 +1158,12 @@ export const api = {
       22000
     ),
   deleteSubscription: (id: string, removeNodes = false) =>
-    requestJson<{ removed: number }>(`/api/subscriptions/${id}?removeNodes=${removeNodes}`, { method: 'DELETE' }),
+    requestJson<{
+      removed: number;
+      removedNodes?: number;
+      removedInfoEntries?: number;
+      keptBoundNodes?: number;
+    }>(`/api/subscriptions/${id}?removeNodes=${removeNodes}`, { method: 'DELETE' }),
   approveNodeInsecure: (id: string) =>
     requestJson<ProxyNode>(`/api/nodes/${id}/approve-insecure`, { method: 'POST' }),
   previewBatch: (rawText: string, defaultProtocol: ProxyProtocol, defaultGroup: string) =>
@@ -1136,8 +1177,8 @@ export const api = {
       body: JSON.stringify({ rawText, defaultProtocol, defaultGroup })
     }),
   deleteNode: (id: string) => requestJson<{ removed: number }>(`/api/nodes/${id}`, { method: 'DELETE' }),
-  verifyNode: (id: string, signal?: AbortSignal) => requestJson<ProxyNode>(`/api/nodes/${id}/verify`, { method: 'POST', signal }, 9500),
-  verifyAllNodes: (signal?: AbortSignal) => requestJson<ProxyNode[]>('/api/nodes/verify-all', { method: 'POST', signal }, 25000),
+  verifyNode: (id: string, signal?: AbortSignal) => requestJson<ProxyNode>(`/api/nodes/${id}/verify`, { method: 'POST', signal }, 12000),
+  verifyAllNodes: (signal?: AbortSignal) => requestJson<ProxyNode[]>('/api/nodes/verify-all', { method: 'POST', signal }, 190000),
   updateSeat: (id: string, body: {
     enabled?: boolean;
     boundNodeId?: string;
@@ -1253,6 +1294,8 @@ export const api = {
       ok: boolean;
       switchedEmail: string;
       nodeName: string;
+      failoverFrom?: string | null;
+      warning?: string | null;
       writtenTargets: string[];
       launched: boolean;
       message: string;
@@ -1460,12 +1503,15 @@ export const api = {
       launchTerminal?: boolean;
       isolatedHome?: boolean;
       closeRunningApp?: boolean;
+      forceSwitch?: boolean;
     }
   ) =>
     requestJson<{
       ok: boolean;
       switchedEmail: string;
       nodeName: string;
+      failoverFrom?: string | null;
+      warning?: string | null;
       writtenTargets: string[];
       launched: boolean;
       message: string;
@@ -1620,7 +1666,9 @@ export function connectOverviewStream(
     if (closedByCaller) return;
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws/events`);
+      const apiToken = getApiToken();
+      const wsQuery = apiToken ? `?token=${encodeURIComponent(apiToken)}` : '';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/events${wsQuery}`);
       ws.onopen = () => onStatusChange?.(true);
       ws.onmessage = ev => {
         try {

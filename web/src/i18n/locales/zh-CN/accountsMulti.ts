@@ -84,6 +84,7 @@ export const accountsMultiZhCN = {
   },
   node: {
     followSeatDefault: '跟随 {name} 席位默认',
+    followSeatDefaultWithNode: '跟随 {name} 默认（{node} · {status}）',
     purityScoreSuffix: ' · {grade}{score}分',
     directExit: '物理网卡直出',
     directExitMasked: '物理出口 (已脱敏)',
@@ -170,6 +171,7 @@ export const accountsMultiZhCN = {
   },
   banner: {
     switchedTitle: '已切换 {name} 至 {email}（出口：{node}）',
+    switchFailedTitle: '切换 {name} 至 {email} 未完成（已保护当前状态）',
   },
   empty: {
     title: '{name} 账号池为空',

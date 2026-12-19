@@ -14,6 +14,8 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, USER_AGENT};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::net::IpAddr;
+use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
 use url::Url;
@@ -25,6 +27,8 @@ const FORMAT_V2: &str = "agent-proxy-hub-webdav-v2";
 const DEFAULT_KDF_ITERATIONS: u32 = 100_000;
 const MIN_KDF_ITERATIONS: u32 = 100_000;
 const MAX_KDF_ITERATIONS: u32 = 1_000_000;
+const MIN_ENCRYPT_PASSPHRASE_CHARS: usize = 12;
+const MAX_WEBDAV_BACKUP_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum WebDavError {
@@ -78,10 +82,11 @@ impl WebDavSyncService {
         doc: &HubStateDocument,
         passphrase: &str,
     ) -> Result<String, WebDavError> {
-        if passphrase.trim().is_empty() || passphrase.chars().count() < 4 {
-            return Err(WebDavError::InvalidInput(
-                "同步加密口令长度至少 4 位，用于保护节点密码与订阅地址。".to_string(),
-            ));
+        if passphrase.trim().is_empty() || passphrase.chars().count() < MIN_ENCRYPT_PASSPHRASE_CHARS
+        {
+            return Err(WebDavError::InvalidInput(format!(
+                "同步加密口令长度至少 {MIN_ENCRYPT_PASSPHRASE_CHARS} 位，用于保护节点密码、订阅地址与账号凭据。"
+            )));
         }
 
         let mut sanitized_pref = doc.preferences.to_redacted_copy();
@@ -582,7 +587,7 @@ impl WebDavSyncService {
             };
         }
 
-        let raw = match resp.text().await {
+        let raw = match read_response_text_limited(resp, MAX_WEBDAV_BACKUP_BYTES).await {
             Ok(t) => t,
             Err(e) => {
                 return WebDavPullResult {
@@ -611,6 +616,135 @@ impl WebDavSyncService {
             },
         }
     }
+
+    /// 校验 WebDAV 服务端 URL（公网强制 HTTPS，仅局域网私有/环回地址允许明文 HTTP）
+    pub fn validate_webdav_url(raw: &str) -> Result<String, WebDavError> {
+        normalize_base_url(raw)
+    }
+
+    /// 净化从远端 WebDAV 拉取的状态文档，强制剥离宿主机任意命令与外部二进制路径字段（防供应链/远端 RCE）：
+    /// - 保留本机 `isolation.custom_sing_box_path`；
+    /// - 保留本机各席位的 `custom_executable_path`、`launch_command_win`、`launch_command_mac`；
+    /// - 限制多开实例 `profile_dir` 落在 `profiles_root` 内，且保留本机同 ID 实例的 `working_directory` 与 `extra_args`（新实例置空）；
+    /// - 保留本机 `quota_settings.seat_rules[*].external_command`（远端新增规则一律剥离 `external_command`）。
+    pub fn sanitize_restored_document_for_local(
+        local: &HubStateDocument,
+        mut restored: HubStateDocument,
+        profiles_root: &Path,
+    ) -> HubStateDocument {
+        restored.isolation.custom_sing_box_path = local.isolation.custom_sing_box_path.clone();
+
+        for seat in &mut restored.seats {
+            if let Some(local_seat) = local
+                .seats
+                .iter()
+                .find(|s| s.id.eq_ignore_ascii_case(&seat.id))
+            {
+                seat.custom_executable_path = local_seat.custom_executable_path.clone();
+                seat.launch_command_win = local_seat.launch_command_win.clone();
+                seat.launch_command_mac = local_seat.launch_command_mac.clone();
+            } else {
+                seat.custom_executable_path = None;
+                seat.launch_command_win = None;
+                seat.launch_command_mac = None;
+            }
+        }
+
+        for inst in &mut restored.instances {
+            let safe_id: String = inst
+                .id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let fallback_profile = profiles_root
+                .join(if safe_id.is_empty() { "inst" } else { &safe_id })
+                .to_string_lossy()
+                .to_string();
+            let incoming_profile = Path::new(inst.profile_dir.trim());
+            let has_parent_traversal = incoming_profile
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+            if inst.profile_dir.trim().is_empty()
+                || has_parent_traversal
+                || !incoming_profile.starts_with(profiles_root)
+            {
+                inst.profile_dir = fallback_profile;
+            }
+
+            if let Some(local_inst) = local.instances.iter().find(|i| i.id == inst.id) {
+                inst.working_directory = local_inst.working_directory.clone();
+                inst.extra_args = local_inst.extra_args.clone();
+            } else {
+                inst.working_directory = None;
+                inst.extra_args = None;
+            }
+        }
+
+        for (seat_id, rule) in &mut restored.quota_settings.seat_rules {
+            rule.external_command = local
+                .quota_settings
+                .get_seat_rule(seat_id)
+                .and_then(|r| r.external_command.clone());
+        }
+
+        restored
+    }
+}
+
+fn is_loopback_or_private_lan_host(host: &str) -> bool {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".local")
+        || clean.ends_with(".lan")
+    {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
+            }
+        };
+    }
+    false
+}
+
+async fn read_response_text_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, WebDavError> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(WebDavError::InvalidData(format!(
+                "WebDAV 备份体积超出 {} MB 安全上限",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| WebDavError::Http(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(WebDavError::InvalidData(format!(
+                "WebDAV 备份体积超出 {} MB 安全上限，已中止下载",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| WebDavError::InvalidData(format!("WebDAV 备份不是有效 UTF-8: {e}")))
 }
 
 fn normalize_base_url(raw: &str) -> Result<String, WebDavError> {
@@ -621,6 +755,14 @@ fn normalize_base_url(raw: &str) -> Result<String, WebDavError> {
         return Err(WebDavError::InvalidInput(
             "WebDAV 地址必须是合法的 http:// 或 https:// URL。".to_string(),
         ));
+    }
+    if parsed.scheme() == "http" {
+        let host = parsed.host_str().unwrap_or("");
+        if !is_loopback_or_private_lan_host(host) {
+            return Err(WebDavError::InvalidInput(
+                "公网 WebDAV 地址必须使用 https:// 加密传输以防 Basic 账号密码明文泄露（仅局域网 NAS 或本机环回允许 http://）。".to_string(),
+            ));
+        }
     }
     let mut s = parsed.to_string();
     if !s.ends_with('/') {

@@ -2,7 +2,8 @@
 //! 复用本地守护 REST API 完成状态查询、线路绑定、接管、纯净度体检、换号归零、更新与维护。
 //! 强制 `no_proxy()` 绕过任何外部系统代理，避免访问 `127.0.0.1` 时误撞 Clash/本地代理。
 
-use aph_core::ProjectMetadata;
+use aph_core::{default_hub_home_dir, ProjectMetadata};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::ExitCode;
@@ -12,7 +13,7 @@ fn help_text() -> String {
     format!(
         "Agent Proxy Hub CLI (aph) v{} — 本地网关自动化与脚本控制工具\n\
 用法:\n  \
-  aph status [--json] [--port 17880]\n  \
+  aph status [--json] [--port 17880] [--token <token>]\n  \
   aph seats [--json]\n  \
   aph nodes [--json]\n  \
   aph verify [<nodeId>|--all] [--json]\n  \
@@ -25,6 +26,23 @@ fn help_text() -> String {
   aph cleanup [--json]",
         ProjectMetadata::VERSION
     )
+}
+
+fn resolve_cli_api_token(explicit: Option<&str>) -> Option<String> {
+    if let Some(t) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(t.to_string());
+    }
+    if let Ok(env_tok) = std::env::var("APH_API_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let token_file = default_hub_home_dir().join("runtime").join("api.token");
+    std::fs::read_to_string(token_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn format_json(raw: &str) -> String {
@@ -49,6 +67,7 @@ async fn run_cli<W1: Write, W2: Write>(args: &[String], stdout: &mut W1, stderr:
     let mut json_mode = false;
     let mut port: u16 = 17880;
     let mut custom_url: Option<String> = None;
+    let mut explicit_token: Option<String> = None;
     let mut fallback_id: Option<String> = None;
     let mut relay_id: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
@@ -66,6 +85,10 @@ async fn run_cli<W1: Write, W2: Write>(args: &[String], stdout: &mut W1, stderr:
             "--url" if i + 1 < args.len() => {
                 i += 1;
                 custom_url = Some(args[i].clone());
+            }
+            "--token" if i + 1 < args.len() => {
+                i += 1;
+                explicit_token = Some(args[i].clone());
             }
             "--fallback" if i + 1 < args.len() => {
                 i += 1;
@@ -97,14 +120,21 @@ async fn run_cli<W1: Write, W2: Write>(args: &[String], stdout: &mut W1, stderr:
         .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
 
     let cmd = pos[0].to_ascii_lowercase();
-    // 批量验真与纯净度体检最长可达 65s，CLI 放宽至 90s 防止误判超时
+    // 批量验真与纯净度体检服务端动态超时预算最高 180s，CLI 放宽至 195s 对齐防止提前截断
     let timeout_secs = if cmd == "verify" || cmd == "purity" {
-        90
+        195
     } else {
         20
     };
+    let mut default_headers = HeaderMap::new();
+    if let Some(tok) = resolve_cli_api_token(explicit_token.as_deref()) {
+        if let Ok(val) = HeaderValue::from_str(&tok) {
+            default_headers.insert(HeaderName::from_static("x-aph-token"), val);
+        }
+    }
     let client = match reqwest::Client::builder()
         .no_proxy()
+        .default_headers(default_headers)
         .timeout(Duration::from_secs(timeout_secs))
         .build()
     {

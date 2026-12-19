@@ -13,6 +13,17 @@ import { PlusIcon, RefreshSpinIcon, UploadBatchIcon } from '../components/Icons'
 import { SegmentedTabs } from '../components/SegmentedTabs';
 import { useI18n } from '../i18n';
 import { maskEndpoint, maskGeneric, maskIp } from '../privacy';
+import {
+  NodeSortDirection,
+  NodeSortField,
+  NodeSortState,
+  isDirectPhysicalNode,
+  isPurityFreshForNode,
+  loadSavedNodeSort,
+  saveNodeSort,
+  sortProxyNodes,
+  toggleColumnSort,
+} from '../utils/nodeSort';
 
 interface Props {
   nodes: ProxyNode[];
@@ -56,6 +67,7 @@ export const NodesView: React.FC<Props> = ({
   const {
     t,
     tp,
+    locale,
     formatDate,
     formatTime,
     translateNodeName,
@@ -99,6 +111,7 @@ export const NodesView: React.FC<Props> = ({
   const prevDefaultSampleTextRef = useRef(defaultSampleText);
 
   const [filter, setFilter] = useState<'all' | 'NATIVE' | 'SIDECAR'>('all');
+  const [sortState, setSortState] = useState<NodeSortState>(() => loadSavedNodeSort());
   const [showInfoEntries, setShowInfoEntries] = useState(false);
   const [testingAll, setTestingAll] = useState(false);
   const [verifyingIds, setVerifyingIds] = useState<Record<string, boolean>>({});
@@ -120,6 +133,9 @@ export const NodesView: React.FC<Props> = ({
   }, []);
   const [purityCheckingId, setPurityCheckingId] = useState<string | null>(null);
   const [purityModalNode, setPurityModalNode] = useState<ProxyNode | null>(null);
+  const [deleteSubTarget, setDeleteSubTarget] = useState<SubscriptionSourceDto | null>(null);
+  const [deleteSubWithNodes, setDeleteSubWithNodes] = useState(true);
+  const [deletingSub, setDeletingSub] = useState(false);
 
   // 手动添加表单（L1 + L2 全协议）
   const [mProto, setMProto] = useState<ProxyProtocol>('SOCKS5');
@@ -241,14 +257,96 @@ export const NodesView: React.FC<Props> = ({
   }, [showBatch, batchText, batchProto, batchGroup]);
 
   const infoEntriesCount = nodes.filter(n => n.isInfoEntry).length;
-  const visibleNodes = showInfoEntries ? nodes : nodes.filter(n => !n.isInfoEntry);
+  const visibleNodes = useMemo(
+    () => (showInfoEntries ? nodes : nodes.filter(n => !n.isInfoEntry)),
+    [nodes, showInfoEntries]
+  );
 
-  const filtered = visibleNodes.filter(n => {
-    const isL2 = n.requiresSidecarEngine || ['VLESS', 'HYSTERIA2', 'TUIC', 'WIREGUARD'].includes(n.protocol);
-    if (filter === 'NATIVE') return !isL2;
-    if (filter === 'SIDECAR') return isL2;
-    return true;
-  });
+  const filtered = useMemo(
+    () =>
+      visibleNodes.filter(n => {
+        const isL2 = n.requiresSidecarEngine || ['VLESS', 'HYSTERIA2', 'TUIC', 'WIREGUARD'].includes(n.protocol);
+        if (filter === 'NATIVE') return !isL2;
+        if (filter === 'SIDECAR') return isL2;
+        return true;
+      }),
+    [visibleNodes, filter]
+  );
+
+  const sortedNodes = useMemo(
+    () => sortProxyNodes(filtered, sortState, { translateName: translateNodeName, locale }),
+    [filtered, sortState, translateNodeName, locale]
+  );
+
+  function updateSortState(next: NodeSortState) {
+    setSortState(next);
+    saveNodeSort(next);
+  }
+
+  function handleColumnSort(col: Exclude<NodeSortField, 'recommended' | 'default'>) {
+    updateSortState(toggleColumnSort(sortState, col));
+  }
+
+  const sortSelectValue = `${sortState.field}:${sortState.direction}`;
+  const sortSelectOptions = useMemo(() => {
+    const base = [
+      { value: 'recommended:desc', label: t('nodes.sort.recommended'), sublabel: t('nodes.sort.recommendedSub') },
+      { value: 'latency:asc', label: t('nodes.sort.latencyAsc') },
+      { value: 'purity:desc', label: t('nodes.sort.purityDesc') },
+      { value: 'ai:desc', label: t('nodes.sort.aiDesc') },
+      { value: 'name:asc', label: t('nodes.sort.nameAsc') },
+      { value: 'protocol:asc', label: t('nodes.sort.protocolAsc') },
+      { value: 'default:desc', label: t('nodes.sort.defaultOrder'), sublabel: t('nodes.sort.defaultOrderSub') },
+    ];
+    if (!base.some(opt => opt.value === sortSelectValue)) {
+      const reverseLabels: Record<string, string> = {
+        'latency:desc': t('nodes.sort.latencyDesc'),
+        'purity:asc': t('nodes.sort.purityAsc'),
+        'ai:asc': t('nodes.sort.aiAsc'),
+        'name:desc': t('nodes.sort.nameDesc'),
+        'protocol:desc': t('nodes.sort.protocolDesc'),
+      };
+      const extraLabel = reverseLabels[sortSelectValue];
+      if (extraLabel) {
+        base.splice(1, 0, { value: sortSelectValue, label: extraLabel });
+      }
+    }
+    return base;
+  }, [sortSelectValue, t]);
+
+  function handleSelectSort(val: string) {
+    const [fieldRaw, dirRaw] = val.split(':');
+    const field = fieldRaw as NodeSortField;
+    const direction: NodeSortDirection = dirRaw === 'asc' ? 'asc' : 'desc';
+    updateSortState({ field, direction });
+  }
+
+  function renderSortableTh(
+    col: Exclude<NodeSortField, 'recommended' | 'default'>,
+    label: string,
+    opts?: { alignRight?: boolean; title?: string }
+  ) {
+    const isActive = sortState.field === col;
+    const ariaSort: 'ascending' | 'descending' | 'none' = isActive
+      ? (sortState.direction === 'asc' ? 'ascending' : 'descending')
+      : 'none';
+    return (
+      <th className={opts?.alignRight ? 'num-r' : undefined} aria-sort={ariaSort}>
+        <button
+          type="button"
+          className={`th-sort-btn ${isActive ? 'is-active' : ''} ${opts?.alignRight ? 'th-sort-btn--right' : ''}`}
+          title={opts?.title ?? t('nodes.sort.clickToSort', { column: label })}
+          onClick={() => handleColumnSort(col)}
+        >
+          <span>{label}</span>
+          <span className="th-sort-arrows" aria-hidden="true">
+            <span className={`th-sort-arrow th-sort-arrow--up ${isActive && sortState.direction === 'asc' ? 'is-on' : ''}`} />
+            <span className={`th-sort-arrow th-sort-arrow--down ${isActive && sortState.direction === 'desc' ? 'is-on' : ''}`} />
+          </span>
+        </button>
+      </th>
+    );
+  }
 
   async function handleQuickParseUri() {
     const trimmed = mQuickUri.trim();
@@ -388,10 +486,37 @@ export const NodesView: React.FC<Props> = ({
     }
   }
 
-  async function handleDeleteBackendSub(sub: SubscriptionSourceDto) {
-    await api.deleteSubscription(sub.id, false);
-    await onReload();
-    onToast(t('nodes.toast.subRemoved', { name: translateNodeName(sub.name) }));
+  function openDeleteSubModal(sub: SubscriptionSourceDto) {
+    setDeleteSubTarget(sub);
+    setDeleteSubWithNodes(true);
+  }
+
+  async function handleConfirmDeleteSub() {
+    if (!deleteSubTarget || deletingSub) return;
+    const sub = deleteSubTarget;
+    const removeNodes = deleteSubWithNodes;
+    setDeletingSub(true);
+    try {
+      const res = await api.deleteSubscription(sub.id, removeNodes);
+      setDeleteSubTarget(null);
+      await onReload();
+      const name = translateNodeName(sub.name);
+      if (!removeNodes) {
+        onToast(t('nodes.toast.subRemoved', { name }));
+      } else {
+        const removedCount = res.removedNodes ?? 0;
+        const keptCount = res.keptBoundNodes ?? 0;
+        if (keptCount > 0) {
+          onToast(t('nodes.toast.subRemovedWithNodesAndKept', { name, removed: removedCount, kept: keptCount }));
+        } else {
+          onToast(t('nodes.toast.subRemovedWithNodes', { name, removed: removedCount }));
+        }
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? translateBackend(err.message) : t('nodes.toast.subRemoveFailed'));
+    } finally {
+      setDeletingSub(false);
+    }
   }
 
   async function handleApproveInsecure(node: ProxyNode) {
@@ -622,23 +747,40 @@ export const NodesView: React.FC<Props> = ({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <div className="surface-card">
         <div style={{ padding: '14px 18px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-          <SegmentedTabs<'all' | 'NATIVE' | 'SIDECAR'>
-            value={filter}
-            onChange={setFilter}
-            items={[
-              { value: 'all', label: t('nodes.filter.all'), count: visibleNodes.length },
-              {
-                value: 'NATIVE',
-                label: t('nodes.filter.native'),
-                count: visibleNodes.filter(n => !(n.requiresSidecarEngine || ['VLESS', 'HYSTERIA2', 'TUIC', 'WIREGUARD'].includes(n.protocol))).length
-              },
-              {
-                value: 'SIDECAR',
-                label: t('nodes.filter.sidecar'),
-                count: visibleNodes.filter(n => n.requiresSidecarEngine || ['VLESS', 'HYSTERIA2', 'TUIC', 'WIREGUARD'].includes(n.protocol)).length
+          <div className="nodes-toolbar-left">
+            <SegmentedTabs<'all' | 'NATIVE' | 'SIDECAR'>
+              value={filter}
+              onChange={setFilter}
+              items={[
+                { value: 'all', label: t('nodes.filter.all'), count: visibleNodes.length },
+                {
+                  value: 'NATIVE',
+                  label: t('nodes.filter.native'),
+                  count: visibleNodes.filter(n => !(n.requiresSidecarEngine || ['VLESS', 'HYSTERIA2', 'TUIC', 'WIREGUARD'].includes(n.protocol))).length
+                },
+                {
+                  value: 'SIDECAR',
+                  label: t('nodes.filter.sidecar'),
+                  count: visibleNodes.filter(n => n.requiresSidecarEngine || ['VLESS', 'HYSTERIA2', 'TUIC', 'WIREGUARD'].includes(n.protocol)).length
+                }
+              ]}
+            />
+            <CustomSelect
+              variant="light"
+              size="sm"
+              className="nodes-sort-select"
+              minMenuWidth={228}
+              value={sortSelectValue}
+              options={sortSelectOptions}
+              onChange={handleSelectSort}
+              ariaLabel={t('nodes.sort.ariaLabel')}
+              prefixIcon={
+                <svg width={12} height={12} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M5.5 3.5v9m0-9L3 6m2.5-2.5L8 6M10.5 12.5v-9m0 9L8 10m2.5 2.5L13 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
               }
-            ]}
-          />
+            />
+          </div>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             {onToggleAutoHealthCheck && (
@@ -836,7 +978,7 @@ export const NodesView: React.FC<Props> = ({
                             style={{ border: 'none', background: 'transparent', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 12, padding: '0 4px' }}
                             title={t('nodes.subStrip.removeSubTitle')}
                             aria-label={t('nodes.subStrip.removeSubTitle')}
-                            onClick={() => handleDeleteBackendSub(subObj)}
+                            onClick={() => openDeleteSubModal(subObj)}
                           >
                             ✕
                           </button>
@@ -865,19 +1007,23 @@ export const NodesView: React.FC<Props> = ({
           <table className="clean-table clean-table--nodes">
             <thead>
               <tr>
-                <th>{t('nodes.table.colNameGroup')}</th>
-                <th>{t('nodes.table.colProtocol')}</th>
+                {renderSortableTh('name', t('nodes.table.colNameGroup'))}
+                {renderSortableTh('protocol', t('nodes.table.colProtocol'))}
                 <th>{t('nodes.table.colEndpoint')}</th>
-                <th>{t('nodes.table.colExit')}</th>
-                <th>{t('nodes.table.colReachability')}</th>
-                <th className="num-r">{t('nodes.table.colLatency')}</th>
+                {renderSortableTh('purity', t('nodes.table.colExit'), {
+                  title: `${t('nodes.sort.colPurityHint')} · ${t('nodes.sort.clickToSort', { column: t('nodes.table.colExit') })}`
+                })}
+                {renderSortableTh('ai', t('nodes.table.colReachability'))}
+                {renderSortableTh('latency', t('nodes.table.colLatency'), { alignRight: true })}
                 <th className="num-r sticky-col-right">{t('nodes.table.colActions')}</th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map(n => {
+              {sortedNodes.map(n => {
                 const displayName = translateNodeName(n.name);
                 const displayGroup = translateNodeName(n.group);
+                const isDirectPin = sortState.field !== 'default' && isDirectPhysicalNode(n);
+                const purityFresh = isPurityFreshForNode(n);
                 const compactProto = n.protocol === 'DIRECT_PHYSICAL'
                   ? t('nodes.table.directPhysicalShort')
                   : (n.protocol === 'SHADOWSOCKS'
@@ -911,6 +1057,9 @@ export const NodesView: React.FC<Props> = ({
                         <span className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 'clamp(148px, 14vw, 300px)' }} title={displayGroup}>
                           {displayGroup}
                         </span>
+                        {isDirectPin && (
+                          <span className="pill-tag pill-tag--xs tag-indigo">{t('nodes.sort.pinnedDirectBadge')}</span>
+                        )}
                         {n.allowInsecure && !n.insecureApproved && (
                           <span className="pill-tag pill-tag--xs tag-amber">{t('nodes.table.pendingCert')}</span>
                         )}
@@ -946,12 +1095,15 @@ export const NodesView: React.FC<Props> = ({
                           n.purity ? (
                             <button
                               type="button"
-                              className={`purity-pill-btn tone-${n.purity.tone} num`}
-                              title={t('nodes.table.purityPillTitle', {
-                                score: n.purity.score,
-                                grade: n.purity.grade,
-                                label: purityLabel
-                              })}
+                              className={`purity-pill-btn tone-${n.purity.tone} num ${!purityFresh ? 'is-stale' : ''}`}
+                              title={t(
+                                purityFresh ? 'nodes.table.purityPillTitle' : 'nodes.sort.stalePurityTitle',
+                                {
+                                  score: n.purity.score,
+                                  grade: n.purity.grade,
+                                  label: purityLabel
+                                }
+                              )}
                               onClick={() => setPurityModalNode(n)}
                             >
                               {n.purity.grade} {n.purity.score}
@@ -1037,6 +1189,90 @@ export const NodesView: React.FC<Props> = ({
           </table>
         </div>
       </div>
+
+      {/* 移除订阅源确认弹窗（支持一键联动批量删除订阅节点） */}
+      {deleteSubTarget && (() => {
+        const linkedCount = nodes.filter(
+          n => n.sourceSubscriptionId === deleteSubTarget.id && !n.isInfoEntry
+        ).length;
+        const displayCount = linkedCount > 0 ? linkedCount : deleteSubTarget.nodeCount;
+        const subTitle = translateNodeName(deleteSubTarget.name);
+        return (
+          <div className="modal-backdrop" onClick={() => { if (!deletingSub) setDeleteSubTarget(null); }}>
+            <div className="modal-surface" style={{ maxWidth: 440, width: '92vw' }} onClick={e => e.stopPropagation()}>
+              <div style={{ padding: '16px 20px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <div className="card-title-sm cell-ellipsis" title={subTitle}>
+                  {t('nodes.subStrip.deleteModalTitle', { name: subTitle })}
+                </div>
+                <button
+                  type="button"
+                  className="btn-pill btn-soft btn-sm"
+                  disabled={deletingSub}
+                  onClick={() => setDeleteSubTarget(null)}
+                >
+                  {t('common.actions.close')}
+                </button>
+              </div>
+              <div className="soft-divider" />
+              <div style={{ padding: '14px 20px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                  {t('nodes.subStrip.deleteModalSummary', { count: displayCount })}
+                </div>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 9,
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    background: 'var(--bg-subtle)',
+                    border: deleteSubWithNodes ? '1px solid rgba(239, 68, 68, 0.32)' : '1px solid var(--divider)',
+                    cursor: deletingSub ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={deleteSubWithNodes}
+                    disabled={deletingSub}
+                    onChange={e => setDeleteSubWithNodes(e.target.checked)}
+                    style={{ marginTop: 2, accentColor: 'var(--accent-coral-text)', cursor: 'pointer' }}
+                  />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {t('nodes.subStrip.deleteWithNodesLabel', { count: displayCount })}
+                    </span>
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                      {t('nodes.subStrip.deleteWithNodesHint')}
+                    </span>
+                  </div>
+                </label>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn-pill btn-soft btn-sm"
+                    disabled={deletingSub}
+                    onClick={() => setDeleteSubTarget(null)}
+                  >
+                    {t('common.actions.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn-pill btn-sm ${deleteSubWithNodes ? 'btn-coral' : 'btn-indigo'}`}
+                    disabled={deletingSub}
+                    onClick={() => void handleConfirmDeleteSub()}
+                  >
+                    {deletingSub
+                      ? t('nodes.subStrip.deletingBtn')
+                      : (deleteSubWithNodes
+                        ? t('nodes.subStrip.deleteConfirmWithNodes')
+                        : t('nodes.subStrip.deleteConfirmOnlySub'))}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 线路五维纯净度与风控体检弹窗 */}
       {purityModalNode && (() => {

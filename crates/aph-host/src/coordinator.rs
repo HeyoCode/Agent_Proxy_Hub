@@ -39,6 +39,8 @@ pub struct HubHostOptions {
     pub custom_wwwroot: Option<PathBuf>,
     pub verify_port: Option<u16>,
     pub override_bind_port: Option<u16>,
+    #[doc(hidden)]
+    pub allow_loopback_subscription: bool,
 }
 
 struct WsOverviewCache {
@@ -73,6 +75,8 @@ pub struct OAuthSessionRecord {
 /// 跨平台核心运行时控制器
 pub struct HubCoordinator {
     pub is_verify_only: bool,
+    pub api_token: String,
+    pub allow_loopback_subscription: bool,
     pub custom_user_home: Option<PathBuf>,
     pub store: Arc<HubStateStore>,
     pub doc: Mutex<HubStateDocument>,
@@ -95,6 +99,7 @@ pub struct HubCoordinator {
     pub manual_verify_running: AtomicI32,
     pub sub_refresh_gate: Semaphore,
     pub switch_lock: tokio::sync::Mutex<()>,
+    pub webdav_lock: tokio::sync::Mutex<()>,
     account_refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub oauth_sessions: Mutex<HashMap<String, OAuthSessionRecord>>,
     pub oauth_endpoint_override: Mutex<Option<(String, String)>>,
@@ -107,10 +112,28 @@ pub struct HubCoordinator {
 
 impl HubCoordinator {
     pub fn new(opts: &HubHostOptions) -> Result<Arc<Self>, String> {
+        if let Some(ref custom_dir) = opts.custom_hub_dir {
+            HubEventLogger::default_logger().redirect_log_dir(custom_dir.join("logs"));
+        }
         let store = Arc::new(
             HubStateStore::new(opts.custom_hub_dir.as_deref())
                 .map_err(|e| format!("初始化状态存储失败: {e}"))?,
         );
+        let api_token = aph_core::generate_random_hex_token(32);
+        let runtime_dir = store.hub_dir().join("runtime");
+        let token_path = runtime_dir.join("api.token");
+        let token_tmp = runtime_dir.join(format!(
+            "api.token.{}.tmp",
+            aph_core::new_short_hex(6)
+        ));
+        if let Err(err) =
+            aph_core::write_private_bytes_atomic(&token_tmp, &token_path, api_token.as_bytes())
+        {
+            HubEventLogger::default_logger().warn(
+                "SECURITY",
+                format!("写入会话令牌文件 runtime/api.token 失败（内存令牌仍生效）：{err}"),
+            );
+        }
         let mut doc = store
             .load_or_create_default()
             .map_err(|e| format!("加载状态文档失败: {e}"))?;
@@ -185,6 +208,8 @@ impl HubCoordinator {
 
         let coord = Arc::new(Self {
             is_verify_only,
+            api_token,
+            allow_loopback_subscription: opts.allow_loopback_subscription,
             custom_user_home: opts.custom_user_home.clone(),
             store,
             doc: Mutex::new(doc),
@@ -207,6 +232,7 @@ impl HubCoordinator {
             manual_verify_running: AtomicI32::new(0),
             sub_refresh_gate: Semaphore::new(1),
             switch_lock: tokio::sync::Mutex::new(()),
+            webdav_lock: tokio::sync::Mutex::new(()),
             account_refresh_locks: Mutex::new(HashMap::new()),
             oauth_sessions: Mutex::new(HashMap::new()),
             oauth_endpoint_override: Mutex::new(None),
@@ -404,7 +430,14 @@ impl HubCoordinator {
                                 if ct.is_cancelled() {
                                     break;
                                 }
-                                let _ = coord.refresh_subscription_by_id(&sid).await;
+                                if let Ok((_, diff)) = coord.refresh_subscription_by_id(&sid).await {
+                                    if !diff.changed_node_ids.is_empty() {
+                                        coord.spawn_auto_verify_and_score(
+                                            diff.changed_node_ids,
+                                            "订阅自动同步",
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -511,6 +544,7 @@ impl HubCoordinator {
                                 )
                                 .await;
                             if summary.checked_count > 0 {
+                                let mut purity_refresh_ids = Vec::new();
                                 {
                                     let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
                                     for un in updated {
@@ -526,6 +560,14 @@ impl HubCoordinator {
                                             existing.isp_summary = un.isp_summary;
                                             existing.ai_reachability = un.ai_reachability;
                                             existing.last_checked_at = un.last_checked_at;
+                                            if existing.status == "online"
+                                                && NodePurityAnalyzer::is_valid_public_exit_ip(
+                                                    Some(&existing.exit_ip),
+                                                )
+                                                && NodePurityAnalyzer::needs_refresh(existing, false)
+                                            {
+                                                purity_refresh_ids.push(existing.id.clone());
+                                            }
                                         }
                                     }
                                     let _ = coord.store.save(&d);
@@ -540,6 +582,12 @@ impl HubCoordinator {
                                         summary.offline_count
                                     ),
                                 );
+                                if !purity_refresh_ids.is_empty() {
+                                    coord.spawn_background_purity_refresh(
+                                        purity_refresh_ids,
+                                        "自动巡检",
+                                    );
+                                }
                             }
                         }
                     }
@@ -1060,9 +1108,10 @@ impl HubCoordinator {
             .await
             .map_err(|_| (Some(sub_snap.clone()), "订阅刷新信号量已关闭".to_string()))?;
 
-        match ProxyNodeImporter::fetch_subscription_with_meta(
+        match ProxyNodeImporter::fetch_subscription_with_meta_checked(
             &sub_snap.url,
             sub_snap.proxy_url.as_deref(),
+            self.allow_loopback_subscription,
         )
         .await
         {
@@ -1121,6 +1170,242 @@ impl HubCoordinator {
                 Err((updated_sub, err))
             }
         }
+    }
+
+    /// 异步流水线：对新增/配置变更节点自动执行「直连验真 → 在线节点纯净度评分」，逐批增量写回并推送前端刷新
+    pub fn spawn_auto_verify_and_score(
+        self: &Arc<Self>,
+        node_ids: Vec<String>,
+        reason: &'static str,
+    ) {
+        if self.is_verify_only || node_ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<String> = node_ids.into_iter().collect();
+        let coord = Arc::clone(self);
+        let ct = self.shutdown_token.clone();
+        tokio::spawn(async move {
+            let (targets, iso, locked_nic_name) = {
+                let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                let list: Vec<_> = d
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        id_set.contains(&n.id)
+                            && n.enabled
+                            && n.protocol != ProxyProtocol::DIRECT_PHYSICAL
+                            && !n.is_info_entry()
+                            && (!n.allow_insecure || n.insecure_approved)
+                    })
+                    .cloned()
+                    .collect();
+                (
+                    list,
+                    d.isolation.clone(),
+                    coord.nic_manager.get_locked_adapter().map(|a| a.name),
+                )
+            };
+            if targets.is_empty() {
+                return;
+            }
+
+            let l2_targets: Vec<_> = targets
+                .iter()
+                .filter(|n| n.requires_sidecar_engine())
+                .cloned()
+                .collect();
+            let l2_ids: Vec<String> = l2_targets.iter().map(|n| n.id.clone()).collect();
+            let mut sidecar_prepared = false;
+            if !l2_targets.is_empty() && coord.sidecar.get_status().installed {
+                let sidecar = Arc::clone(&coord.sidecar);
+                let l2_clone = l2_targets.clone();
+                let nic_clone = locked_nic_name.clone();
+                let iso_clone = iso.clone();
+                sidecar_prepared = tokio::task::spawn_blocking(move || {
+                    sidecar
+                        .ensure_ephemeral_nodes_ready(
+                            &l2_clone,
+                            nic_clone.as_deref(),
+                            &iso_clone,
+                            None,
+                        )
+                        .is_ok()
+                })
+                .await
+                .unwrap_or(false);
+            }
+
+            let gate = Arc::new(Semaphore::new(6));
+            let mut set = tokio::task::JoinSet::new();
+            for mut n in targets.clone() {
+                let checker = Arc::clone(&coord.health_checker);
+                let sem = Arc::clone(&gate);
+                let iso_c = iso.clone();
+                let ct_c = ct.clone();
+                set.spawn(async move {
+                    if ct_c.is_cancelled() {
+                        return None;
+                    }
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return None;
+                    };
+                    if ct_c.is_cancelled() {
+                        return None;
+                    }
+                    Some(checker.verify_node(&mut n, &iso_c).await)
+                });
+            }
+
+            let mut checked = 0usize;
+            let mut online_ids = Vec::new();
+            while let Some(joined) = set.join_next().await {
+                if ct.is_cancelled() {
+                    break;
+                }
+                let Ok(Some(v)) = joined else {
+                    continue;
+                };
+                checked += 1;
+                if v.status == "online"
+                    && NodePurityAnalyzer::is_valid_public_exit_ip(Some(&v.exit_ip))
+                {
+                    online_ids.push(v.id.clone());
+                }
+                {
+                    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(orig) = d.nodes.iter_mut().find(|x| x.id == v.id) {
+                        orig.status = v.status;
+                        orig.latency_ms = v.latency_ms;
+                        orig.jitter_ms = v.jitter_ms;
+                        orig.loss_rate_pct = v.loss_rate_pct;
+                        orig.recent_latencies_ms = v.recent_latencies_ms;
+                        orig.exit_ip = v.exit_ip;
+                        orig.isp_summary = v.isp_summary;
+                        orig.ai_reachability = v.ai_reachability;
+                        orig.last_checked_at = v.last_checked_at;
+                    }
+                    if checked % 4 == 0 {
+                        let _ = coord.store.save(&d);
+                    }
+                }
+                coord.bump_revision();
+            }
+
+            if sidecar_prepared && !l2_ids.is_empty() {
+                coord.sidecar.release_ephemeral_nodes(Some(&l2_ids));
+            }
+
+            {
+                let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = coord.store.save(&d);
+            }
+            coord.bump_revision();
+
+            HubEventLogger::default_logger().info(
+                "VERIFY",
+                format!(
+                    "{reason}自动验真完成：共 {} 条，在线且获取公网出口 {} 条",
+                    checked,
+                    online_ids.len()
+                ),
+            );
+
+            if !online_ids.is_empty() && !ct.is_cancelled() {
+                coord.spawn_background_purity_refresh(online_ids, reason);
+            }
+        });
+    }
+
+    /// 异步对指定在线节点补齐或刷新五维纯净度评分（自动跳过无需刷新项，底层同 IP 去重防限流）
+    pub fn spawn_background_purity_refresh(
+        self: &Arc<Self>,
+        node_ids: Vec<String>,
+        reason: &'static str,
+    ) {
+        if self.is_verify_only || node_ids.is_empty() {
+            return;
+        }
+        let id_set: HashSet<String> = node_ids.into_iter().collect();
+        let coord = Arc::clone(self);
+        let ct = self.shutdown_token.clone();
+        tokio::spawn(async move {
+            let (targets, iso) = {
+                let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                let list: Vec<_> = d
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        id_set.contains(&n.id)
+                            && n.protocol != ProxyProtocol::DIRECT_PHYSICAL
+                            && !n.is_info_entry()
+                            && NodePurityAnalyzer::is_valid_public_exit_ip(Some(&n.exit_ip))
+                            && NodePurityAnalyzer::needs_refresh(n, false)
+                    })
+                    .cloned()
+                    .collect();
+                (list, d.isolation.clone())
+            };
+            if targets.is_empty() {
+                return;
+            }
+
+            let gate = Arc::new(Semaphore::new(3));
+            let mut set = tokio::task::JoinSet::new();
+            for n in targets.clone() {
+                let sem = Arc::clone(&gate);
+                let iso_c = iso.clone();
+                let ct_c = ct.clone();
+                set.spawn(async move {
+                    if ct_c.is_cancelled() {
+                        return None;
+                    }
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return None;
+                    };
+                    if ct_c.is_cancelled() {
+                        return None;
+                    }
+                    let report = NodePurityAnalyzer::analyze_node(&n, &iso_c).await?;
+                    Some((n.id, report))
+                });
+            }
+
+            let mut updated_cnt = 0usize;
+            while let Some(joined) = set.join_next().await {
+                if ct.is_cancelled() {
+                    break;
+                }
+                let Ok(Some((nid, report))) = joined else {
+                    continue;
+                };
+                updated_cnt += 1;
+                {
+                    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(orig) = d.nodes.iter_mut().find(|x| x.id == nid) {
+                        orig.purity = Some(report);
+                    }
+                    if updated_cnt % 4 == 0 {
+                        let _ = coord.store.save(&d);
+                    }
+                }
+                coord.bump_revision();
+            }
+
+            if updated_cnt > 0 {
+                {
+                    let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = coord.store.save(&d);
+                }
+                coord.bump_revision();
+                HubEventLogger::default_logger().info(
+                    "PURITY",
+                    format!(
+                        "{reason}自动纯净度体检完成：已更新 {updated_cnt}/{} 条在线线路评分",
+                        targets.len()
+                    ),
+                );
+            }
+        });
     }
 }
 

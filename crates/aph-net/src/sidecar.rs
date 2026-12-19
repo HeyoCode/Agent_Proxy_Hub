@@ -994,6 +994,7 @@ impl SingBoxSidecarManager {
             .ok_or("Release 缺少 assets 列表")?;
         let mut asset_name = None;
         let mut download_url = None;
+        let mut expected_archive_sha256: Option<String> = None;
         for a in assets {
             let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let dl = a
@@ -1004,6 +1005,13 @@ impl SingBoxSidecarManager {
             if lower.contains(&format!("{target_os}-{target_arch}")) && lower.ends_with(ext) {
                 asset_name = Some(name.to_string());
                 download_url = Some(dl.to_string());
+                expected_archive_sha256 = a
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .and_then(|d| d.trim().strip_prefix("sha256:"))
+                    .map(str::trim)
+                    .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+                    .map(|h| h.to_ascii_lowercase());
                 break;
             }
         }
@@ -1014,6 +1022,16 @@ impl SingBoxSidecarManager {
         };
 
         let bytes = download_trusted_singbox_bytes(&client, &dl_url).await?;
+        if let Some(ref expected_hex) = expected_archive_sha256 {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let actual_hex = format!("{:x}", hasher.finalize());
+            if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+                return Err(format!(
+                    "sing-box 安装包 SHA-256 完整性校验失败（期望 {expected_hex}，实际 {actual_hex}），已中止安装"
+                ));
+            }
+        }
         fs::create_dir_all(&self.bin_dir).map_err(|e| format!("创建 bin 目录失败: {e}"))?;
         let archive_path = self.bin_dir.join(format!("{name}.import-tmp"));
         fs::write(&archive_path, &bytes).map_err(|e| format!("写入临时压缩包失败: {e}"))?;
@@ -1252,12 +1270,13 @@ pub fn is_trusted_singbox_download_url(url: &str) -> bool {
 }
 
 async fn download_trusted_singbox_bytes(client: &Client, initial_url: &str) -> Result<Vec<u8>, String> {
+    const MAX_SINGBOX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
     let mut current = initial_url.to_string();
     for _ in 0..5 {
         if !is_trusted_singbox_download_url(&current) {
             return Err(format!("安全拦截：sing-box 下载地址不在白名单内 ({current})"));
         }
-        let resp = client
+        let mut resp = client
             .get(&current)
             .header(USER_AGENT, format!("AgentProxyHub/{}", ProjectMetadata::VERSION))
             .send()
@@ -1277,11 +1296,23 @@ async fn download_trusted_singbox_bytes(client: &Client, initial_url: &str) -> R
         if !resp.status().is_success() {
             return Err(format!("下载 sing-box 返回 HTTP {code}"));
         }
-        return resp
-            .bytes()
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_SINGBOX_ARCHIVE_BYTES {
+                return Err("sing-box 安装包体积超过 128MB 安全上限，已中止下载".to_string());
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("读取 sing-box 下载体失败: {e}"));
+            .map_err(|e| format!("读取 sing-box 下载体失败: {e}"))?
+        {
+            if out.len().saturating_add(chunk.len()) > MAX_SINGBOX_ARCHIVE_BYTES {
+                return Err("sing-box 安装包体积超过 128MB 安全上限，已中止下载".to_string());
+            }
+            out.extend_from_slice(&chunk);
+        }
+        return Ok(out);
     }
     Err("sing-box 下载重定向次数过多".to_string())
 }
@@ -1860,6 +1891,17 @@ fn build_wireguard_endpoint(
     Value::Object(ep)
 }
 
+/// Shadowsocks `plugin` 严格白名单（仅允许常见安全混淆插件，自动兼容 Clash `obfs` / `simple-obfs` 别名，
+/// 拒绝任意本地二进制路径或带分隔符/控制字符的命令注入参数）
+pub fn normalize_safe_ss_plugin(raw: &str) -> Option<&'static str> {
+    let clean = raw.trim().to_ascii_lowercase();
+    match clean.as_str() {
+        "obfs-local" | "obfs" | "simple-obfs" => Some("obfs-local"),
+        "v2ray-plugin" => Some("v2ray-plugin"),
+        _ => None,
+    }
+}
+
 fn build_singbox_outbound(
     node: &ProxyNode,
     tag: &str,
@@ -2110,10 +2152,26 @@ fn build_singbox_outbound(
                 "password".to_string(),
                 json!(node.password.as_deref().unwrap_or("")),
             );
-            if let Some(plugin) = get_extra_ci(extra, &["plugin"]) {
-                obj.insert("plugin".to_string(), json!(plugin));
-                if let Some(opts) = get_extra_ci(extra, &["plugin-opts", "plugin_opts"]) {
-                    obj.insert("plugin_opts".to_string(), json!(opts));
+            if let Some(raw_plugin) = get_extra_ci(extra, &["plugin"]) {
+                if let Some(safe_plugin) = normalize_safe_ss_plugin(raw_plugin) {
+                    obj.insert("plugin".to_string(), json!(safe_plugin));
+                    if let Some(opts) = get_extra_ci(extra, &["plugin-opts", "plugin_opts"]) {
+                        let clean_opts = opts.trim();
+                        if !clean_opts.is_empty()
+                            && clean_opts.len() <= 512
+                            && !clean_opts.chars().any(|c| c.is_control())
+                        {
+                            obj.insert("plugin_opts".to_string(), json!(clean_opts));
+                        }
+                    }
+                } else {
+                    HubEventLogger::default_logger().warn(
+                        "SECURITY",
+                        format!(
+                            "已拒绝 Shadowsocks 节点「{}」的非白名单 plugin 参数（防任意命令执行）",
+                            node.name
+                        ),
+                    );
                 }
             }
             if let Some(mux) = build_multiplex_value(extra) {

@@ -15,10 +15,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Default)]
+struct IncrementalParseState {
+    scanned_offset: u64,
+    line_count: usize,
+    head_fingerprint: u64,
+    detected_workspace: Option<String>,
+    codex_current_model: String,
+    codex_last_cumulative_total: i64,
+    codex_turn_start_time: Option<DateTime<FixedOffset>>,
+    claude_prev_time: Option<DateTime<FixedOffset>>,
+    claude_last_msg_id: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 struct CachedFileResult {
@@ -26,6 +39,7 @@ struct CachedFileResult {
     length: u64,
     entries: Vec<UsageLogEntry>,
     latest_rate_limit: Option<CodexRateLimitSnapshot>,
+    inc: IncrementalParseState,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,6 +56,12 @@ struct PersistedFileCacheItem {
     length: u64,
     entries: Vec<UsageLogEntry>,
     latest_rate_limit: Option<CodexRateLimitSnapshot>,
+    #[serde(default)]
+    scanned_offset: u64,
+    #[serde(default)]
+    line_count: usize,
+    #[serde(default)]
+    head_fingerprint: u64,
 }
 
 struct ScannerInner {
@@ -234,14 +254,160 @@ impl SessionLogScanner {
                 .get(&key)
                 .is_some_and(|c| c.last_write_nanos == write_nanos && c.length == len);
             if !cache_hit {
-                let (parsed, parsed_rl) = match kind {
-                    SourceKind::AgyDesktop => (Self::parse_antigravity_transcript(&file), None),
-                    SourceKind::AgyCli => (Self::parse_antigravity_cli_transcript(&file), None),
-                    SourceKind::Claude => (Self::parse_claude_session(&file), None),
-                    SourceKind::Codex(ref seat_key) => {
-                        Self::parse_codex_session_with_rate_limit(&file, seat_key)
+                let head_fp = compute_head_fingerprint(&file).unwrap_or(0);
+                let can_resume = inner.file_cache.get(&key).is_some_and(|c| {
+                    c.inc.scanned_offset > 0
+                        && len >= c.inc.scanned_offset
+                        && c.inc.head_fingerprint != 0
+                        && c.inc.head_fingerprint == head_fp
+                });
+
+                let (parsed, parsed_rl, mut next_inc) = if can_resume {
+                    let prev = inner.file_cache.get(&key).cloned().unwrap();
+                    let mut existing = prev.entries;
+                    let mut inc = prev.inc;
+                    let mut rl = prev.latest_rate_limit;
+                    match kind {
+                        SourceKind::AgyDesktop => {
+                            let (delta, new_off, new_lines, ws) =
+                                Self::parse_antigravity_transcript_from(
+                                    &file,
+                                    inc.scanned_offset,
+                                    inc.line_count,
+                                    inc.detected_workspace.clone(),
+                                    "会话日志",
+                                );
+                            merge_usage_entries_by_id(&mut existing, delta);
+                            inc.scanned_offset = new_off;
+                            inc.line_count = new_lines;
+                            inc.detected_workspace = ws;
+                        }
+                        SourceKind::AgyCli => {
+                            let (delta, new_off, new_lines, ws) =
+                                Self::parse_antigravity_transcript_from(
+                                    &file,
+                                    inc.scanned_offset,
+                                    inc.line_count,
+                                    inc.detected_workspace.clone(),
+                                    "AGY CLI 日志",
+                                );
+                            merge_usage_entries_by_id(&mut existing, delta);
+                            inc.scanned_offset = new_off;
+                            inc.line_count = new_lines;
+                            inc.detected_workspace = ws;
+                        }
+                        SourceKind::Claude => {
+                            let (delta, new_off, new_lines, ws, prev_t, last_mid) =
+                                Self::parse_claude_session_from(
+                                    &file,
+                                    inc.scanned_offset,
+                                    inc.line_count,
+                                    inc.detected_workspace.clone(),
+                                    inc.claude_prev_time,
+                                    inc.claude_last_msg_id.clone(),
+                                );
+                            merge_usage_entries_by_id(&mut existing, delta);
+                            inc.scanned_offset = new_off;
+                            inc.line_count = new_lines;
+                            inc.detected_workspace = ws;
+                            inc.claude_prev_time = prev_t;
+                            inc.claude_last_msg_id = last_mid;
+                        }
+                        SourceKind::Codex(ref seat_key) => {
+                            let cur_model = if inc.codex_current_model.is_empty() {
+                                "codex-unknown".to_string()
+                            } else {
+                                inc.codex_current_model.clone()
+                            };
+                            let (delta, new_rl, new_off, new_lines, ws, next_model, next_cum, next_turn) =
+                                Self::parse_codex_session_from(
+                                    &file,
+                                    seat_key,
+                                    inc.scanned_offset,
+                                    inc.line_count,
+                                    inc.detected_workspace.clone(),
+                                    cur_model,
+                                    inc.codex_last_cumulative_total,
+                                    inc.codex_turn_start_time,
+                                );
+                            merge_usage_entries_by_id(&mut existing, delta);
+                            if new_rl.is_some() {
+                                rl = new_rl;
+                            }
+                            inc.scanned_offset = new_off;
+                            inc.line_count = new_lines;
+                            inc.detected_workspace = ws;
+                            inc.codex_current_model = next_model;
+                            inc.codex_last_cumulative_total = next_cum;
+                            inc.codex_turn_start_time = next_turn;
+                        }
+                    }
+                    (existing, rl, inc)
+                } else {
+                    let mut inc = IncrementalParseState {
+                        codex_last_cumulative_total: -1,
+                        ..IncrementalParseState::default()
+                    };
+                    match kind {
+                        SourceKind::AgyDesktop => {
+                            let (list, off, lines, ws) = Self::parse_antigravity_transcript_from(
+                                &file,
+                                0,
+                                0,
+                                None,
+                                "会话日志",
+                            );
+                            inc.scanned_offset = off;
+                            inc.line_count = lines;
+                            inc.detected_workspace = ws;
+                            (list, None, inc)
+                        }
+                        SourceKind::AgyCli => {
+                            let (list, off, lines, ws) = Self::parse_antigravity_transcript_from(
+                                &file,
+                                0,
+                                0,
+                                None,
+                                "AGY CLI 日志",
+                            );
+                            inc.scanned_offset = off;
+                            inc.line_count = lines;
+                            inc.detected_workspace = ws;
+                            (list, None, inc)
+                        }
+                        SourceKind::Claude => {
+                            let (list, off, lines, ws, prev_t, last_mid) =
+                                Self::parse_claude_session_from(&file, 0, 0, None, None, None);
+                            inc.scanned_offset = off;
+                            inc.line_count = lines;
+                            inc.detected_workspace = ws;
+                            inc.claude_prev_time = prev_t;
+                            inc.claude_last_msg_id = last_mid;
+                            (list, None, inc)
+                        }
+                        SourceKind::Codex(ref seat_key) => {
+                            let (list, rl, off, lines, ws, next_model, next_cum, next_turn) =
+                                Self::parse_codex_session_from(
+                                    &file,
+                                    seat_key,
+                                    0,
+                                    0,
+                                    None,
+                                    "codex-unknown".to_string(),
+                                    -1,
+                                    None,
+                                );
+                            inc.scanned_offset = off;
+                            inc.line_count = lines;
+                            inc.detected_workspace = ws;
+                            inc.codex_current_model = next_model;
+                            inc.codex_last_cumulative_total = next_cum;
+                            inc.codex_turn_start_time = next_turn;
+                            (list, rl, inc)
+                        }
                     }
                 };
+                next_inc.head_fingerprint = head_fp;
                 inner.file_cache.insert(
                     key.clone(),
                     CachedFileResult {
@@ -249,6 +415,7 @@ impl SessionLogScanner {
                         length: len,
                         entries: parsed,
                         latest_rate_limit: parsed_rl,
+                        inc: next_inc,
                     },
                 );
                 reparsed_count += 1;
@@ -323,6 +490,7 @@ impl SessionLogScanner {
                             length: wal_len,
                             entries: parsed,
                             latest_rate_limit: None,
+                            inc: IncrementalParseState::default(),
                         },
                     );
                     reparsed_count += 1;
@@ -448,19 +616,25 @@ impl SessionLogScanner {
     }
 
     pub fn parse_antigravity_cli_transcript(file_path: &Path) -> Vec<UsageLogEntry> {
-        let mut list = Self::parse_antigravity_transcript(file_path);
-        for e in &mut list {
-            e.source = "AGY CLI 日志".to_string();
-        }
-        list
+        Self::parse_antigravity_transcript_from(file_path, 0, 0, None, "AGY CLI 日志").0
     }
 
     /// 解析 Antigravity `transcript.jsonl`
     pub fn parse_antigravity_transcript(file_path: &Path) -> Vec<UsageLogEntry> {
+        Self::parse_antigravity_transcript_from(file_path, 0, 0, None, "会话日志").0
+    }
+
+    fn parse_antigravity_transcript_from(
+        file_path: &Path,
+        start_offset: u64,
+        start_line_idx: usize,
+        initial_workspace: Option<String>,
+        source_label: &str,
+    ) -> (Vec<UsageLogEntry>, u64, usize, Option<String>) {
         let mut results = Vec::new();
         let file_tag = extract_antigravity_conversation_tag(file_path);
         let conv_id = format!("agy:{file_tag}");
-        let mut detected_workspace: Option<String> = None;
+        let mut detected_workspace = initial_workspace;
 
         struct PendingAgy {
             entry: UsageLogEntry,
@@ -472,91 +646,94 @@ impl SessionLogScanner {
         let mut pending: Vec<PendingAgy> = Vec::new();
         let mut timeline: Vec<(DateTime<FixedOffset>, Option<usize>)> = Vec::new();
 
-        for (idx, line) in read_lines_shared(file_path).into_iter().enumerate() {
-            let line_idx = idx + 1;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if detected_workspace.is_none() {
-                detected_workspace = try_quick_extract_json_string(&line, "\"workspace\"")
-                    .or_else(|| try_quick_extract_json_string(&line, "\"cwd\""))
-                    .or_else(|| try_quick_extract_json_string(&line, "\"working_directory\""));
-            }
-
-            if !line.contains("\"PLANNER_RESPONSE\"") {
-                if let Some(qts) = try_quick_extract_timestamp(&line, "\"created_at\"") {
-                    timeline.push((qts, None));
+        let (committed_offset, committed_lines) =
+            stream_jsonl_lines(file_path, start_offset, start_line_idx, |idx, line| {
+                let line_idx = idx + 1;
+                if line.trim().is_empty() {
+                    return;
                 }
-                continue;
-            }
+                if detected_workspace.is_none() {
+                    detected_workspace = try_quick_extract_json_string(line, "\"workspace\"")
+                        .or_else(|| try_quick_extract_json_string(line, "\"cwd\""))
+                        .or_else(|| try_quick_extract_json_string(line, "\"working_directory\""));
+                }
 
-            let Ok(root) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let ts = try_read_timestamp(&root, "created_at");
-            let step_type = try_get_string(&root, "type");
-            if detected_workspace.is_none() {
-                detected_workspace = try_get_string(&root, "workspace")
-                    .or_else(|| try_get_string(&root, "cwd"))
-                    .or_else(|| try_get_string(&root, "working_directory"));
-            }
+                if !line.contains("\"PLANNER_RESPONSE\"") {
+                    if let Some(qts) = try_quick_extract_timestamp(line, "\"created_at\"") {
+                        timeline.push((qts, None));
+                    }
+                    return;
+                }
 
-            if step_type.as_deref() == Some("PLANNER_RESPONSE") {
-                let model = try_get_string(&root, "model")
-                    .unwrap_or_else(|| "antigravity-unknown".to_string());
-                let input = try_get_i64(&root, "input_tokens");
-                let cache_read = try_get_i64(&root, "cache_read_tokens");
-                let output = try_get_i64(&root, "output_tokens");
+                let Ok(root) = serde_json::from_str::<Value>(line) else {
+                    return;
+                };
+                let ts = try_read_timestamp(&root, "created_at");
+                let step_type = try_get_string(&root, "type");
+                if detected_workspace.is_none() {
+                    detected_workspace = try_get_string(&root, "workspace")
+                        .or_else(|| try_get_string(&root, "cwd"))
+                        .or_else(|| try_get_string(&root, "working_directory"));
+                }
 
-                if input + cache_read + output > 0 {
-                    if let Some(ts_val) = ts {
-                        let thinking = try_get_string(&root, "thinking");
-                        let has_thinking =
-                            thinking.as_deref().is_some_and(|t| !t.trim().is_empty());
-                        let thinking_chars = thinking.as_ref().map(|t| t.chars().count()).unwrap_or(0);
+                if step_type.as_deref() == Some("PLANNER_RESPONSE") {
+                    let model = try_get_string(&root, "model")
+                        .unwrap_or_else(|| "antigravity-unknown".to_string());
+                    let input = try_get_i64(&root, "input_tokens");
+                    let cache_read = try_get_i64(&root, "cache_read_tokens");
+                    let output = try_get_i64(&root, "output_tokens");
 
-                        let mut ttft_ms = try_get_i64(&root, "first_token_ms");
-                        if ttft_ms <= 0 {
-                            ttft_ms = try_get_i64(&root, "ttft_ms");
+                    if input + cache_read + output > 0 {
+                        if let Some(ts_val) = ts {
+                            let thinking = try_get_string(&root, "thinking");
+                            let has_thinking =
+                                thinking.as_deref().is_some_and(|t| !t.trim().is_empty());
+                            let thinking_chars =
+                                thinking.as_ref().map(|t| t.chars().count()).unwrap_or(0);
+
+                            let mut ttft_ms = try_get_i64(&root, "first_token_ms");
+                            if ttft_ms <= 0 {
+                                ttft_ms = try_get_i64(&root, "ttft_ms");
+                            }
+                            let explicit_ttft = if ttft_ms > 0 {
+                                Some(round1(ttft_ms as f64 / 1000.0))
+                            } else {
+                                None
+                            };
+
+                            let step_index = try_get_i64(&root, "step_index") as i32;
+                            let entry = UsageLogEntry {
+                                id: format!("agy:{file_tag}:{step_index}:{line_idx}"),
+                                timestamp: ts_val,
+                                app_name: "Antigravity".to_string(),
+                                source: source_label.to_string(),
+                                model,
+                                effective_input_tokens: input,
+                                output_tokens: output,
+                                cache_read_tokens: cache_read,
+                                cache_write_tokens: 0,
+                                workspace: detected_workspace.clone(),
+                                conversation_id: Some(conv_id.clone()),
+                                ..UsageLogEntry::default()
+                            };
+                            let p_idx = pending.len();
+                            pending.push(PendingAgy {
+                                entry,
+                                has_thinking,
+                                thinking_chars,
+                                explicit_ttft_sec: explicit_ttft,
+                            });
+                            timeline.push((ts_val, Some(p_idx)));
+                            return;
                         }
-                        let explicit_ttft = if ttft_ms > 0 {
-                            Some(round1(ttft_ms as f64 / 1000.0))
-                        } else {
-                            None
-                        };
-
-                        let step_index = try_get_i64(&root, "step_index") as i32;
-                        let entry = UsageLogEntry {
-                            id: format!("agy:{file_tag}:{step_index}:{line_idx}"),
-                            timestamp: ts_val,
-                            app_name: "Antigravity".to_string(),
-                            source: "会话日志".to_string(),
-                            model,
-                            effective_input_tokens: input,
-                            output_tokens: output,
-                            cache_read_tokens: cache_read,
-                            cache_write_tokens: 0,
-                            workspace: detected_workspace.clone(),
-                            conversation_id: Some(conv_id.clone()),
-                            ..UsageLogEntry::default()
-                        };
-                        let p_idx = pending.len();
-                        pending.push(PendingAgy {
-                            entry,
-                            has_thinking,
-                            thinking_chars,
-                            explicit_ttft_sec: explicit_ttft,
-                        });
-                        timeline.push((ts_val, Some(p_idx)));
-                        continue;
                     }
                 }
-            }
 
-            if let Some(ts_val) = ts {
-                timeline.push((ts_val, None));
-            }
-        }
+                if let Some(ts_val) = ts {
+                    timeline.push((ts_val, None));
+                }
+            })
+            .unwrap_or((start_offset, start_line_idx));
 
         // 向后匹配后续步骤时间戳计算耗时、流速与 TTFT
         for i in 0..timeline.len() {
@@ -601,11 +778,30 @@ impl SessionLogScanner {
             results.push(p.entry.clone());
         }
 
-        results
+        (results, committed_offset, committed_lines, detected_workspace)
     }
 
     /// 解析 Claude Code 项目会话 JSONL（按 `message.id` 去重取终态，修复流式切片 TPS 虚高）
     pub fn parse_claude_session(file_path: &Path) -> Vec<UsageLogEntry> {
+        Self::parse_claude_session_from(file_path, 0, 0, None, None, None).0
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn parse_claude_session_from(
+        file_path: &Path,
+        start_offset: u64,
+        start_line_idx: usize,
+        initial_workspace: Option<String>,
+        initial_prev_time: Option<DateTime<FixedOffset>>,
+        initial_last_msg_id: Option<String>,
+    ) -> (
+        Vec<UsageLogEntry>,
+        u64,
+        usize,
+        Option<String>,
+        Option<DateTime<FixedOffset>>,
+        Option<String>,
+    ) {
         let mut by_message_id: HashMap<String, UsageLogEntry> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
         let mut msg_start_times: HashMap<String, DateTime<FixedOffset>> = HashMap::new();
@@ -616,125 +812,129 @@ impl SessionLogScanner {
             .unwrap_or("session")
             .to_string();
         let conv_id = format!("claude:{session_tag}");
-        let mut detected_workspace: Option<String> = None;
-        let mut prev_time: Option<DateTime<FixedOffset>> = None;
-        let mut last_msg_id: Option<String> = None;
+        let mut detected_workspace = initial_workspace;
+        let mut prev_time = initial_prev_time;
+        let mut last_msg_id = initial_last_msg_id;
 
-        for (idx, line) in read_lines_shared(file_path).into_iter().enumerate() {
-            let seq = idx + 1;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if detected_workspace.is_none() && line.contains("\"cwd\"") {
-                detected_workspace = try_quick_extract_json_string(&line, "\"cwd\"");
-            }
-            if !line.contains("\"usage\"") {
-                if let Some(qts) = try_quick_extract_timestamp(&line, "\"timestamp\"") {
-                    prev_time = Some(qts);
-                    last_msg_id = None;
+        let (committed_offset, committed_lines) =
+            stream_jsonl_lines(file_path, start_offset, start_line_idx, |idx, line| {
+                let seq = idx + 1;
+                if line.trim().is_empty() {
+                    return;
                 }
-                continue;
-            }
-
-            let Ok(root) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let ts = try_read_timestamp(&root, "timestamp");
-            if detected_workspace.is_none() {
-                detected_workspace = try_get_string(&root, "cwd");
-            }
-            let mut cur_msg_id: Option<String> = None;
-
-            if let Some(msg) = root.get("message").and_then(|v| v.as_object()) {
-                if let Some(usage_val) = msg.get("usage").filter(|v| v.is_object()) {
-                    let model = msg
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("claude-unknown")
-                        .to_string();
-                    if model == "<synthetic>" {
-                        if ts.is_some() {
-                            prev_time = ts;
-                            last_msg_id = None;
-                        }
-                        continue;
+                if detected_workspace.is_none() && line.contains("\"cwd\"") {
+                    detected_workspace = try_quick_extract_json_string(line, "\"cwd\"");
+                }
+                if !line.contains("\"usage\"") {
+                    if let Some(qts) = try_quick_extract_timestamp(line, "\"timestamp\"") {
+                        prev_time = Some(qts);
+                        last_msg_id = None;
                     }
+                    return;
+                }
 
-                    let input = try_get_i64(usage_val, "input_tokens");
-                    let cache_write = try_get_i64(usage_val, "cache_creation_input_tokens");
-                    let cache_read = try_get_i64(usage_val, "cache_read_input_tokens");
-                    let output = try_get_i64(usage_val, "output_tokens");
+                let Ok(root) = serde_json::from_str::<Value>(line) else {
+                    return;
+                };
+                let ts = try_read_timestamp(&root, "timestamp");
+                if detected_workspace.is_none() {
+                    detected_workspace = try_get_string(&root, "cwd");
+                }
+                let mut cur_msg_id: Option<String> = None;
 
-                    if input + cache_write + cache_read + output > 0 {
-                        if let Some(ts_val) = ts {
-                            let msg_id = msg
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| format!("{session_tag}:{seq}"));
-                            cur_msg_id = Some(msg_id.clone());
+                if let Some(msg) = root.get("message").and_then(|v| v.as_object()) {
+                    if let Some(usage_val) = msg.get("usage").filter(|v| v.is_object()) {
+                        let model = msg
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("claude-unknown")
+                            .to_string();
+                        if model == "<synthetic>" {
+                            if ts.is_some() {
+                                prev_time = ts;
+                                last_msg_id = None;
+                            }
+                            return;
+                        }
 
-                            let turn_start = *msg_start_times
-                                .entry(msg_id.clone())
-                                .or_insert_with(|| prev_time.unwrap_or(ts_val));
+                        let input = try_get_i64(usage_val, "input_tokens");
+                        let cache_write = try_get_i64(usage_val, "cache_creation_input_tokens");
+                        let cache_read = try_get_i64(usage_val, "cache_read_input_tokens");
+                        let output = try_get_i64(usage_val, "output_tokens");
 
-                            let diff = (ts_val - turn_start).num_milliseconds() as f64 / 1000.0;
-                            let duration_sec = if diff > 0.05 && diff <= 600.0 {
-                                round1(diff)
-                            } else {
-                                0.0
-                            };
-                            let tps = if duration_sec >= 0.2 && output > 0 {
-                                Some(round1(output as f64 / duration_sec))
-                            } else {
-                                None
-                            };
+                        if input + cache_write + cache_read + output > 0 {
+                            if let Some(ts_val) = ts {
+                                let msg_id = msg
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| format!("{session_tag}:{seq}"));
+                                cur_msg_id = Some(msg_id.clone());
 
-                            let candidate = UsageLogEntry {
-                                id: format!("claude:{session_tag}:{msg_id}"),
-                                timestamp: ts_val,
-                                app_name: "Claude Code".to_string(),
-                                source: "会话日志".to_string(),
-                                model,
-                                effective_input_tokens: input,
-                                cache_write_tokens: cache_write,
-                                cache_read_tokens: cache_read,
-                                output_tokens: output,
-                                duration_seconds: duration_sec,
-                                first_token_seconds: estimate_first_token_seconds(
-                                    duration_sec,
-                                    input + cache_read + cache_write,
-                                    output,
-                                    false,
-                                    0,
-                                ),
-                                tokens_per_second: tps,
-                                workspace: detected_workspace.clone(),
-                                conversation_id: Some(conv_id.clone()),
-                                ..UsageLogEntry::default()
-                            };
+                                let turn_start = *msg_start_times
+                                    .entry(msg_id.clone())
+                                    .or_insert_with(|| prev_time.unwrap_or(ts_val));
 
-                            let replace = match by_message_id.get(&msg_id) {
-                                None => {
-                                    order.push(msg_id.clone());
-                                    true
+                                let diff = (ts_val - turn_start).num_milliseconds() as f64 / 1000.0;
+                                let duration_sec = if diff > 0.05 && diff <= 600.0 {
+                                    round1(diff)
+                                } else {
+                                    0.0
+                                };
+                                let tps = if duration_sec >= 0.2 && output > 0 {
+                                    Some(round1(output as f64 / duration_sec))
+                                } else {
+                                    None
+                                };
+
+                                let candidate = UsageLogEntry {
+                                    id: format!("claude:{session_tag}:{msg_id}"),
+                                    timestamp: ts_val,
+                                    app_name: "Claude Code".to_string(),
+                                    source: "会话日志".to_string(),
+                                    model,
+                                    effective_input_tokens: input,
+                                    cache_write_tokens: cache_write,
+                                    cache_read_tokens: cache_read,
+                                    output_tokens: output,
+                                    duration_seconds: duration_sec,
+                                    first_token_seconds: estimate_first_token_seconds(
+                                        duration_sec,
+                                        input + cache_read + cache_write,
+                                        output,
+                                        false,
+                                        0,
+                                    ),
+                                    tokens_per_second: tps,
+                                    workspace: detected_workspace.clone(),
+                                    conversation_id: Some(conv_id.clone()),
+                                    ..UsageLogEntry::default()
+                                };
+
+                                let replace = match by_message_id.get(&msg_id) {
+                                    None => {
+                                        order.push(msg_id.clone());
+                                        true
+                                    }
+                                    Some(existing) => {
+                                        candidate.total_tokens() >= existing.total_tokens()
+                                    }
+                                };
+                                if replace {
+                                    by_message_id.insert(msg_id, candidate);
                                 }
-                                Some(existing) => candidate.total_tokens() >= existing.total_tokens(),
-                            };
-                            if replace {
-                                by_message_id.insert(msg_id, candidate);
                             }
                         }
                     }
                 }
-            }
 
-            if ts.is_some() && (cur_msg_id.is_none() || cur_msg_id != last_msg_id) {
-                prev_time = ts;
-                last_msg_id = cur_msg_id;
-            }
-        }
+                if ts.is_some() && (cur_msg_id.is_none() || cur_msg_id != last_msg_id) {
+                    prev_time = ts;
+                    last_msg_id = cur_msg_id;
+                }
+            })
+            .unwrap_or((start_offset, start_line_idx));
 
         let mut out = Vec::with_capacity(order.len());
         for k in order {
@@ -745,7 +945,14 @@ impl SessionLogScanner {
                 out.push(v);
             }
         }
-        out
+        (
+            out,
+            committed_offset,
+            committed_lines,
+            detected_workspace,
+            prev_time,
+            last_msg_id,
+        )
     }
 
     pub fn parse_codex_session(file_path: &Path) -> Vec<UsageLogEntry> {
@@ -757,6 +964,39 @@ impl SessionLogScanner {
         file_path: &Path,
         seat_key: &str,
     ) -> (Vec<UsageLogEntry>, Option<CodexRateLimitSnapshot>) {
+        let (list, rl, ..) = Self::parse_codex_session_from(
+            file_path,
+            seat_key,
+            0,
+            0,
+            None,
+            "codex-unknown".to_string(),
+            -1,
+            None,
+        );
+        (list, rl)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn parse_codex_session_from(
+        file_path: &Path,
+        seat_key: &str,
+        start_offset: u64,
+        start_line_idx: usize,
+        initial_workspace: Option<String>,
+        initial_model: String,
+        initial_last_cumulative: i64,
+        initial_turn_start: Option<DateTime<FixedOffset>>,
+    ) -> (
+        Vec<UsageLogEntry>,
+        Option<CodexRateLimitSnapshot>,
+        u64,
+        usize,
+        Option<String>,
+        String,
+        i64,
+        Option<DateTime<FixedOffset>>,
+    ) {
         let mut results = Vec::new();
         let mut latest_rate_limit: Option<CodexRateLimitSnapshot> = None;
 
@@ -766,128 +1006,136 @@ impl SessionLogScanner {
             .unwrap_or("session")
             .to_string();
         let conv_id = format!("codex:{session_tag}");
-        let mut current_model = "codex-unknown".to_string();
-        let mut detected_workspace: Option<String> = None;
-        let mut turn_start_time: Option<DateTime<FixedOffset>> = None;
-        let mut last_cumulative_total: i64 = -1;
+        let mut current_model = initial_model;
+        let mut detected_workspace = initial_workspace;
+        let mut turn_start_time = initial_turn_start;
+        let mut last_cumulative_total = initial_last_cumulative;
 
-        for (idx, line) in read_lines_shared(file_path).into_iter().enumerate() {
-            let seq = (idx + 1) as i64;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if detected_workspace.is_none() && line.contains("\"cwd\"") {
-                detected_workspace = try_quick_extract_json_string(&line, "\"cwd\"");
-            }
-            if !line.contains("\"turn_context\"")
-                && !line.contains("\"token_count\"")
-                && !line.contains("\"task_started\"")
-            {
-                continue;
-            }
-
-            let Ok(root) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let row_type = try_get_string(&root, "type");
-            let ts = try_read_timestamp(&root, "timestamp");
-
-            if row_type.as_deref() == Some("turn_context") {
-                if let Some(tc) = root.get("payload") {
-                    if let Some(m) = try_get_string(tc, "model").filter(|s| !s.trim().is_empty()) {
-                        current_model = m;
-                    }
-                    if detected_workspace.is_none() {
-                        detected_workspace = try_get_string(tc, "cwd");
-                    }
-                    if ts.is_some() {
-                        turn_start_time = ts;
-                    }
+        let (committed_offset, committed_lines) =
+            stream_jsonl_lines(file_path, start_offset, start_line_idx, |idx, line| {
+                let seq = (idx + 1) as i64;
+                if line.trim().is_empty() {
+                    return;
                 }
-            } else if row_type.as_deref() == Some("event_msg") {
-                if let Some(payload) = root.get("payload") {
-                    let p_type = try_get_string(payload, "type");
-                    if detected_workspace.is_none() {
-                        detected_workspace = try_get_string(payload, "cwd");
-                    }
-                    if p_type.as_deref() == Some("task_started") && ts.is_some() {
-                        turn_start_time = ts;
-                    } else if p_type.as_deref() == Some("token_count") {
-                        if let Some(rl_el) = payload.get("rate_limits").filter(|v| v.is_object()) {
-                            let ev_ts = ts.unwrap_or_else(|| Utc::now().fixed_offset());
-                            if let Some(extracted) =
-                                try_extract_codex_rate_limit(rl_el, ev_ts, seat_key)
-                            {
-                                latest_rate_limit = Some(extracted);
-                            }
+                if detected_workspace.is_none() && line.contains("\"cwd\"") {
+                    detected_workspace = try_quick_extract_json_string(line, "\"cwd\"");
+                }
+                if !line.contains("\"turn_context\"")
+                    && !line.contains("\"token_count\"")
+                    && !line.contains("\"task_started\"")
+                {
+                    return;
+                }
+
+                let Ok(root) = serde_json::from_str::<Value>(line) else {
+                    return;
+                };
+                let row_type = try_get_string(&root, "type");
+                let ts = try_read_timestamp(&root, "timestamp");
+
+                if row_type.as_deref() == Some("turn_context") {
+                    if let Some(tc) = root.get("payload") {
+                        if let Some(m) =
+                            try_get_string(tc, "model").filter(|s| !s.trim().is_empty())
+                        {
+                            current_model = m;
                         }
-
-                        if let Some(info) = payload.get("info").filter(|v| v.is_object()) {
-                            if let Some(last_usage) =
-                                info.get("last_token_usage").filter(|v| v.is_object())
+                        if detected_workspace.is_none() {
+                            detected_workspace = try_get_string(tc, "cwd");
+                        }
+                        if ts.is_some() {
+                            turn_start_time = ts;
+                        }
+                    }
+                } else if row_type.as_deref() == Some("event_msg") {
+                    if let Some(payload) = root.get("payload") {
+                        let p_type = try_get_string(payload, "type");
+                        if detected_workspace.is_none() {
+                            detected_workspace = try_get_string(payload, "cwd");
+                        }
+                        if p_type.as_deref() == Some("task_started") && ts.is_some() {
+                            turn_start_time = ts;
+                        } else if p_type.as_deref() == Some("token_count") {
+                            if let Some(rl_el) =
+                                payload.get("rate_limits").filter(|v| v.is_object())
                             {
-                                let cumulative = info
-                                    .get("total_token_usage")
-                                    .filter(|v| v.is_object())
-                                    .map(|tot| try_get_i64(tot, "total_tokens"))
-                                    .unwrap_or(seq);
-
-                                if cumulative == last_cumulative_total {
-                                    continue;
+                                let ev_ts = ts.unwrap_or_else(|| Utc::now().fixed_offset());
+                                if let Some(extracted) =
+                                    try_extract_codex_rate_limit(rl_el, ev_ts, seat_key)
+                                {
+                                    latest_rate_limit = Some(extracted);
                                 }
-                                last_cumulative_total = cumulative;
+                            }
 
-                                let raw_input = try_get_i64(last_usage, "input_tokens");
-                                let cache_read = try_get_i64(last_usage, "cached_input_tokens");
-                                let cache_write =
-                                    try_get_i64(last_usage, "cache_write_input_tokens");
-                                let output = try_get_i64(last_usage, "output_tokens");
-                                let effective_input = (raw_input - cache_read).max(0);
+                            if let Some(info) = payload.get("info").filter(|v| v.is_object()) {
+                                if let Some(last_usage) =
+                                    info.get("last_token_usage").filter(|v| v.is_object())
+                                {
+                                    let cumulative = info
+                                        .get("total_token_usage")
+                                        .filter(|v| v.is_object())
+                                        .map(|tot| try_get_i64(tot, "total_tokens"))
+                                        .unwrap_or(seq);
 
-                                if effective_input + cache_read + cache_write + output > 0 {
-                                    if let Some(ts_val) = ts {
-                                        let mut duration_sec = 0.0;
-                                        if let Some(t_start) = turn_start_time {
-                                            let diff = (ts_val - t_start).num_milliseconds() as f64
-                                                / 1000.0;
-                                            if diff > 0.05 && diff <= 600.0 {
-                                                duration_sec = round1(diff);
+                                    if cumulative == last_cumulative_total {
+                                        return;
+                                    }
+                                    last_cumulative_total = cumulative;
+
+                                    let raw_input = try_get_i64(last_usage, "input_tokens");
+                                    let cache_read =
+                                        try_get_i64(last_usage, "cached_input_tokens");
+                                    let cache_write =
+                                        try_get_i64(last_usage, "cache_write_input_tokens");
+                                    let output = try_get_i64(last_usage, "output_tokens");
+                                    let effective_input = (raw_input - cache_read).max(0);
+
+                                    if effective_input + cache_read + cache_write + output > 0 {
+                                        if let Some(ts_val) = ts {
+                                            let mut duration_sec = 0.0;
+                                            if let Some(t_start) = turn_start_time {
+                                                let diff = (ts_val - t_start).num_milliseconds()
+                                                    as f64
+                                                    / 1000.0;
+                                                if diff > 0.05 && diff <= 600.0 {
+                                                    duration_sec = round1(diff);
+                                                }
                                             }
-                                        }
-                                        let tps = if duration_sec >= 0.2 && output > 0 {
-                                            Some(round1(output as f64 / duration_sec))
-                                        } else {
-                                            None
-                                        };
-                                        results.push(UsageLogEntry {
-                                            id: format!("codex:{session_tag}:{seq}"),
-                                            timestamp: ts_val,
-                                            app_name: if seat_key == "codex" {
-                                                "Codex".to_string()
+                                            let tps = if duration_sec >= 0.2 && output > 0 {
+                                                Some(round1(output as f64 / duration_sec))
                                             } else {
-                                                seat_key.to_string()
-                                            },
-                                            source: "会话日志".to_string(),
-                                            model: current_model.clone(),
-                                            effective_input_tokens: effective_input,
-                                            cache_read_tokens: cache_read,
-                                            cache_write_tokens: cache_write,
-                                            output_tokens: output,
-                                            duration_seconds: duration_sec,
-                                            tokens_per_second: tps,
-                                            workspace: detected_workspace.clone(),
-                                            conversation_id: Some(conv_id.clone()),
-                                            ..UsageLogEntry::default()
-                                        });
-                                        turn_start_time = Some(ts_val);
+                                                None
+                                            };
+                                            results.push(UsageLogEntry {
+                                                id: format!("codex:{session_tag}:{seq}"),
+                                                timestamp: ts_val,
+                                                app_name: if seat_key == "codex" {
+                                                    "Codex".to_string()
+                                                } else {
+                                                    seat_key.to_string()
+                                                },
+                                                source: "会话日志".to_string(),
+                                                model: current_model.clone(),
+                                                effective_input_tokens: effective_input,
+                                                cache_read_tokens: cache_read,
+                                                cache_write_tokens: cache_write,
+                                                output_tokens: output,
+                                                duration_seconds: duration_sec,
+                                                tokens_per_second: tps,
+                                                workspace: detected_workspace.clone(),
+                                                conversation_id: Some(conv_id.clone()),
+                                                ..UsageLogEntry::default()
+                                            });
+                                            turn_start_time = Some(ts_val);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
+            })
+            .unwrap_or((start_offset, start_line_idx));
 
         if let Some(ref ws) = detected_workspace {
             if !ws.trim().is_empty() {
@@ -899,7 +1147,16 @@ impl SessionLogScanner {
             }
         }
 
-        (results, latest_rate_limit)
+        (
+            results,
+            latest_rate_limit,
+            committed_offset,
+            committed_lines,
+            detected_workspace,
+            current_model,
+            last_cumulative_total,
+            turn_start_time,
+        )
     }
 
     /// 按需读取单个会话的上下文膨胀轨迹与工具调用元数据（绝不读取提示词与代码正文）
@@ -940,16 +1197,16 @@ impl SessionLogScanner {
             entries.sort_by_key(|e| e.timestamp);
 
             let mut tools_by_msg: HashMap<String, Vec<String>> = HashMap::new();
-            for line in read_lines_shared(&file_path) {
+            let _ = stream_jsonl_lines(&file_path, 0, 0, |_, line| {
                 if !line.contains("\"tool_use\"") {
-                    continue;
+                    return;
                 }
-                let Ok(root) = serde_json::from_str::<Value>(&line) else {
-                    continue;
+                let Ok(root) = serde_json::from_str::<Value>(line) else {
+                    return;
                 };
                 if let Some(msg) = root.get("message") {
                     let Some(msg_id) = try_get_string(msg, "id") else {
-                        continue;
+                        return;
                     };
                     if let Some(content) = msg.get("content").and_then(|c| c.as_array()) {
                         for block in content {
@@ -967,7 +1224,7 @@ impl SessionLogScanner {
                         }
                     }
                 }
-            }
+            });
 
             let session_tag = file_path
                 .file_stem()
@@ -989,16 +1246,16 @@ impl SessionLogScanner {
             let mut codex_turn_count: usize = 0;
             let mut prev_cum: i64 = -1;
 
-            for line in read_lines_shared(&file_path) {
+            let _ = stream_jsonl_lines(&file_path, 0, 0, |_, line| {
                 if !line.contains("token_count")
                     && !line.contains("function_call")
                     && !line.contains("custom_tool_call")
                     && !line.contains("local_shell_call")
                 {
-                    continue;
+                    return;
                 }
-                let Ok(root) = serde_json::from_str::<Value>(&line) else {
-                    continue;
+                let Ok(root) = serde_json::from_str::<Value>(line) else {
+                    return;
                 };
                 let row_type = try_get_string(&root, "type");
                 if row_type.as_deref() == Some("event_msg") {
@@ -1044,7 +1301,7 @@ impl SessionLogScanner {
                         }
                     }
                 }
-            }
+            });
         } else {
             app_name = "Antigravity";
             let is_db = file_path
@@ -1065,16 +1322,16 @@ impl SessionLogScanner {
                 entries.sort_by_key(|e| e.timestamp);
 
                 let mut planner_idx: isize = -1;
-                for line in read_lines_shared(&file_path) {
+                let _ = stream_jsonl_lines(&file_path, 0, 0, |_, line| {
                     if !line.contains("PLANNER_RESPONSE")
                         && !line.contains("tool_calls")
                         && !line.contains("TOOL_CALL")
                         && !line.contains("COMMAND_EXECUTION")
                     {
-                        continue;
+                        return;
                     }
-                    let Ok(root) = serde_json::from_str::<Value>(&line) else {
-                        continue;
+                    let Ok(root) = serde_json::from_str::<Value>(line) else {
+                        return;
                     };
                     let st = try_get_string(&root, "type");
                     if st.as_deref() == Some("PLANNER_RESPONSE") {
@@ -1122,7 +1379,7 @@ impl SessionLogScanner {
                             *tool_counts.entry(t_name).or_insert(0) += 1;
                         }
                     }
-                }
+                });
             }
         }
 
@@ -1345,6 +1602,13 @@ fn load_persisted_cache(path: &Path, cache: &mut HashMap<String, CachedFileResul
                 length: v.length,
                 entries: v.entries,
                 latest_rate_limit: v.latest_rate_limit,
+                inc: IncrementalParseState {
+                    scanned_offset: v.scanned_offset,
+                    line_count: v.line_count,
+                    head_fingerprint: v.head_fingerprint,
+                    codex_last_cumulative_total: -1,
+                    ..IncrementalParseState::default()
+                },
             },
         );
     }
@@ -1363,6 +1627,9 @@ fn save_persisted_cache(path: &Path, cache: &HashMap<String, CachedFileResult>) 
                 length: v.length,
                 entries: v.entries.clone(),
                 latest_rate_limit: v.latest_rate_limit.clone(),
+                scanned_offset: v.inc.scanned_offset,
+                line_count: v.inc.line_count,
+                head_fingerprint: v.inc.head_fingerprint,
             },
         );
     }
@@ -1375,12 +1642,80 @@ fn save_persisted_cache(path: &Path, cache: &HashMap<String, CachedFileResult>) 
     }
 }
 
-fn read_lines_shared(path: &Path) -> Vec<String> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(file);
-    reader.lines().map_while(Result::ok).collect()
+/// 计算文件头部前 256 字节的 FNV-1a 64 位指纹，用于检测日志轮转/截断重写
+fn compute_head_fingerprint(path: &Path) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in &buf[..n] {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    Some(if hash == 0 { 1 } else { hash })
+}
+
+/// 单缓冲流式逐行读取 JSONL（避免将百 MB 会话日志一次性 `collect()` 进内存）；
+/// 仅当行以 `\n` 完整结尾时才推进 `committed_offset` 与 `committed_lines`，确保并发追加半行时下次续读不漏数据。
+fn stream_jsonl_lines(
+    path: &Path,
+    start_offset: u64,
+    start_line_idx: usize,
+    mut on_line: impl FnMut(usize, &str),
+) -> io::Result<(u64, usize)> {
+    let mut file = File::open(path)?;
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset))?;
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut committed_offset = start_offset;
+    let mut committed_lines = start_line_idx;
+    let mut current_line_idx = start_line_idx;
+
+    loop {
+        raw_buf.clear();
+        let read_bytes = reader.read_until(b'\n', &mut raw_buf)?;
+        if read_bytes == 0 {
+            break;
+        }
+        let ends_with_newline = raw_buf.ends_with(b"\n");
+        let line_str = String::from_utf8_lossy(&raw_buf);
+        let trimmed_eol = line_str.trim_end_matches(['\r', '\n']);
+        on_line(current_line_idx, trimmed_eol);
+        current_line_idx += 1;
+        if ends_with_newline {
+            committed_offset = committed_offset.saturating_add(read_bytes as u64);
+            committed_lines = current_line_idx;
+        }
+    }
+
+    Ok((committed_offset, committed_lines))
+}
+
+fn merge_usage_entries_by_id(existing: &mut Vec<UsageLogEntry>, incoming: Vec<UsageLogEntry>) {
+    if incoming.is_empty() {
+        return;
+    }
+    let mut index_by_id: HashMap<String, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id.clone(), i))
+        .collect();
+    for item in incoming {
+        if let Some(&idx) = index_by_id.get(&item.id) {
+            if item.total_tokens() >= existing[idx].total_tokens() {
+                existing[idx] = item;
+            }
+        } else {
+            let idx = existing.len();
+            index_by_id.insert(item.id.clone(), idx);
+            existing.push(item);
+        }
+    }
 }
 
 fn safe_enumerate_files(root_dir: &Path, needle: &str, exact_name: bool) -> Vec<PathBuf> {

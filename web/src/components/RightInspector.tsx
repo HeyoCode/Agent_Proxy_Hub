@@ -19,6 +19,7 @@ import {
 } from '../api';
 import { translateTakeoverMode as translateTakeoverModeWithLocale, useI18n } from '../i18n';
 import { maskEmail, maskEndpoint, maskIp, maskSensitiveText } from '../privacy';
+import { evaluateAccountRouteRisk, formatNodeEndpoint } from '../utils/routeHealth';
 import {
   sendWindowCommand,
   startWindowDrag,
@@ -574,11 +575,28 @@ export const RightInspector: React.FC<Props> = ({
       onToast(t('overview.inspector.accountBannedToast'));
       return;
     }
+    let forceSwitch = false;
+    if (target) {
+      const routeRisk = evaluateAccountRouteRisk(target, seat, nodes);
+      if (routeRisk.needsPreSwitchConfirm && routeRisk.effectiveNode) {
+        const nodeLabel = translateNodeName(routeRisk.effectiveNode.name);
+        const ep = formatNodeEndpoint(routeRisk.effectiveNode, privacyMode);
+        const nodeDisplay = ep ? `${nodeLabel} (${ep})` : nodeLabel;
+        const tip = routeRisk.isExplicitNode
+          ? t('accountsAgy.confirm.offlineExclusiveNode', { node: nodeDisplay })
+          : t('accountsAgy.confirm.offlineSeatNoFallback', { node: nodeDisplay });
+        if (!window.confirm(tip)) {
+          onToast(tip);
+          return;
+        }
+        forceSwitch = true;
+      }
+    }
     setSwitchingAccount(true);
     try {
       if (seatAccountPlatform === 'antigravity') {
         onToast(t('overview.inspector.switchingAgyToast'));
-        const res = await api.switchAgyAccount(accountId, { autoRestart: true, syncSeatNode: true });
+        const res = await api.switchAgyAccount(accountId, { autoRestart: true, syncSeatNode: true, forceSwitch });
         await onReload();
         onToast(maskSensitiveText(translateBackend(res.message), privacyMode));
       } else {
@@ -587,7 +605,8 @@ export const RightInspector: React.FC<Props> = ({
         const res = await api.switchPlatformAccount(seatAccountPlatform, accountId, {
           syncSeatNode: true,
           launchTerminal: false,
-          closeRunningApp: shouldCloseIde
+          closeRunningApp: shouldCloseIde,
+          forceSwitch
         });
         await onReload();
         onToast(maskSensitiveText(translateBackend(res.message), privacyMode));

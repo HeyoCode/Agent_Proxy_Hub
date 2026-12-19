@@ -12,6 +12,9 @@ pub struct SyncDiffResult {
     pub removed_count: i32,
     pub drift_count: i32,
     pub total_in_subscription: i32,
+    /// 本次同步中新增或配置发生变更的节点 ID（仅后端内部用于触发自动验真与纯净度评分）
+    #[serde(skip)]
+    pub changed_node_ids: Vec<String>,
 }
 
 pub struct SubscriptionSyncEngine;
@@ -40,6 +43,7 @@ impl SubscriptionSyncEngine {
         let mut drift = 0i32;
         let mut matched_incoming_fps: HashSet<String> = HashSet::new();
         let mut drifted_node_ids: Vec<String> = Vec::new();
+        let mut changed_node_ids: Vec<String> = Vec::new();
         let mut remove_indices: HashSet<usize> = HashSet::new();
 
         for (idx, old_node) in doc.nodes.iter_mut().enumerate() {
@@ -64,6 +68,7 @@ impl SubscriptionSyncEngine {
                 } else {
                     matched_incoming_fps.insert(same_fp_new.fingerprint());
                     apply_node_config(old_node, same_fp_new);
+                    changed_node_ids.push(old_node.id.clone());
                     updated += 1;
                 }
                 continue;
@@ -117,13 +122,22 @@ impl SubscriptionSyncEngine {
             }) {
                 global_match.source_subscription_id = Some(sub.id.clone());
                 if !bound_node_ids.contains(&global_match.id) {
-                    apply_node_config(global_match, &inc);
+                    let config_changed =
+                        global_match.config_snapshot_hash() != inc.config_snapshot_hash();
+                    if config_changed {
+                        apply_node_config(global_match, &inc);
+                        changed_node_ids.push(global_match.id.clone());
+                    } else {
+                        global_match.name = inc.name.clone();
+                        global_match.group = inc.group.clone();
+                    }
                 }
                 updated += 1;
                 continue;
             }
 
             if existing_unlocked_hashes.insert(inc.config_snapshot_hash()) {
+                changed_node_ids.push(inc.id.clone());
                 doc.nodes.push(inc);
                 added += 1;
             }
@@ -152,6 +166,7 @@ impl SubscriptionSyncEngine {
             removed_count: removed,
             drift_count: drift,
             total_in_subscription: sub.node_count,
+            changed_node_ids,
         }
     }
 }
@@ -193,4 +208,14 @@ fn apply_node_config(target: &mut ProxyNode, src: &ProxyNode) {
     target.insecure_approved = !src.allow_insecure;
     target.extra = src.extra.clone();
     target.isp_summary = src.isp_summary.clone();
+    // 配置变更后清空旧的验真、出口 IP 与纯净度评分，防止旧数据残留误导
+    target.status = "unverified".to_string();
+    target.latency_ms = None;
+    target.jitter_ms = None;
+    target.loss_rate_pct = None;
+    target.recent_latencies_ms.clear();
+    target.exit_ip = "—".to_string();
+    target.ai_reachability.clear();
+    target.last_checked_at = None;
+    target.purity = None;
 }

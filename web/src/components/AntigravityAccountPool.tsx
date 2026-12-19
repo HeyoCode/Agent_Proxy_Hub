@@ -15,6 +15,11 @@ import { CustomSelect, SelectOption } from './CustomSelect';
 import { TierBadge } from './TierBadge';
 import { maskEmail, maskIp, maskSensitiveText } from '../privacy';
 import { useI18n } from '../i18n';
+import {
+  evaluateAccountRouteRisk,
+  evaluateSeatRouteHealth,
+  formatNodeEndpoint
+} from '../utils/routeHealth';
 
 export interface AgyVerifyFocusTarget {
   accountId?: string;
@@ -31,6 +36,8 @@ interface Props {
   onOpenExport?: (opts?: { singleAccountId?: string }) => void;
   focusVerifyTarget?: AgyVerifyFocusTarget | null;
   onReload: () => Promise<void>;
+  onOpenNodes?: () => void;
+  onOpenTakeover?: () => void;
   onOpenSettings?: () => void;
   onToast: (msg: string) => void;
 }
@@ -60,6 +67,8 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   onOpenExport,
   focusVerifyTarget,
   onReload,
+  onOpenNodes,
+  onOpenTakeover,
   onOpenSettings,
   onToast
 }) => {
@@ -169,7 +178,13 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const [vaultHideSeconds, setVaultHideSeconds] = useState<number>(30);
   const [capturingLocal, setCapturingLocal] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
-  const [switchBanner, setSwitchBanner] = useState<{ title: string; steps: AccountSwitchStep[] } | null>(null);
+  const [switchingSeatNode, setSwitchingSeatNode] = useState(false);
+  const [switchBanner, setSwitchBanner] = useState<{
+    tone: 'ok' | 'warn' | 'error';
+    title: string;
+    detail?: string;
+    steps: AccountSwitchStep[];
+  } | null>(null);
   const handledFocusSeqRef = useRef<number>(0);
 
   // 折叠加密凭据抽屉状态（单次按需解密 + 30 秒自动收起 + TOTP 实时倒计时）
@@ -223,10 +238,33 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const [editClearTotp, setEditClearTotp] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // 节点选项（专属出口选择器）
+  const seatRouteHealth = useMemo(
+    () => evaluateSeatRouteHealth(agySeat, data.nodes),
+    [agySeat, data.nodes]
+  );
+
+  // 节点选项（专属出口选择器；首项显式带出席位默认节点名与在线/离线状态圆点）
   const nodeOptions: SelectOption[] = useMemo(() => {
+    const sn = seatRouteHealth.seatNode;
+    const followLabel = sn
+      ? t('accountsAgy.node.followSeatDefaultWithNode', {
+          node: translateNodeName(sn.name),
+          status: seatRouteHealth.hasOfflineAlert
+            ? t('accountsAgy.node.statusOfflineShort')
+            : sn.status === 'online'
+              ? t('accountsAgy.node.statusOnlineShort')
+              : t('accountsAgy.node.statusUnverifiedShort')
+        })
+      : t('accountsAgy.node.followSeatDefault');
+    const followDotColor = sn
+      ? seatRouteHealth.hasOfflineAlert
+        ? '#F27973'
+        : sn.status === 'online'
+          ? '#34D399'
+          : '#94A3B8'
+      : undefined;
     const base: SelectOption[] = [
-      { value: '', label: t('accountsAgy.node.followSeatDefault') }
+      { value: '', label: followLabel, dotColor: followDotColor }
     ];
     for (const n of data.nodes) {
       const score =
@@ -238,14 +276,18 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         : n.protocol === 'DIRECT_PHYSICAL'
           ? ` (${privacyMode ? t('accountsAgy.node.directExitMasked') : t('accountsAgy.node.directExit')})`
           : '';
+      const offlineTag =
+        n.protocol !== 'DIRECT_PHYSICAL' && (!n.enabled || n.status === 'offline')
+          ? ` · ${t('accountsAgy.node.statusOfflineShort')}`
+          : '';
       base.push({
         value: n.id,
-        label: `${translateNodeName(n.name)}${score}${ip}`,
+        label: `${translateNodeName(n.name)}${offlineTag}${score}${ip}`,
         dotColor: n.status === 'online' ? '#34D399' : n.status === 'offline' ? '#F27973' : '#94A3B8'
       });
     }
     return base;
-  }, [data.nodes, privacyMode, locale]);
+  }, [data.nodes, privacyMode, locale, seatRouteHealth, t, translateNodeName]);
 
   // 检测多账号共享同一出口 IP 的风控撞车预警
   const ipUsageCount = useMemo(() => {
@@ -668,6 +710,29 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     }
   }
 
+  async function handleQuickSwitchSeatToRecommended() {
+    const targetNode = seatRouteHealth.recommendedOnlineNode;
+    if (!agySeat || !targetNode || switchingSeatNode) return;
+    setSwitchingSeatNode(true);
+    try {
+      await api.updateSeat(agySeat.id, { boundNodeId: targetNode.id, relayNodeId: '' });
+      await onReload();
+      onToast(
+        t('accountsAgy.routeAlert.switchedSeatToast', {
+          node: translateNodeName(targetNode.name)
+        })
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? formatBackendMsg(err.message)
+          : t('accountsAgy.toast.boundNodeUpdateFailed')
+      );
+    } finally {
+      setSwitchingSeatNode(false);
+    }
+  }
+
   async function handleSwitch(acct: AccountPublicDto, restartOverride?: boolean) {
     let forceSwitch = false;
     if (acct.status === 'verify_required' || acct.status === 'region_blocked') {
@@ -680,6 +745,29 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       }
       forceSwitch = true;
     }
+
+    const routeRisk = evaluateAccountRouteRisk(acct, agySeat, data.nodes);
+    if (routeRisk.needsPreSwitchConfirm && routeRisk.effectiveNode) {
+      const nodeLabel = translateNodeName(routeRisk.effectiveNode.name);
+      const ep = formatNodeEndpoint(routeRisk.effectiveNode, privacyMode);
+      const nodeDisplay = ep ? `${nodeLabel} (${ep})` : nodeLabel;
+      const tip = routeRisk.isExplicitNode
+        ? t('accountsAgy.confirm.offlineExclusiveNode', { node: nodeDisplay })
+        : t('accountsAgy.confirm.offlineSeatNoFallback', { node: nodeDisplay });
+      if (!window.confirm(tip)) {
+        setSwitchBanner({
+          tone: 'error',
+          title: t('accountsAgy.switchBanner.failedTitle', {
+            email: maskEmail(acct.email, privacyMode)
+          }),
+          detail: tip,
+          steps: []
+        });
+        return;
+      }
+      forceSwitch = true;
+    }
+
     const willRestart = restartOverride ?? autoRestart;
     setBusyId(acct.id);
     try {
@@ -689,18 +777,30 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         syncSeatNode: true,
         forceSwitch
       });
+      const hasWarn = Boolean(res.failoverFrom || res.warning || res.steps.some(st => !st.ok));
       setSwitchBanner({
+        tone: hasWarn ? 'warn' : 'ok',
         title: t('accountsAgy.switchBanner.title', {
           email: maskEmail(res.switchedEmail, privacyMode),
           node: translateNodeName(res.nodeName)
         }),
+        detail: res.warning ? formatBackendMsg(res.warning) : undefined,
         steps: res.steps
       });
       await onReload();
       onToast(formatBackendMsg(res.message));
     } catch (err) {
       await onReload();
-      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.switchFailed'));
+      const errMsg = err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.switchFailed');
+      setSwitchBanner({
+        tone: 'error',
+        title: t('accountsAgy.switchBanner.failedTitle', {
+          email: maskEmail(acct.email, privacyMode)
+        }),
+        detail: errMsg,
+        steps: []
+      });
+      onToast(errMsg);
     } finally {
       setBusyId(null);
     }
@@ -1139,21 +1239,96 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         </div>
       )}
 
+      {/* 席位默认出口线路离线事前预警横幅（避免用户切号后断网或盲猜原因） */}
+      {seatRouteHealth.hasOfflineAlert && (
+        <div className="agy-route-offline-alert" role="alert">
+          <div className="agy-route-offline-body">
+            <div className="agy-route-offline-head">
+              <span className="agy-route-offline-badge">{t('accountsAgy.routeAlert.badge')}</span>
+              <strong>
+                {seatRouteHealth.hasRelayIssue
+                  ? t('accountsAgy.routeAlert.relayOfflineTitle', {
+                      node: seatRouteHealth.relayNode
+                        ? translateNodeName(seatRouteHealth.relayNode.name)
+                        : (agySeat?.relayNodeId ?? '')
+                    })
+                  : t('accountsAgy.routeAlert.seatOfflineTitle', {
+                      node: seatRouteHealth.seatNode
+                        ? translateNodeName(seatRouteHealth.seatNode.name)
+                        : '',
+                      endpoint: formatNodeEndpoint(seatRouteHealth.seatNode, privacyMode)
+                        ? ` (${formatNodeEndpoint(seatRouteHealth.seatNode, privacyMode)})`
+                        : ''
+                    })}
+              </strong>
+            </div>
+            <div className="agy-route-offline-desc">
+              {seatRouteHealth.recommendedOnlineNode
+                ? t('accountsAgy.routeAlert.descWithFallback', {
+                    fallback: translateNodeName(seatRouteHealth.recommendedOnlineNode.name)
+                  })
+                : t('accountsAgy.routeAlert.descNoFallback')}
+            </div>
+          </div>
+          <div className="agy-route-offline-actions">
+            {seatRouteHealth.recommendedOnlineNode && (
+              <button
+                type="button"
+                className="btn-pill btn-amber-solid btn-xs"
+                disabled={switchingSeatNode}
+                onClick={() => void handleQuickSwitchSeatToRecommended()}
+              >
+                {switchingSeatNode
+                  ? t('accountsAgy.routeAlert.switchingBtn')
+                  : t('accountsAgy.routeAlert.switchToNodeBtn', {
+                      node: translateNodeName(seatRouteHealth.recommendedOnlineNode.name)
+                    })}
+              </button>
+            )}
+            {onOpenTakeover && (
+              <button type="button" className="btn-pill btn-soft btn-xs" onClick={onOpenTakeover}>
+                {t('accountsAgy.routeAlert.configRelayBtn')}
+              </button>
+            )}
+            {onOpenNodes && (
+              <button type="button" className="btn-pill btn-soft btn-xs" onClick={onOpenNodes}>
+                {t('accountsAgy.routeAlert.openNodesBtn')}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {switchBanner && (
-        <div className="agy-switch-banner">
+        <div
+          className={`agy-switch-banner ${switchBanner.tone === 'error' ? 'is-error' : switchBanner.tone === 'warn' ? 'is-warn' : ''}`}
+          role={switchBanner.tone === 'error' ? 'alert' : 'status'}
+        >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
             <strong style={{ fontSize: 12.5 }}>{switchBanner.title}</strong>
-            <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setSwitchBanner(null)}>
-              {t('common.actions.hide')}
-            </button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {switchBanner.tone === 'error' && onOpenNodes && (
+                <button type="button" className="btn-pill btn-soft btn-xs" onClick={onOpenNodes}>
+                  {t('accountsAgy.routeAlert.openNodesBtn')}
+                </button>
+              )}
+              <button type="button" className="btn-pill btn-soft btn-xs" onClick={() => setSwitchBanner(null)}>
+                {t('common.actions.hide')}
+              </button>
+            </div>
           </div>
-          <div className="agy-step-chips">
-            {switchBanner.steps.map((st, idx) => (
-              <span key={idx} className={`agy-step-chip ${st.ok ? 'ok' : 'err'}`}>
-                {st.ok ? '✓' : '✕'} {formatBackendMsg(st.detail)}
-              </span>
-            ))}
-          </div>
+          {switchBanner.detail && (
+            <div style={{ fontSize: 12, lineHeight: 1.5 }}>{switchBanner.detail}</div>
+          )}
+          {switchBanner.steps.length > 0 && (
+            <div className="agy-step-chips">
+              {switchBanner.steps.map((st, idx) => (
+                <span key={idx} className={`agy-step-chip ${st.ok ? 'ok' : 'err'}`}>
+                  {st.ok ? '✓' : '✕'} {formatBackendMsg(st.detail)}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -1384,6 +1559,32 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                     />
                   </div>
                 </div>
+
+                {(() => {
+                  const risk = evaluateAccountRouteRisk(acct, agySeat, data.nodes);
+                  if (!risk.isOfflineOrDisabled || !risk.effectiveNode) return null;
+                  const ep = formatNodeEndpoint(risk.effectiveNode, privacyMode);
+                  const nodeWithEp = ep
+                    ? `${translateNodeName(risk.effectiveNode.name)} (${ep})`
+                    : translateNodeName(risk.effectiveNode.name);
+                  return (
+                    <div className={`agy-err-banner ${risk.needsPreSwitchConfirm ? 'is-crit' : ''}`}>
+                      <span className="agy-err-badge">
+                        {t('accountsAgy.card.offlineNodeBadge')}
+                      </span>
+                      <span>
+                        {risk.isExplicitNode
+                          ? t('accountsAgy.card.offlineExclusiveWarn', { node: nodeWithEp })
+                          : risk.willAutoFailover && risk.recommendedOnlineNode
+                            ? t('accountsAgy.card.offlineFollowFailoverWarn', {
+                                node: nodeWithEp,
+                                fallback: translateNodeName(risk.recommendedOnlineNode.name)
+                              })
+                            : t('accountsAgy.card.offlineFollowNoFallbackWarn', { node: nodeWithEp })}
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 {sharedIpCount >= 2 && boundNode?.exitIp && (
                   <div className="agy-ip-warn">

@@ -118,21 +118,35 @@ impl ProxyNodeImporter {
         result
     }
 
-    /// 远程拉取订阅内容（提取 `Subscription-Userinfo` 与建议名称）
+    /// 远程拉取订阅内容（提取 `Subscription-Userinfo` 与建议名称；含重定向 SSRF 防护与 16MB 流式上限）
     pub async fn fetch_subscription_with_meta(
         subscription_url: &str,
         proxy_url: Option<&str>,
     ) -> Result<SubscriptionFetchResult, String> {
-        let parsed = Url::parse(subscription_url.trim())
+        Self::fetch_subscription_with_meta_checked(subscription_url, proxy_url, false).await
+    }
+
+    #[doc(hidden)]
+    pub async fn fetch_subscription_with_meta_checked(
+        subscription_url: &str,
+        proxy_url: Option<&str>,
+        allow_loopback_for_test: bool,
+    ) -> Result<SubscriptionFetchResult, String> {
+        const MAX_SUBSCRIPTION_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_REDIRECT_HOPS: usize = 5;
+
+        let mut current = Url::parse(subscription_url.trim())
             .map_err(|_| "订阅地址必须是合法的 http:// 或 https:// URL".to_string())?;
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        if current.scheme() != "http" && current.scheme() != "https" {
             return Err("订阅地址必须是合法的 http:// 或 https:// URL".to_string());
         }
 
+        let clean_proxy = proxy_url.map(str::trim).filter(|s| !s.is_empty());
         let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(12))
             .timeout(Duration::from_secs(25));
-        if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = clean_proxy {
             let proxy = Proxy::all(p).map_err(|e| format!("订阅拉取代理无效: {e}"))?;
             builder = builder.proxy(proxy);
         } else {
@@ -140,12 +154,43 @@ impl ProxyNodeImporter {
         }
         let client = builder.build().map_err(|e| e.to_string())?;
 
-        let resp = client
-            .get(parsed.clone())
-            .header(USER_AGENT, format!("ClashMeta/1.18 AgentProxyHub/{}", ProjectMetadata::VERSION))
-            .send()
-            .await
-            .map_err(|e| format!("拉取订阅失败: {e}"))?;
+        let mut resp_opt = None;
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            if current.scheme() != "http" && current.scheme() != "https" {
+                return Err("安全拦截：订阅重定向目标必须是 http:// 或 https:// URL".to_string());
+            }
+            if clean_proxy.is_none() && !allow_loopback_for_test {
+                validate_subscription_target_not_internal(&current).await?;
+            }
+            let resp = client
+                .get(current.clone())
+                .header(
+                    USER_AGENT,
+                    format!("ClashMeta/1.18 AgentProxyHub/{}", ProjectMetadata::VERSION),
+                )
+                .send()
+                .await
+                .map_err(|e| format!("拉取订阅失败: {e}"))?;
+
+            let code = resp.status().as_u16();
+            if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_REDIRECT_HOPS {
+                    return Err("拉取订阅失败：重定向次数过多".to_string());
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "订阅重定向响应缺少 Location 头".to_string())?;
+                current = current
+                    .join(loc)
+                    .map_err(|e| format!("解析订阅重定向地址失败: {e}"))?;
+                continue;
+            }
+            resp_opt = Some(resp);
+            break;
+        }
+        let mut resp = resp_opt.ok_or_else(|| "拉取订阅失败：未收到有效响应".to_string())?;
 
         if !resp.status().is_success() {
             return Err(format!("订阅服务端返回 HTTP {}", resp.status().as_u16()));
@@ -154,20 +199,35 @@ impl ProxyNodeImporter {
         let userinfo_raw = resp
             .headers()
             .get("subscription-userinfo")
-            .and_then(|v| v.to_str().ok());
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let header_traffic =
-            SubscriptionTrafficParser::parse_subscription_userinfo_header(userinfo_raw);
+            SubscriptionTrafficParser::parse_subscription_userinfo_header(userinfo_raw.as_deref());
 
         let content_disp = resp
             .headers()
             .get("content-disposition")
-            .and_then(|v| v.to_str().ok());
-        let suggested_name = extract_subscription_name(content_disp, &parsed);
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let suggested_name = extract_subscription_name(content_disp.as_deref(), &current);
 
-        let raw_content = resp
-            .text()
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_SUBSCRIPTION_BYTES {
+                return Err("订阅响应体积超过 16MB 安全上限，已中止下载".to_string());
+            }
+        }
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("读取订阅响应体失败: {e}"))?;
+            .map_err(|e| format!("读取订阅响应体失败: {e}"))?
+        {
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_SUBSCRIPTION_BYTES {
+                return Err("订阅响应体积超过 16MB 安全上限，已中止下载".to_string());
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+        let raw_content = String::from_utf8_lossy(&raw_bytes).into_owned();
         if raw_content.trim().is_empty() {
             return Err("订阅返回空内容".to_string());
         }
@@ -178,6 +238,65 @@ impl ProxyNodeImporter {
             header_traffic,
         })
     }
+}
+
+fn is_forbidden_subscription_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 0
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_subscription_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+async fn validate_subscription_target_not_internal(url: &Url) -> Result<(), String> {
+    let Some(host) = url.host_str() else {
+        return Err("订阅地址缺少合法主机名".to_string());
+    };
+    let clean = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty()
+        || clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean.ends_with(".local")
+    {
+        return Err(format!("安全拦截：禁止直连拉取本机或局域网订阅地址 ({clean})"));
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        if is_forbidden_subscription_ip(ip) {
+            return Err(format!("安全拦截：禁止直连拉取环回/私网/元数据地址 ({ip})"));
+        }
+        return Ok(());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    if let Ok(addrs) = tokio::net::lookup_host((clean.as_str(), port)).await {
+        for sa in addrs {
+            if is_forbidden_subscription_ip(sa.ip()) {
+                return Err(format!(
+                    "安全拦截：订阅域名 {clean} 解析到禁止访问的内网或环回地址 ({})",
+                    sa.ip()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn extract_subscription_name(content_disposition: Option<&str>, sub_uri: &Url) -> String {

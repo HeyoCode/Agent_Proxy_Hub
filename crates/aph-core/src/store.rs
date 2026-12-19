@@ -43,6 +43,10 @@ impl HubStateStore {
         &self.state_path
     }
 
+    pub fn hub_dir(&self) -> &Path {
+        self.state_path.parent().unwrap_or_else(|| Path::new("."))
+    }
+
     pub fn vault(&self) -> &CredentialVault {
         &self.vault
     }

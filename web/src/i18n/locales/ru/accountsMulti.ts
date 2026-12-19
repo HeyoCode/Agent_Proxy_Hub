@@ -87,6 +87,7 @@ export const accountsMultiRu: DeepSchema<typeof accountsMultiZhCN> = {
   },
   node: {
     followSeatDefault: 'Как у слота {name}',
+    followSeatDefaultWithNode: 'Слот {name} ({node} · {status})',
     purityScoreSuffix: ' · {grade} {score} б.',
     directExit: 'Прямой выход NIC',
     directExitMasked: 'Прямой выход (скрыто)',
@@ -173,6 +174,7 @@ export const accountsMultiRu: DeepSchema<typeof accountsMultiZhCN> = {
   },
   banner: {
     switchedTitle: 'Переключено {name} на {email} (выход: {node})',
+    switchFailedTitle: 'Переключение {name} на {email} прервано',
   },
   empty: {
     title: 'Пул аккаунтов {name} пуст',

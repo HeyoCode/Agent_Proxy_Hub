@@ -15,7 +15,11 @@ export const accountsAgyRu: DeepSchema<typeof accountsAgyZhCN> = {
   },
   node: {
     followSeatDefault: 'Как в слоте Antigravity',
+    followSeatDefaultWithNode: 'Узел слота ({node} · {status})',
     followSeatDefaultShort: 'Узел слота',
+    statusOnlineShort: 'Онлайн',
+    statusOfflineShort: 'Офлайн',
+    statusUnverifiedShort: 'Не проверен',
     purityScoreSuffix: ' · {grade} {score} б.',
     directExit: 'Прямой выход NIC',
     directExitMasked: 'Прямой NIC (скрыт)',
@@ -90,6 +94,19 @@ export const accountsAgyRu: DeepSchema<typeof accountsAgyZhCN> = {
   },
   switchBanner: {
     title: 'Переключено на {email} (узел: {node})',
+    failedTitle: 'Переключение на {email} прервано (текущая сессия сохранена)',
+  },
+  routeAlert: {
+    badge: 'Узел офлайн',
+    seatOfflineTitle: 'Узел слота «{node}»{endpoint} недоступен (таймаут / офлайн)',
+    relayOfflineTitle: 'Релей-узел слота «{node}» офлайн или отключён — трафик заблокирован',
+    descWithFallback: 'Аккаунты без личного узла при переключении автоматически перейдут на онлайн-узел «{fallback}». Для статического резидентского узла настройте релей.',
+    descNoFallback: 'В пуле нет проверенных онлайн-узлов прокси. Прямое переключение будет заблокировано защитой Fail-Close — сначала проверьте или смените узел.',
+    switchToNodeBtn: 'Переключить слот на «{node}»',
+    switchingBtn: 'Переключение...',
+    switchedSeatToast: 'Узел слота переключён на онлайн-маршрут «{node}»',
+    configRelayBtn: 'Настроить релей',
+    openNodesBtn: 'Открыть пул узлов',
   },
   empty: {
     title: 'Пул аккаунтов Antigravity пуст',
@@ -110,6 +127,10 @@ export const accountsAgyRu: DeepSchema<typeof accountsAgyZhCN> = {
     boundNodeLabel: 'Личный узел выхода',
     boundNodeAria: 'Выберите личный узел выхода для этого аккаунта',
     sharedIpWarn: '⚠ Общий IP выхода {ip} у {count} аккаунтов — назначьте разные узлы во избежание связывания',
+    offlineNodeBadge: 'Узел офлайн',
+    offlineExclusiveWarn: 'Личный узел «{node}» офлайн (таймаут). Переключение будет заблокировано — выберите онлайн-узел или настройте релей.',
+    offlineFollowFailoverWarn: 'Узел слота «{node}» офлайн; при переключении сработает авторезерв на «{fallback}».',
+    offlineFollowNoFallbackWarn: 'Узел слота «{node}» офлайн, а в пуле нет онлайн-узлов. Сначала восстановите маршрут в пуле узлов.',
     errBadgeRevoked: 'RT отозван',
     errBadgeBanned: 'Заблокирован',
     errBadgeRefresh: 'Замечание',
@@ -194,6 +215,8 @@ export const accountsAgyRu: DeepSchema<typeof accountsAgyZhCN> = {
   confirm: {
     forceSwitchRegionBlocked: 'Узел выхода для аккаунта {email} находится в регионе, не поддерживаемом Google Cloud Code — в IDE возможны ошибки.\nРекомендуется сначала выбрать узел US/JP/SG. Переключить принудительно?',
     forceSwitchVerifyRequired: 'Аккаунт {email} ещё не прошёл проверку безопасности Google — ответы в IDE могут быть заблокированы.\nРекомендуется сначала нажать «🛡 Изолир. проверка». Переключить принудительно?',
+    offlineExclusiveNode: 'Личный узел «{node}» этого аккаунта сейчас офлайн (таймаут).\nПрямое переключение может завершиться ошибкой или оставить приложение без сети (для резидентских узлов обычно нужен релей).\n\nВсё равно попытаться переключить принудительно?',
+    offlineSeatNoFallback: 'Узел слота «{node}» сейчас офлайн, а других онлайн-узлов прокси в пуле нет.\nПрямое переключение может оставить приложение без доступа к сети. Рекомендуется сначала проверить пул узлов.\n\nВсё равно попытаться переключить принудительно?',
     deleteAccount: 'Удалить {email} из пула аккаунтов? (Текущая локальная авторизация не будет затронута)',
   },
   oauth: {

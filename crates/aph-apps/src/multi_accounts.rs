@@ -1870,19 +1870,13 @@ pub fn write_local_claude_credential(
         if write_keyring {
             let user = std::env::var("USER").unwrap_or_else(|_| "claude".to_string());
             let json_str = String::from_utf8_lossy(&cred_bytes).into_owned();
-            let status = std::process::Command::new("security")
-                .args([
-                    "add-generic-password",
-                    "-U",
-                    "-a",
-                    &user,
-                    "-s",
-                    "Claude Code-credentials",
-                    "-w",
-                    &json_str,
-                ])
-                .status();
-            if status.is_ok_and(|s| s.success()) {
+            if crate::agy_accounts::write_macos_keychain_secret(
+                "Claude Code-credentials",
+                &user,
+                &json_str,
+            )
+            .is_ok()
+            {
                 targets.push("macOS Keychain (Claude Code-credentials)".to_string());
             } else {
                 atomic_write_bytes(&cred_path, &cred_bytes)?;

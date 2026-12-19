@@ -341,3 +341,56 @@ fn quota_overview_respects_timezone_offset_reset_since_and_disabled_seat_green_l
     // 最新上下文取最新轮次 c2 (2000)
     assert_eq!(claude_card.latest_context_tokens, 2000);
 }
+
+#[test]
+fn session_log_scanner_incremental_offset_append_and_truncate_rescan() {
+    use std::io::Write;
+
+    let tmp = TempDir::new().unwrap();
+    let claude_dir = tmp.path().join(".claude").join("projects").join("demo-proj");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let log_file = claude_dir.join("sess-inc.jsonl");
+
+    let line1 = r#"{"timestamp":"2026-12-19T10:00:00Z","cwd":"F:/repo","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":500,"cache_creation_input_tokens":0}}}"#;
+    std::fs::write(&log_file, format!("{line1}\n")).unwrap();
+
+    let scanner = SessionLogScanner::new(Some(tmp.path().to_path_buf()));
+    let (e1, _, changed1) = scanner.scan_incremental_with_change_flag();
+    assert!(changed1);
+    assert_eq!(e1.len(), 1);
+    assert_eq!(e1[0].output_tokens, 200);
+
+    // 1. 追加流式更新（同 msg_1 终态更大）+ 新回合 msg_2（触发字节偏移增量续读）
+    let line2 = r#"{"timestamp":"2026-12-19T10:00:05Z","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":1000,"output_tokens":450,"cache_read_input_tokens":500,"cache_creation_input_tokens":0}}}"#;
+    let line3 = r#"{"timestamp":"2026-12-19T10:01:00Z","message":{"id":"msg_2","model":"claude-sonnet-4-5","usage":{"input_tokens":2000,"output_tokens":300,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+        writeln!(f, "{line2}").unwrap();
+        writeln!(f, "{line3}").unwrap();
+    }
+
+    let (e2, _, changed2) = scanner.scan_incremental_with_change_flag();
+    assert!(changed2);
+    assert_eq!(e2.len(), 2);
+    let m1 = e2.iter().find(|e| e.id.ends_with("msg_1")).unwrap();
+    let m2 = e2.iter().find(|e| e.id.ends_with("msg_2")).unwrap();
+    assert_eq!(m1.output_tokens, 450);
+    assert_eq!(m2.output_tokens, 300);
+
+    // 与冷启动全量重扫完全一致
+    let fresh_entries = SessionLogScanner::parse_claude_session(&log_file);
+    assert_eq!(fresh_entries.len(), 2);
+    assert_eq!(
+        fresh_entries.iter().map(|e| e.total_tokens()).sum::<i64>(),
+        e2.iter().map(|e| e.total_tokens()).sum::<i64>()
+    );
+
+    // 2. 截断重写为更短文件（不同头部指纹），必须自动回退全量重扫
+    let line_reset = r#"{"timestamp":"2026-12-19T11:00:00Z","cwd":"F:/repo2","message":{"id":"msg_reset","model":"claude-sonnet-4-5","usage":{"input_tokens":300,"output_tokens":80,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+    std::fs::write(&log_file, format!("{line_reset}\n")).unwrap();
+    let (e3, _, changed3) = scanner.scan_incremental_with_change_flag();
+    assert!(changed3);
+    assert_eq!(e3.len(), 1);
+    assert!(e3[0].id.ends_with("msg_reset"));
+    assert_eq!(e3[0].output_tokens, 80);
+}

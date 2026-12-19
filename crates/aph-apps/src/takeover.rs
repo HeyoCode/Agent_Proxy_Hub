@@ -638,7 +638,9 @@ impl AppProxyTakeoverService {
 
             let is_agy_main = stem_lower == "antigravity";
             let is_agy_companion = (stem_lower.starts_with("language_server")
-                || stem_lower.contains("jetski"))
+                || stem_lower.contains("jetski")
+                || stem_lower.starts_with("agy-desktop-helper")
+                || stem_lower.starts_with("agy-desktop-rtc"))
                 && install_dirs
                     .iter()
                     .any(|dir| !dir.is_empty() && exe_lower.starts_with(dir));
@@ -649,7 +651,14 @@ impl AppProxyTakeoverService {
         }
         if leftover_killed > 0 {
             closed_count = closed_count.max(leftover_killed);
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            // 确认残余主进程与 language_server 句柄已完全释放，防止退出落盘覆盖刚写入的 Unified 凭据
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let (rem, _) = collect_antigravity_pids_and_dirs(my_pid);
+                if rem.is_empty() {
+                    break;
+                }
+            }
         }
 
         self.invalidate_process_caches();

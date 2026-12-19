@@ -19,12 +19,18 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::sidecar::SidecarChainSpec;
 use crate::sni::{is_fake_ip, try_extract_sni};
-use crate::upstream::{BoxedStream, UpstreamConnector, RELAY_HOP_ERR_PREFIX};
+use crate::upstream::{
+    is_forbidden_proxy_target_host, BoxedStream, UpstreamConnector, RELAY_HOP_ERR_PREFIX,
+};
+
+/// 单席位最大并发入站代理连接上限（防止突发连接风暴耗尽本地句柄）
+const MAX_CONCURRENT_CONNECTIONS_PER_SEAT: usize = 512;
 
 struct SeatListenerState {
     seat: RwLock<AppSeat>,
@@ -46,6 +52,7 @@ struct SeatListenerState {
     ipv6_blocked_count: AtomicI64,
     last_effective_node_name: RwLock<Option<String>>,
     recent_connections: Mutex<VecDeque<RecentConnectionEntry>>,
+    conn_semaphore: Arc<Semaphore>,
 }
 
 impl SeatListenerState {
@@ -70,6 +77,7 @@ impl SeatListenerState {
             ipv6_blocked_count: AtomicI64::new(0),
             last_effective_node_name: RwLock::new(None),
             recent_connections: Mutex::new(VecDeque::with_capacity(20)),
+            conn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS_PER_SEAT)),
         }
     }
 
@@ -606,10 +614,15 @@ async fn accept_loop(
                 let Ok((stream, _)) = res else {
                     break;
                 };
+                let Ok(permit) = Arc::clone(&st.conn_semaphore).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let srv = Arc::clone(&server);
                 let st_c = Arc::clone(&st);
                 let tok = cancel.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     handle_client(srv, st_c, stream, tok).await;
                 });
             }
@@ -1390,6 +1403,23 @@ async fn dial_upstream_or_block(
     target_port: u16,
 ) -> DialResult {
     let seat = st.seat.read().unwrap().clone();
+    if !server.connector.allow_loopback_target_for_test()
+        && is_forbidden_proxy_target_host(target_host)
+    {
+        st.kill_switch_blocked_count.fetch_add(1, Ordering::Relaxed);
+        HubEventLogger::default_logger().warn(
+            "SECURITY",
+            format!(
+                "{} 安全拦截：禁止代理转发至环回或链路本地地址 ({target_host}:{target_port})",
+                seat.name
+            ),
+        );
+        return DialResult {
+            stream: None,
+            route_summary: "安全拦截 (禁止访问环回/链路本地地址)".to_string(),
+            outcome: "BLOCKED",
+        };
+    }
     let is_stun_port = target_port == 3478 || target_port == 19302;
     if is_stun_port {
         HubEventLogger::default_logger().warn(

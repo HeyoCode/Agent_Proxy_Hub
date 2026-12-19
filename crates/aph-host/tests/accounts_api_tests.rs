@@ -1,9 +1,23 @@
 use aph_host::{start_hub_server, HubHostOptions};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
+
+fn authed_client(token: &str) -> Client {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-aph-token"),
+        HeaderValue::from_str(token).expect("valid token header"),
+    );
+    Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .build()
+        .expect("authed http client")
+}
 
 async fn spawn_mock_google_oauth_server() -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
@@ -48,6 +62,7 @@ async fn antigravity_accounts_full_lifecycle_secrets_no_store_and_switch() {
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub server");
@@ -58,7 +73,7 @@ async fn antigravity_accounts_full_lifecycle_secrets_no_store_and_switch() {
     }
 
     let base = srv.base_url();
-    let client = Client::new();
+    let client = authed_client(srv.api_token());
 
     // 1. 预览多字段解析（不吐明文密码）
     let raw_line = "team.jp@gmail.com----JpPass#2026----rec.jp@outlook.com----JBSWY3DPEHPK3PXP----1//0gRealRefreshTokenTest1234567890";
@@ -265,11 +280,12 @@ async fn multi_platform_codex_claude_gemini_accounts_end_to_end() {
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
     let base = srv.base_url();
-    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+    let client = authed_client(srv.api_token());
 
     // 1. 列出全部 20 个平台能力（Phase 1-3 11 平台 + Phase 4 9 款通用 CLI，覆盖全部 22 款席位）
     let plats: Value = client
@@ -462,11 +478,12 @@ async fn phase2_cursor_copilot_kiro_and_claude_anti_overwrite_end_to_end() {
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
     let base = srv.base_url();
-    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+    let client = authed_client(srv.api_token());
 
     // 2. Cursor：本机 state.vscdb 捕获 + 导入第 2 个账号 + 切换（验证 state.vscdb 单事务清理旧键并原子替换）
     let cap_cursor: Value = client
@@ -808,11 +825,12 @@ async fn phase3_windsurf_zed_trae_codebuddy_end_to_end() {
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
     let base = srv.base_url();
-    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+    let client = authed_client(srv.api_token());
 
     // 2. Windsurf：捕获本机 + 导入第 2 个号 + 单事务切号 + 脱敏校验
     let cap_ws: Value = client
@@ -1089,11 +1107,12 @@ async fn phase4_cli_api_key_profiles_switch_and_env_injection_end_to_end() {
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
     let base = srv.base_url();
-    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+    let client = authed_client(srv.api_token());
 
     // 1. 向 DeepSeek Harness 添加 2 个 API Key 档案（第 1 个自动激活，第 2 个待切，且响应严格脱敏）
     let add1: Value = client
@@ -1261,11 +1280,12 @@ async fn audit_security_and_reliability_regressions() {
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
     let base = srv.base_url();
-    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+    let client = authed_client(srv.api_token());
 
     // 添加 2 条 DeepSeek CLI 档案
     let add1: Value = client
@@ -1375,6 +1395,7 @@ async fn rt_anti_expiry_disk_absorption_rotated_writeback_and_per_account_mutex(
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
@@ -1574,11 +1595,12 @@ async fn account_export_formats_security_and_encrypted_roundtrip_e2e() {
         custom_wwwroot: None,
         verify_port: None,
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
     let base = srv.base_url();
-    let client = reqwest::Client::builder().no_proxy().build().expect("http");
+    let client = authed_client(srv.api_token());
 
     // 1. 安全红线：Sec-Fetch-Site: cross-site 访问导出接口必须返回 403 Forbidden
     let cross_site_resp = client
@@ -1818,12 +1840,14 @@ async fn account_export_formats_security_and_encrypted_roundtrip_e2e() {
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start readonly hub");
     let ro_base = ro_srv.base_url();
+    let ro_client = authed_client(ro_srv.api_token());
 
-    let ro_full = client
+    let ro_full = ro_client
         .post(format!("{ro_base}/api/accounts/export"))
         .header("Sec-Fetch-Site", "same-origin")
         .json(&json!({ "scope": "all", "format": "json", "secretLevel": "full" }))
@@ -1832,7 +1856,7 @@ async fn account_export_formats_security_and_encrypted_roundtrip_e2e() {
         .expect("ro full");
     assert_eq!(ro_full.status().as_u16(), 403);
 
-    let ro_safe = client
+    let ro_safe = ro_client
         .post(format!("{ro_base}/api/accounts/export"))
         .header("Sec-Fetch-Site", "same-origin")
         .json(&json!({ "scope": "all", "format": "csv", "secretLevel": "redacted" }))
@@ -1978,6 +2002,7 @@ async fn antigravity_verification_lifecycle_auto_onboard_switch_guard_and_recove
         custom_wwwroot: None,
         verify_port: None,
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub server");
@@ -1993,7 +2018,7 @@ async fn antigravity_verification_lifecycle_auto_onboard_switch_guard_and_recove
     }
 
     let base = srv.base_url();
-    let client = Client::new();
+    let client = authed_client(srv.api_token());
 
     // 1. 导入即自动识别 403 VALIDATION_REQUIRED，绝不再伪装成绿灯 valid
     let raw_line = "verify.user@gmail.com----VerifyPass#99----rec@outlook.com----JBSWY3DPEHPK3PXP----1//0gVerifyFlowRT1234567890";
@@ -2143,10 +2168,12 @@ async fn antigravity_verification_lifecycle_auto_onboard_switch_guard_and_recove
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start ro hub");
-    let ro_resp = client
+    let ro_client = authed_client(ro_srv.api_token());
+    let ro_resp = ro_client
         .post(format!("{}/api/accounts/antigravity/{acct_id}/verify-browser", ro_srv.base_url()))
         .header("Sec-Fetch-Site", "same-origin")
         .json(&json!({ "mode": "verify" }))
@@ -2328,6 +2355,7 @@ async fn seat_relay_validation_and_main_switch_auto_conflict_resolution() {
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
@@ -2376,7 +2404,7 @@ async fn seat_relay_validation_and_main_switch_auto_conflict_resolution() {
         let _ = srv.coordinator.store.save(&d);
     }
 
-    let client = reqwest::Client::new();
+    let client = authed_client(srv.api_token());
 
     // 1. 绑定合法组合：SOCKS5-B 中转 -> SOCKS5-A 落地，应返回 200 并写入 relayNodeSnapshotHash
     let ok_resp = client
@@ -2501,11 +2529,12 @@ async fn api_key_custom_relay_full_lifecycle_codex_gemini_claude_and_live_probe(
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
     let base = srv.base_url();
-    let client = reqwest::Client::new();
+    let client = authed_client(srv.api_token());
 
     // 1. Codex 自定义中转添加 -> 真实 /refresh 检活 200 -> 切号验证 config.toml 与终端环境变量注入 -> 切回 OAuth 干净剥离
     let add_codex = client
@@ -2878,6 +2907,7 @@ async fn antigravity_switch_persists_preflight_quota_and_transient_failure_prese
         custom_wwwroot: None,
         verify_port: Some(0),
         override_bind_port: Some(0),
+        ..HubHostOptions::default()
     })
     .await
     .expect("start hub");
@@ -2893,7 +2923,7 @@ async fn antigravity_switch_persists_preflight_quota_and_transient_failure_prese
     }
 
     let base = srv.base_url();
-    let client = Client::new();
+    let client = authed_client(srv.api_token());
 
     // 1. 首次导入拿到旧快照 100% / 100%
     let imp: Value = client
@@ -3036,5 +3066,180 @@ async fn antigravity_switch_persists_preflight_quota_and_transient_failure_prese
 
     oauth_handle.abort();
     cc_handle.abort();
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn antigravity_switch_auto_failover_from_offline_seat_node_and_blocks_dead_exclusive_node() {
+    use aph_core::{ManagedAccount, ProxyNode, ProxyProtocol};
+
+    let tmp_hub = tempfile::tempdir().expect("tmp hub");
+    let tmp_home = tempfile::tempdir().expect("tmp home");
+    // 模拟新版 Antigravity 存在 .gemini/antigravity 目录，验证切号同时写回 Unified 凭据文件
+    std::fs::create_dir_all(tmp_home.path().join(".gemini").join("antigravity")).unwrap();
+    let (mock_base, mock_handle) = spawn_mock_google_oauth_server().await;
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+        ..HubHostOptions::default()
+    })
+    .await
+    .expect("start hub");
+
+    let dead_node_id = "n_jp_dead".to_string();
+    let healthy_node_id = "n_sg_online".to_string();
+    let acct_follow_id = "acct_follow_seat".to_string();
+    let acct_bound_dead_id = "acct_bound_dead".to_string();
+    let future_exp = chrono::Utc::now().timestamp() + 3000;
+
+    {
+        let mut d = srv.coordinator.doc.lock().unwrap();
+        d.preferences.agy_oauth_client_id = Some("test-client-id".to_string());
+        d.preferences.agy_oauth_client_secret = Some("test-client-secret".to_string());
+        d.nodes.push(ProxyNode {
+            id: dead_node_id.clone(),
+            name: "日本家宽(离线)".to_string(),
+            group: "住宅池".to_string(),
+            protocol: ProxyProtocol::SOCKS5,
+            host: "127.0.0.1".to_string(),
+            port: 1, // 不可达死端口
+            enabled: true,
+            status: "offline".to_string(),
+            ..ProxyNode::default()
+        });
+        d.nodes.push(ProxyNode {
+            id: healthy_node_id.clone(),
+            name: "新加坡在线节点".to_string(),
+            group: "高速池".to_string(),
+            protocol: ProxyProtocol::SOCKS5,
+            host: "203.0.113.55".to_string(),
+            port: 1080,
+            enabled: true,
+            status: "online".to_string(),
+            latency_ms: Some(120),
+            ..ProxyNode::default()
+        });
+        if let Some(seat) = d.seats.iter_mut().find(|s| s.id == "agy") {
+            seat.bound_node_id = Some(dead_node_id.clone());
+            seat.relay_node_id = None;
+        }
+        d.accounts.push(ManagedAccount {
+            id: acct_follow_id.clone(),
+            platform: "antigravity".to_string(),
+            email: "follow.seat@gmail.com".to_string(),
+            refresh_token: Some("1//0gFollowSeatRefreshToken".to_string()),
+            access_token: Some("ya29.cached-follow-at".to_string()),
+            expiry_timestamp: future_exp,
+            bound_node_id: None, // 跟随席位默认节点
+            status: "valid".to_string(),
+            ..ManagedAccount::default()
+        });
+        d.accounts.push(ManagedAccount {
+            id: acct_bound_dead_id.clone(),
+            platform: "antigravity".to_string(),
+            email: "bound.dead@gmail.com".to_string(),
+            refresh_token: Some("1//0gBoundDeadRefreshToken".to_string()),
+            access_token: Some("ya29.cached-dead-at".to_string()),
+            expiry_timestamp: future_exp,
+            bound_node_id: Some(dead_node_id.clone()), // 显式绑定离线死节点
+            status: "valid".to_string(),
+            ..ManagedAccount::default()
+        });
+        let _ = srv.coordinator.store.save(&d);
+    }
+
+    let base = srv.base_url();
+    let client = authed_client(srv.api_token());
+
+    // 场景 1：账号跟随席位默认节点，席位当前节点离线无中转 -> 自动容灾切换至在线节点并同步写入 Unified 凭据
+    {
+        let mut ep = srv.coordinator.oauth_endpoint_override.lock().unwrap();
+        *ep = Some((format!("{mock_base}/token"), format!("{mock_base}/userinfo")));
+    }
+    let sw_ok: Value = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_follow_id}/switch"))
+        .json(&json!({ "autoRestart": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .expect("switch follow")
+        .json()
+        .await
+        .expect("switch follow json");
+    assert_eq!(sw_ok["ok"], true);
+    assert_eq!(sw_ok["nodeName"], "新加坡在线节点");
+    assert_eq!(sw_ok["failoverFrom"], "日本家宽(离线)");
+    assert!(sw_ok["warning"].as_str().unwrap_or("").contains("日本家宽(离线)"));
+    assert!(sw_ok["message"].as_str().unwrap_or("").contains("日本家宽(离线)"));
+    assert!(sw_ok["writtenTargets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap_or("").contains("jetski-standalone-oauth-token-unified")));
+    {
+        let d = srv.coordinator.doc.lock().unwrap();
+        let agy_seat = d.seats.iter().find(|s| s.id == "agy").unwrap();
+        assert_eq!(agy_seat.bound_node_id.as_deref(), Some(healthy_node_id.as_str()));
+    }
+
+    // 场景 2：账号显式绑定离线死节点且刷新 + CloudCode 预检双双不可达 -> 返回 502 中止切号，绝不盲目覆写旧凭据
+    {
+        let mut ep = srv.coordinator.oauth_endpoint_override.lock().unwrap();
+        *ep = Some((
+            "http://127.0.0.1:1/token".to_string(),
+            "http://127.0.0.1:1/userinfo".to_string(),
+        ));
+        let mut cc = srv.coordinator.cloudcode_endpoint_override.lock().unwrap();
+        *cc = Some("http://127.0.0.1:1".to_string());
+    }
+    let sw_blocked = client
+        .post(format!("{base}/api/accounts/antigravity/{acct_bound_dead_id}/switch"))
+        .json(&json!({ "autoRestart": false, "syncSeatNode": true }))
+        .send()
+        .await
+        .expect("switch dead");
+    assert_eq!(sw_blocked.status().as_u16(), 502);
+    let err_body: Value = sw_blocked.json().await.expect("err json");
+    let msg = err_body["message"].as_str().unwrap_or("");
+    assert!(msg.contains("日本家宽(离线)") && msg.contains("中止切号"));
+
+    // 确认本机 Unified 凭据仍保持场景 1 的 follow.seat@gmail.com，未被死号污染
+    let local_cred = aph_apps::read_local_antigravity_credential(Some(tmp_home.path()), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_cred.email.as_deref(), Some("follow.seat@gmail.com"));
+
+    // 场景 3：多平台（Codex）已过期 OAuth 账号绑定离线死节点切号 -> 绝不静默写入过期 Token，必须返回 502 明确报错
+    let expired_codex_id = "acct_codex_expired_dead".to_string();
+    {
+        let mut d = srv.coordinator.doc.lock().unwrap();
+        d.accounts.push(ManagedAccount {
+            id: expired_codex_id.clone(),
+            platform: "codex".to_string(),
+            email: "expired.codex@openai.example".to_string(),
+            auth_mode: "oauth".to_string(),
+            refresh_token: Some("rt_expired_codex_dead".to_string()),
+            access_token: Some("at_already_expired".to_string()),
+            expiry_timestamp: chrono::Utc::now().timestamp() - 600,
+            bound_node_id: Some(dead_node_id.clone()),
+            status: "valid".to_string(),
+            ..ManagedAccount::default()
+        });
+        let _ = srv.coordinator.store.save(&d);
+    }
+    let codex_blocked = client
+        .post(format!("{base}/api/accounts/codex/{expired_codex_id}/switch"))
+        .json(&json!({ "syncSeatNode": true, "launchTerminal": false }))
+        .send()
+        .await
+        .expect("switch expired codex dead");
+    assert_eq!(codex_blocked.status().as_u16(), 502);
+    let codex_err: Value = codex_blocked.json().await.expect("codex err json");
+    assert!(codex_err["message"].as_str().unwrap_or("").contains("日本家宽(离线)"));
+
+    mock_handle.abort();
     srv.shutdown();
 }

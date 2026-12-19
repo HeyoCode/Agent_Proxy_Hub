@@ -1136,6 +1136,7 @@ export const App: React.FC = () => {
                   focusVerifyTarget={focusVerifyTarget}
                   onReload={reloadOverview}
                   onApplyTakeover={applyTakeoverSnapshot}
+                  onOpenNodes={() => setTab('nodes')}
                   onOpenSettings={() => setTab('settings')}
                   onToast={toast}
                 />

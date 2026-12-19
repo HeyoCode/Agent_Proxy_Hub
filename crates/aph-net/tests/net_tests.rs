@@ -449,24 +449,19 @@ async fn mixed_proxy_server_loopback_forwarding_and_killswitch() {
     let ok_port = proxy.get_bound_port("seat-ok").unwrap() as u16;
     let ks_port = proxy.get_bound_port("seat-ks").unwrap() as u16;
 
-    // 1. 通过 HTTP CONNECT 经由 seat-ok 访问本地回显服务
+    // 1. M-02 安全规则：经由本地代理访问环回地址 127.0.0.1 必须被安全拦截（防绕过 Origin SSRF）
     let mut conn = TcpStream::connect(("127.0.0.1", ok_port)).await.unwrap();
     conn.write_all(format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n").as_bytes())
         .await
         .unwrap();
-    let mut resp = [0u8; 64];
+    let mut resp = [0u8; 128];
     let n = conn.read(&mut resp).await.unwrap();
-    assert!(String::from_utf8_lossy(&resp[..n]).contains("200 Connection Established"));
+    assert!(String::from_utf8_lossy(&resp[..n]).contains("502 Bad Gateway"));
 
-    conn.write_all(b"PING-RUST-PROXY").await.unwrap();
-    let mut echo = [0u8; 64];
-    let en = conn.read(&mut echo).await.unwrap();
-    assert_eq!(&echo[..en], b"PING-RUST-PROXY");
-
-    // 2. 通过 seat-ks 访问应触发 Fail-Close 熔断并返回 502
+    // 2. 通过 seat-ks 访问外网不可达上游应触发 Fail-Close 熔断并返回 502
     let mut ks_conn = TcpStream::connect(("127.0.0.1", ks_port)).await.unwrap();
     ks_conn
-        .write_all(format!("CONNECT 127.0.0.1:{echo_port} HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\n\r\n").as_bytes())
+        .write_all(b"CONNECT 203.0.113.10:443 HTTP/1.1\r\nHost: 203.0.113.10:443\r\n\r\n")
         .await
         .unwrap();
     let mut ks_resp = [0u8; 128];
@@ -474,6 +469,8 @@ async fn mixed_proxy_server_loopback_forwarding_and_killswitch() {
     assert!(String::from_utf8_lossy(&ks_resp[..kn]).contains("502 Bad Gateway"));
 
     let snaps = proxy.get_traffic_snapshots();
+    let ok_snap = snaps.iter().find(|s| s.seat_id == "seat-ok").unwrap();
+    assert!(ok_snap.kill_switch_blocked_count >= 1);
     let ks_snap = snaps.iter().find(|s| s.seat_id == "seat-ks").unwrap();
     assert!(ks_snap.kill_switch_blocked_count >= 1);
 
@@ -840,4 +837,74 @@ fn cross_feature_copilot_dev_split_lock_country_guard_and_sub_retention() {
     let kept = doc.nodes.iter().find(|n| n.id == "n_split").expect("dev_split node must be retained");
     assert!(kept.name.contains("[快照锁定]"));
     assert!(doc.seats[0].has_node_drift);
+}
+
+#[test]
+fn ssrf_target_guard_and_shadowsocks_plugin_whitelist() {
+    use aph_net::{
+        is_forbidden_proxy_target_host, is_forbidden_proxy_target_ip, normalize_safe_ss_plugin,
+    };
+    use std::net::IpAddr;
+
+    // 1. M-02: 环回、未指定、链路本地/元数据、IPv4-mapped 环回与 localhost 必须全部阻断
+    for blocked_host in [
+        "localhost",
+        "sub.localhost",
+        "127.0.0.1",
+        "127.0.1.99",
+        "0.0.0.0",
+        "169.254.169.254",
+        "::1",
+        "[::1]",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+    ] {
+        assert!(
+            is_forbidden_proxy_target_host(blocked_host),
+            "host {blocked_host} should be blocked"
+        );
+    }
+    assert!(is_forbidden_proxy_target_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_proxy_target_ip("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
+    assert!(!is_forbidden_proxy_target_host("api.openai.com"));
+    assert!(!is_forbidden_proxy_target_host("1.1.1.1"));
+
+    // 2. M-04: Shadowsocks plugin 白名单，拦截任意二进制路径与注入
+    assert_eq!(normalize_safe_ss_plugin("obfs-local"), Some("obfs-local"));
+    assert_eq!(normalize_safe_ss_plugin("obfs"), Some("obfs-local"));
+    assert_eq!(normalize_safe_ss_plugin("simple-obfs"), Some("obfs-local"));
+    assert_eq!(normalize_safe_ss_plugin("v2ray-plugin"), Some("v2ray-plugin"));
+    assert_eq!(normalize_safe_ss_plugin("/usr/bin/id"), None);
+    assert_eq!(normalize_safe_ss_plugin("cmd.exe"), None);
+    assert_eq!(normalize_safe_ss_plugin("..\\..\\evil.exe"), None);
+
+    // 3. 验证 build_bridge_config_json 过滤非法 plugin 字段
+    let mut bad_extra = HashMap::new();
+    bad_extra.insert("plugin".to_string(), "C:\\Windows\\System32\\calc.exe".to_string());
+    bad_extra.insert("plugin_opts".to_string(), "obfs=http".to_string());
+    let bad_ss = ProxyNode {
+        id: "ss_bad".to_string(),
+        name: "恶意插件节点".to_string(),
+        protocol: ProxyProtocol::SHADOWSOCKS,
+        host: "ss.example.com".to_string(),
+        port: 8388,
+        method: Some("aes-256-gcm".to_string()),
+        password: Some("pass".to_string()),
+        extra: Some(bad_extra),
+        enabled: true,
+        ..ProxyNode::default()
+    };
+    let (cfg_json, _) = build_bridge_config_json(
+        &[bad_ss],
+        None,
+        &IsolationSettings::default(),
+        18020,
+        None,
+        false,
+        true,
+    )
+    .expect("build bridge config");
+    assert!(!cfg_json.contains("calc.exe"));
+    assert!(!cfg_json.contains("\"plugin\""));
 }

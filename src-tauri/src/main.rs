@@ -127,6 +127,39 @@ fn parse_verify_port_arg(args: &[String]) -> Option<u16> {
     None
 }
 
+fn build_token_init_script(token: &str) -> String {
+    let encoded = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    format!("window.__APH_API_TOKEN__ = {encoded};")
+}
+
+fn is_allowed_bridge_window(window: &WebviewWindow, base_url: &str) -> bool {
+    if !matches!(window.label(), "main" | "tray" | "mini") {
+        return false;
+    }
+    let Ok(current) = window.url() else {
+        return false;
+    };
+    let Ok(expected) = Url::parse(base_url) else {
+        return false;
+    };
+    let same_base = current.scheme() == expected.scheme()
+        && current.host_str() == expected.host_str()
+        && current.port_or_known_default() == expected.port_or_known_default();
+    if same_base {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    {
+        if current.scheme() == "http"
+            && matches!(current.host_str(), Some("127.0.0.1" | "localhost"))
+            && current.port_or_known_default() == Some(5173)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 确保托盘快捷面板窗口已创建（须在异步工作线程调用，避免阻塞 Windows WebView2 UI 线程）
 fn ensure_tray_window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(existing) = app.get_webview_window("tray") {
@@ -139,8 +172,10 @@ fn ensure_tray_window(app: &AppHandle) -> Option<WebviewWindow> {
         ProjectMetadata::VERSION
     );
     let url = Url::parse(&url_str).ok()?;
+    let init_script = build_token_init_script(rt.server.api_token());
     let win = WebviewWindowBuilder::new(app, "tray", WebviewUrl::External(url))
         .title("Agent Proxy Hub Tray")
+        .initialization_script(&init_script)
         .inner_size(TRAY_WIDTH, TRAY_DEFAULT_HEIGHT)
         .decorations(false)
         .shadow(true)
@@ -259,8 +294,10 @@ fn ensure_mini_window(app: &AppHandle) -> Option<WebviewWindow> {
         ProjectMetadata::VERSION
     );
     let url = Url::parse(&url_str).ok()?;
+    let init_script = build_token_init_script(rt.server.api_token());
     let win = WebviewWindowBuilder::new(app, "mini", WebviewUrl::External(url))
         .title("Agent Proxy Hub Mini")
+        .initialization_script(&init_script)
         .inner_size(MINI_WIDTH, MINI_DEFAULT_HEIGHT)
         .decorations(false)
         .shadow(true)
@@ -395,6 +432,12 @@ async fn desktop_bridge_command(
     window: WebviewWindow,
     payload: DesktopBridgePayload,
 ) -> Result<(), String> {
+    let Some(rt) = app.try_state::<Arc<DesktopRuntimeState>>() else {
+        return Err("桌面运行时未初始化".to_string());
+    };
+    if !is_allowed_bridge_window(&window, &rt.base_url) {
+        return Err("安全拦截：禁止未授权窗口或非本机控制面来源调用桌面桥接命令".to_string());
+    }
     match payload.cmd_type.as_str() {
         "window:drag" | "mini:drag" => {
             let _ = window.start_dragging();
@@ -452,7 +495,14 @@ async fn desktop_bridge_command(
         }
         "window:openUrl" => {
             if let Some(u) = payload.url.as_deref() {
-                let _ = open_url_in_default_browser(u);
+                match Url::parse(u.trim()) {
+                    Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
+                        let _ = open_url_in_default_browser(parsed.as_str());
+                    }
+                    _ => {
+                        return Err("安全拦截：仅允许打开 http:// 或 https:// 外部链接".to_string());
+                    }
+                }
             }
         }
         "window:requestAttention" => {
@@ -609,12 +659,14 @@ fn main() {
                 ProjectMetadata::VERSION
             );
             let main_url = Url::parse(&main_url_str).map_err(std::io::Error::other)?;
+            let main_init_script = build_token_init_script(runtime.server.api_token());
             let main_win = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(main_url))
                 .title(format!(
                     "{} v{}",
                     ProjectMetadata::NAME,
                     ProjectMetadata::VERSION
                 ))
+                .initialization_script(&main_init_script)
                 .inner_size(1360.0, 850.0)
                 .min_inner_size(1020.0, 640.0)
                 .decorations(false)

@@ -55,7 +55,6 @@ use axum::Json;
 use chrono::{Local, Utc};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2348,65 +2347,115 @@ pub async fn api_switch_platform_account(
     }
 
     let seat_id = platform_primary_seat_id(platform);
-    let (landing, relay, iso) = match resolve_route_for_seat(&coord, seat_id, target_acct.bound_node_id.as_deref()) {
-        Ok(r) => r,
-        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
-    };
+    let force_switch = req.force_switch.unwrap_or(false);
+    let has_explicit_acct_node = target_acct
+        .bound_node_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let (mut landing, mut relay, iso) =
+        match resolve_route_for_seat(&coord, seat_id, target_acct.bound_node_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+        };
 
     let mut steps: Vec<Value> = Vec::new();
-    let now_ts = Utc::now().timestamp();
+    let mut auto_failover_node_id: Option<String> = None;
+    let mut auto_failover_from_name: Option<String> = None;
+    if !has_explicit_acct_node
+        && relay.is_none()
+        && landing.protocol != aph_core::ProxyProtocol::DIRECT_PHYSICAL
+        && (!landing.enabled || landing.status.eq_ignore_ascii_case("offline"))
+    {
+        let fallback_opt = {
+            let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+            let seat_ref = d.seats.iter().find(|s| s.id.eq_ignore_ascii_case(seat_id));
+            crate::accounts_api::select_healthy_fallback_node_for_seat(&d, seat_ref, &landing)
+        };
+        if let Some(healthy) = fallback_opt {
+            let old_name = landing.name.clone();
+            auto_failover_node_id = Some(healthy.id.clone());
+            auto_failover_from_name = Some(old_name.clone());
+            steps.push(json!({
+                "step": "route_failover",
+                "ok": true,
+                "detail": format!("原席位节点「{old_name}」离线，已自动切换至可用节点「{}」", healthy.name)
+            }));
+            landing = healthy;
+            relay = None;
+        }
+    }
 
-    // 若为 OAuth 模式且 Access Token 已过期或不足 3 分钟，切号前先走专属节点续期
+    let now_ts = Utc::now().timestamp();
+    let mut refresh_warning: Option<String> = None;
+
+    // 若为 OAuth 模式且 Access Token 已过期或不足 3 分钟，切号前先走专属节点续期；失败绝不静默写入已过期死 Token
     if !target_acct.auth_mode.eq_ignore_ascii_case("api_key") {
-        let needs_refresh = target_acct
+        let existing_at_missing = target_acct
             .access_token
             .as_deref()
             .map(str::trim)
-            .is_none_or(|s| s.is_empty())
+            .is_none_or(|s| s.is_empty());
+        let token_already_expired =
+            existing_at_missing || (target_acct.expiry_timestamp > 0 && target_acct.expiry_timestamp <= now_ts);
+        let needs_refresh = existing_at_missing
             || (target_acct.expiry_timestamp > 0 && target_acct.expiry_timestamp <= now_ts + 180);
         if needs_refresh {
             if let Some(ref rt) = target_acct.refresh_token.clone().filter(|s| !s.trim().is_empty()) {
-                match platform {
+                let refresh_err: Option<String> = match platform {
                     PLATFORM_CODEX => {
-                        if let Ok(tok) = refresh_codex_access_token(&coord.connector, relay.as_ref(), &landing, &iso, rt, None).await {
-                            target_acct.access_token = Some(tok.access_token);
-                            if tok.refresh_token.is_some() {
-                                target_acct.refresh_token = tok.refresh_token;
-                            }
-                            if tok.id_token.is_some() {
-                                target_acct.id_token = tok.id_token;
-                            }
-                            target_acct.expiry_timestamp = now_ts + tok.expires_in;
-                            steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Codex Token", landing.name) }));
-                        }
-                    }
-                    PLATFORM_CLAUDE => {
-                        if let Ok((tok, _, _)) = refresh_claude_access_token(&coord.connector, relay.as_ref(), &landing, &iso, rt, None).await {
-                            target_acct.access_token = Some(tok.access_token);
-                            if tok.refresh_token.is_some() {
-                                target_acct.refresh_token = tok.refresh_token;
-                            }
-                            target_acct.expiry_timestamp = now_ts + tok.expires_in;
-                            steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Claude Token", landing.name) }));
-                        }
-                    }
-                    PLATFORM_GEMINI_CLI => {
-                        if let Ok(cands) = resolve_oauth_candidates(&coord) {
-                            if let Ok((tok, _)) = refresh_token_auto_match(&coord, relay.as_ref(), &landing, &iso, &cands, rt).await {
+                        match refresh_codex_access_token(&coord.connector, relay.as_ref(), &landing, &iso, rt, None).await {
+                            Ok(tok) => {
                                 target_acct.access_token = Some(tok.access_token);
+                                if tok.refresh_token.is_some() {
+                                    target_acct.refresh_token = tok.refresh_token;
+                                }
                                 if tok.id_token.is_some() {
                                     target_acct.id_token = tok.id_token;
                                 }
                                 target_acct.expiry_timestamp = now_ts + tok.expires_in;
-                                steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Google Token", landing.name) }));
+                                steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Codex Token", landing.name) }));
+                                None
                             }
+                            Err(e) => Some(e.to_string()),
                         }
                     }
+                    PLATFORM_CLAUDE => {
+                        match refresh_claude_access_token(&coord.connector, relay.as_ref(), &landing, &iso, rt, None).await {
+                            Ok((tok, _, _)) => {
+                                target_acct.access_token = Some(tok.access_token);
+                                if tok.refresh_token.is_some() {
+                                    target_acct.refresh_token = tok.refresh_token;
+                                }
+                                target_acct.expiry_timestamp = now_ts + tok.expires_in;
+                                steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Claude Token", landing.name) }));
+                                None
+                            }
+                            Err(e) => Some(e.to_string()),
+                        }
+                    }
+                    PLATFORM_GEMINI_CLI => match resolve_oauth_candidates(&coord) {
+                        Ok(cands) => {
+                            match refresh_token_auto_match(&coord, relay.as_ref(), &landing, &iso, &cands, rt).await {
+                                Ok((tok, _)) => {
+                                    target_acct.access_token = Some(tok.access_token);
+                                    if tok.id_token.is_some() {
+                                        target_acct.id_token = tok.id_token;
+                                    }
+                                    target_acct.expiry_timestamp = now_ts + tok.expires_in;
+                                    steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Google Token", landing.name) }));
+                                    None
+                                }
+                                Err(e) => Some(e.to_string()),
+                            }
+                        }
+                        Err(e) => Some(e.to_string()),
+                    },
                     PLATFORM_KIRO => {
                         let reg = target_acct.provider_meta.get("idc_region").map(String::as_str);
                         let cid = target_acct.extra_secret_field("kiro_client_id");
                         let csec = target_acct.extra_secret_field("kiro_client_secret");
-                        if let Ok((at, rt_new, exp_in)) = refresh_kiro_access_token(
+                        match refresh_kiro_access_token(
                             &coord.connector,
                             relay.as_ref(),
                             &landing,
@@ -2419,19 +2468,23 @@ pub async fn api_switch_platform_account(
                         )
                         .await
                         {
-                            target_acct.access_token = Some(at);
-                            if rt_new.is_some() {
-                                target_acct.refresh_token = rt_new;
+                            Ok((at, rt_new, exp_in)) => {
+                                target_acct.access_token = Some(at);
+                                if rt_new.is_some() {
+                                    target_acct.refresh_token = rt_new;
+                                }
+                                target_acct.expiry_timestamp = now_ts + exp_in;
+                                steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Kiro Token", landing.name) }));
+                                None
                             }
-                            target_acct.expiry_timestamp = now_ts + exp_in;
-                            steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Kiro Token", landing.name) }));
+                            Err(e) => Some(e.to_string()),
                         }
                     }
                     PLATFORM_CODEBUDDY => {
                         let reg = normalize_codebuddy_region(
                             target_acct.provider_meta.get("region_edition").map(String::as_str),
                         );
-                        if let Ok(tok) = refresh_codebuddy_access_token(
+                        match refresh_codebuddy_access_token(
                             &coord.connector,
                             relay.as_ref(),
                             &landing,
@@ -2441,15 +2494,53 @@ pub async fn api_switch_platform_account(
                         )
                         .await
                         {
-                            target_acct.access_token = Some(tok.access_token);
-                            if tok.refresh_token.is_some() {
-                                target_acct.refresh_token = tok.refresh_token;
+                            Ok(tok) => {
+                                target_acct.access_token = Some(tok.access_token);
+                                if tok.refresh_token.is_some() {
+                                    target_acct.refresh_token = tok.refresh_token;
+                                }
+                                target_acct.expiry_timestamp = tok.expiry_timestamp;
+                                steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 CodeBuddy Token", landing.name) }));
+                                None
                             }
-                            target_acct.expiry_timestamp = tok.expiry_timestamp;
-                            steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 CodeBuddy Token", landing.name) }));
+                            Err(e) => Some(e.to_string()),
                         }
                     }
-                    _ => {}
+                    _ => None,
+                };
+
+                if let Some(err_str) = refresh_err {
+                    let safe_err = HubEventLogger::redact_secrets(&err_str);
+                    let err_low = safe_err.to_ascii_lowercase();
+                    let is_revoked = err_low.contains("invalid_grant")
+                        || err_low.contains("revoked")
+                        || safe_err.contains("失效")
+                        || safe_err.contains("吊销");
+                    if is_revoked && !force_switch {
+                        return err_json(
+                            StatusCode::UNAUTHORIZED,
+                            format!(
+                                "切号已保护中止：{} 登录凭据已失效（{safe_err}），请重新授权",
+                                platform_display_name(platform)
+                            ),
+                        );
+                    }
+                    if token_already_expired && !force_switch {
+                        return err_json(
+                            StatusCode::BAD_GATEWAY,
+                            format!(
+                                "目标出口线路「{}」连接失败，无法续期已过期的 {} 登录令牌（{safe_err}）；请先在「独立线路池」切换可用在线节点或为该节点配置前置中转后再试",
+                                landing.name,
+                                platform_display_name(platform)
+                            ),
+                        );
+                    }
+                    let warn_detail = format!(
+                        "经「{}」预续期遇线路异常（{safe_err}），暂用剩余有效期内令牌切号，请检查节点连通性",
+                        landing.name
+                    );
+                    steps.push(json!({ "step": "refresh", "ok": false, "detail": warn_detail }));
+                    refresh_warning = Some(warn_detail);
                 }
             }
         }
@@ -2726,6 +2817,9 @@ pub async fn api_switch_platform_account(
                     if !bn.trim().is_empty() {
                         seat.bound_node_id = Some(bn.clone());
                     }
+                } else if let Some(ref failover_id) = auto_failover_node_id {
+                    seat.bound_node_id = Some(failover_id.clone());
+                    seat.relay_node_id = None;
                 }
             }
             if launch_terminal && !seat.enabled {
@@ -2818,13 +2912,33 @@ pub async fn api_switch_platform_account(
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         coord.build_platform_pool_summary(&d, platform)
     };
+    let final_message = if let Some(ref old_name) = auto_failover_from_name {
+        format!(
+            "⚠ 原席位线路「{old_name}」连接超时离线，已自动切换至在线线路「{}」；{launch_msg}",
+            landing.name
+        )
+    } else {
+        launch_msg
+    };
+    let warning_msg = auto_failover_from_name
+        .as_ref()
+        .map(|old_name| {
+            format!(
+                "原席位线路「{old_name}」处于离线状态，已自动容灾切换至「{}」",
+                landing.name
+            )
+        })
+        .or(refresh_warning);
+
     ok_json(json!({
         "ok": true,
         "switchedEmail": target_acct.email,
         "nodeName": landing.name,
+        "failoverFrom": auto_failover_from_name,
+        "warning": warning_msg,
         "writtenTargets": written_targets,
         "launched": launched,
-        "message": launch_msg,
+        "message": final_message,
         "steps": steps,
         "accounts": pool.accounts,
     }))
@@ -2837,49 +2951,28 @@ async fn bind_loopback_for_platform(
     callback_path: &str,
 ) -> Result<(Option<TcpListener>, Option<TcpListener>, u16, String), String> {
     if let Some(p) = fixed_port {
-        let v4 = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p)))
-            .await
-            .map_err(|_| {
-                format!(
-                    "本地回调端口 {p} 已被占用（可能正在运行 codex login）。请关闭占用进程，或直接使用右侧「Device Code 授权」（无需本地端口）。"
-                )
-            })?;
-        let v6 = TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, p, 0, 0)))
-            .await
-            .ok();
+        let v4 = crate::server::bind_exclusive_loopback(p).map_err(|_| {
+            format!(
+                "本地回调端口 {p} 已被占用（可能正在运行 codex login）。请关闭占用进程，或直接使用右侧「Device Code 授权」（无需本地端口）。"
+            )
+        })?;
+        let v6 = crate::server::bind_exclusive_loopback_v6(p).ok();
         return Ok((Some(v4), v6, p, format!("http://localhost:{p}{callback_path}")));
     }
 
-    let (first, is_v6) = match TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::LOCALHOST,
-        0,
-        0,
-        0,
-    )))
-    .await
-    {
+    let (first, is_v6) = match crate::server::bind_exclusive_loopback_v6(0) {
         Ok(l) => (l, true),
         Err(_) => (
-            TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-                .await
+            crate::server::bind_exclusive_loopback(0)
                 .map_err(|e| format!("绑定本地 OAuth 环回监听失败: {e}"))?,
             false,
         ),
     };
     let port = first.local_addr().map_err(|e| e.to_string())?.port();
     let other = if is_v6 {
-        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
-            .await
-            .ok()
+        crate::server::bind_exclusive_loopback(port).ok()
     } else {
-        TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            port,
-            0,
-            0,
-        )))
-        .await
-        .ok()
+        crate::server::bind_exclusive_loopback_v6(port).ok()
     };
     let (v4, v6) = if is_v6 { (other, Some(first)) } else { (Some(first), other) };
     let host = match (v4.is_some(), v6.is_some()) {

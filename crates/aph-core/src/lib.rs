@@ -18,7 +18,10 @@ pub use updater::{
     is_trusted_github_download_url, parse_expected_sha256, parse_release_json, AppUpdateService,
     ReleaseAssetCandidate, UpdateCheckReport, UpgradeProgressSnapshot,
 };
-pub use vault::{CredentialVault, VaultError, CIPHER_PREFIX};
+pub use vault::{
+    generate_random_hex_token, write_private_bytes_atomic, CredentialVault, VaultError,
+    CIPHER_PREFIX,
+};
 pub use webdav::{
     is_safe_same_host_redirect, WebDavError, WebDavPullResult, WebDavPushResult, WebDavSyncService,
     WebDavTestResult,

@@ -36,12 +36,14 @@ pub use purity::{
 pub use sidecar::{
     build_bridge_config_json, build_bridge_config_json_with_chains, chain_bridge_key,
     extract_from_tar_gz_safe, extract_from_zip_safe, is_loopback_port_available,
-    is_modern_singbox_version, is_trusted_singbox_download_url, SidecarChainSpec,
-    SidecarEphemeralLease, SingBoxSidecarManager, BRIDGE_PORT_BASE, EPHEMERAL_BRIDGE_PORT_BASE,
+    is_modern_singbox_version, is_trusted_singbox_download_url, normalize_safe_ss_plugin,
+    SidecarChainSpec, SidecarEphemeralLease, SingBoxSidecarManager, BRIDGE_PORT_BASE,
+    EPHEMERAL_BRIDGE_PORT_BASE,
 };
 pub use sni::{is_fake_ip, is_valid_hostname, try_extract_sni};
 pub use sync_engine::{SubscriptionSyncEngine, SyncDiffResult};
 pub use traffic_parser::{ParsedTrafficHint, SubscriptionTrafficParser};
 pub use upstream::{
-    AsyncStream, BoxedStream, UpstreamConnector, LANDING_HOP_ERR_PREFIX, RELAY_HOP_ERR_PREFIX,
+    is_forbidden_proxy_target_host, is_forbidden_proxy_target_ip, AsyncStream, BoxedStream,
+    UpstreamConnector, LANDING_HOP_ERR_PREFIX, RELAY_HOP_ERR_PREFIX,
 };

@@ -12,7 +12,11 @@ export const accountsAgyZhCN = {
   },
   node: {
     followSeatDefault: '跟随 Antigravity 席位默认',
+    followSeatDefaultWithNode: '跟随席位默认（{node} · {status}）',
     followSeatDefaultShort: '跟随席位默认',
+    statusOnlineShort: '在线',
+    statusOfflineShort: '离线',
+    statusUnverifiedShort: '未验真',
     purityScoreSuffix: ' · {grade}{score}分',
     directExit: '物理网卡直出',
     directExitMasked: '物理出口 (已脱敏)',
@@ -87,6 +91,19 @@ export const accountsAgyZhCN = {
   },
   switchBanner: {
     title: '已切换至 {email}（出口：{node}）',
+    failedTitle: '切换至 {email} 未完成（已保护当前登录状态）',
+  },
+  routeAlert: {
+    badge: '出口离线预警',
+    seatOfflineTitle: '当前席位默认出口「{node}」{endpoint} 处于连接超时或离线状态',
+    relayOfflineTitle: '当前席位前置中转「{node}」已离线或被禁用，直连链路已熔断',
+    descWithFallback: '跟随席位的账号切号时将自动容灾切换至在线节点「{fallback}」；若需固定使用该静态家宽，请为其配置可用的前置中转节点。',
+    descNoFallback: '当前独立线路池暂无已验真在线的代理节点，直接切号将被保护拦截或触发防串 IP 断网熔断，请先前往线路池验真或切换节点。',
+    switchToNodeBtn: '一键切换席位至「{node}」',
+    switchingBtn: '切换中...',
+    switchedSeatToast: '已将席位出口切换至在线线路「{node}」',
+    configRelayBtn: '配置前置中转',
+    openNodesBtn: '前往独立线路池',
   },
   empty: {
     title: 'Antigravity 账号池为空',
@@ -107,6 +124,10 @@ export const accountsAgyZhCN = {
     boundNodeLabel: '专属出口线路',
     boundNodeAria: '选择该账号专属出口线路',
     sharedIpWarn: '⚠ 当前有 {count} 个账号共用出口 IP {ip}，建议分配独立节点防关联',
+    offlineNodeBadge: '线路离线',
+    offlineExclusiveWarn: '专属出口「{node}」当前连接超时/离线，切号将被保护拦截；请更换在线节点或在席位中配置前置中转。',
+    offlineFollowFailoverWarn: '席位默认线路「{node}」当前离线，切号时将自动容灾切换至在线节点「{fallback}」。',
+    offlineFollowNoFallbackWarn: '席位默认线路「{node}」当前离线且池中无在线代理节点，请先前往独立线路池恢复线路。',
     errBadgeRevoked: 'RT 失效',
     errBadgeBanned: '已封禁',
     errBadgeRefresh: '刷新提示',
@@ -191,6 +212,8 @@ export const accountsAgyZhCN = {
   confirm: {
     forceSwitchRegionBlocked: '账号 {email} 当前绑定出口地区不受 Google Cloud Code 支持，直接切入可能导致 IDE 对话报错。\n建议先更换美/日/新等支持地区节点，是否仍要强制切号？',
     forceSwitchVerifyRequired: '账号 {email} 尚未完成 Google 安全验证，直接切入可能导致 IDE 无法对话。\n建议先点击「🛡 专线隔离验证」，是否仍要强制切号？',
+    offlineExclusiveNode: '该账号绑定的专属出口「{node}」当前处于连接超时/离线状态！\n直接切号会因无法连通 Google 或触发防串 IP 熔断而失败（静态家宽通常需在席位中配置前置中转，或先在独立线路池更换在线节点）。\n\n是否仍要强制尝试切号？',
+    offlineSeatNoFallback: '当前席位默认出口「{node}」处于连接超时/离线状态，且独立线路池暂无其他在线代理节点。\n直接切号极可能导致重启后断网无法加载新号，建议先前往「独立线路池」验真或启用可用节点。\n\n是否仍要强制尝试切号？',
     deleteAccount: '确定从账号池移除 {email} 吗？（不影响本机当前已登录凭据）',
   },
   oauth: {

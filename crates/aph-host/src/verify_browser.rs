@@ -18,13 +18,13 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -123,8 +123,7 @@ pub async fn start_ephemeral_verify_proxy(
     isolation: IsolationSettings,
     allow_loopback_target: bool,
 ) -> Result<EphemeralVerifyProxy, String> {
-    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
+    let listener = crate::server::bind_exclusive_loopback(0)
         .map_err(|e| format!("绑定临时隔离验证代理端口失败: {e}"))?;
     let port = listener
         .local_addr()

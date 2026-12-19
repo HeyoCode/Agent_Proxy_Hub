@@ -40,10 +40,14 @@ pub const NATIVE_OAUTH_USER_AGENT: &str = "vscode/1.X.X (Antigravity/4.3.0)";
 pub const WINDOWS_CRED_MAX_BYTES: usize = 2500;
 #[cfg(windows)]
 const AGY_KEYRING_TARGET_WIN: &str = "gemini:antigravity";
+#[cfg(windows)]
+const AGY_KEYRING_TARGET_UNIFIED_WIN: &str = "gemini:antigravity-unified";
 #[cfg(target_os = "macos")]
 const AGY_KEYRING_SERVICE_MAC: &str = "gemini";
 #[cfg(any(windows, target_os = "macos"))]
 const AGY_KEYRING_USER: &str = "antigravity";
+#[cfg(any(windows, target_os = "macos"))]
+const AGY_KEYRING_USER_UNIFIED: &str = "antigravity-unified";
 const MAX_OAUTH_HTTP_BODY: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,6 +588,15 @@ pub fn build_antigravity_credential_payload(
     bundle: &AntigravityTokenBundle,
     max_bytes: Option<usize>,
 ) -> Result<Vec<u8>, String> {
+    build_antigravity_credential_payload_ext(bundle, max_bytes, false)
+}
+
+/// 构造 Antigravity 凭据字节（`unified = true` 时附加 `"unified": true` 以匹配新版 Go `codeassistclient` 统一会话结构）
+pub fn build_antigravity_credential_payload_ext(
+    bundle: &AntigravityTokenBundle,
+    max_bytes: Option<usize>,
+    unified: bool,
+) -> Result<Vec<u8>, String> {
     let expiry_str = if !bundle.expiry.trim().is_empty() {
         bundle.expiry.clone()
     } else if bundle.expiry_timestamp > 0 {
@@ -605,6 +618,9 @@ pub fn build_antigravity_credential_payload(
         }),
     );
     obj.insert("auth_method".to_string(), Value::String("consumer".to_string()));
+    if unified {
+        obj.insert("unified".to_string(), Value::Bool(true));
+    }
     let email_hint = bundle
         .email
         .as_deref()
@@ -849,15 +865,79 @@ fn write_windows_credential_utf8(
     Ok(())
 }
 
+/// 构造安全的 macOS `/usr/bin/security -i` 交互式标准输入命令（杜绝明文 Secret 暴露于 `ps aux` 进程参数）
+pub fn format_macos_security_add_password_stdin(
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<String, String> {
+    for (label, val) in [("service", service), ("account", account), ("secret", secret)] {
+        if val.contains('\n') || val.contains('\r') || val.contains('\0') {
+            return Err(format!("macOS Keychain 参数 {label} 包含非法控制字符"));
+        }
+    }
+    let esc = |s: &str| {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    };
+    Ok(format!(
+        "add-generic-password -U -s {} -a {} -w {}\n",
+        esc(service),
+        esc(account),
+        esc(secret)
+    ))
+}
+
 #[cfg(target_os = "macos")]
-fn read_macos_keychain_utf8() -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn write_macos_keychain_secret(
+    service: &str,
+    account: &str,
+    secret: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let cmd_line = format_macos_security_add_password_stdin(service, account, secret)?;
+    let mut child = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 macOS security 交互进程失败: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cmd_line.as_bytes())
+            .map_err(|e| format!("写入 macOS security 标准输入失败: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 macOS security 退出失败: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("写入 macOS Keychain 返回非零状态: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_keychain_utf8_account(account: &str) -> Result<Option<Vec<u8>>, String> {
     let output = std::process::Command::new("/usr/bin/security")
         .args([
             "find-generic-password",
             "-s",
             AGY_KEYRING_SERVICE_MAC,
             "-a",
-            AGY_KEYRING_USER,
+            account,
             "-w",
         ])
         .output()
@@ -880,44 +960,35 @@ fn read_macos_keychain_utf8() -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn write_macos_keychain_utf8(blob: &[u8]) -> Result<(), String> {
+fn write_macos_keychain_utf8_account(account: &str, blob: &[u8]) -> Result<(), String> {
     let encoded = format!("go-keyring-base64:{}", BASE64.encode(blob));
-    let output = std::process::Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            AGY_KEYRING_SERVICE_MAC,
-            "-a",
-            AGY_KEYRING_USER,
-            "-w",
-            &encoded,
-        ])
-        .output()
-        .map_err(|e| format!("写入 macOS Keychain 失败: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("写入 macOS Keychain 返回非零状态: {}", stderr.trim()));
-    }
-    Ok(())
+    write_macos_keychain_secret(AGY_KEYRING_SERVICE_MAC, account, &encoded)
 }
 
-/// 读取本机当前 Antigravity 2.x 激活凭据（优先系统凭据库，回退 jetski-standalone-oauth-token）
+/// 读取本机当前 Antigravity 2.x/新版 Unified 激活凭据（优先系统凭据库 Unified -> Legacy，回退本地文件 Unified -> Legacy）
 pub fn read_local_antigravity_credential(
     custom_home_dir: Option<&Path>,
     read_system_keyring: bool,
 ) -> Result<Option<AntigravityTokenBundle>, String> {
     if read_system_keyring {
         #[cfg(windows)]
-        if let Ok(Some(bytes)) = read_windows_credential_utf8(AGY_KEYRING_TARGET_WIN) {
-            if let Ok(bundle) = parse_antigravity_credential_payload(&bytes) {
-                return Ok(Some(bundle));
+        {
+            for target in [AGY_KEYRING_TARGET_UNIFIED_WIN, AGY_KEYRING_TARGET_WIN] {
+                if let Ok(Some(bytes)) = read_windows_credential_utf8(target) {
+                    if let Ok(bundle) = parse_antigravity_credential_payload(&bytes) {
+                        return Ok(Some(bundle));
+                    }
+                }
             }
         }
         #[cfg(target_os = "macos")]
-        if let Ok(Some(bytes)) = read_macos_keychain_utf8() {
-            if let Ok(bundle) = parse_antigravity_credential_payload(&bytes) {
-                return Ok(Some(bundle));
+        {
+            for account in [AGY_KEYRING_USER_UNIFIED, AGY_KEYRING_USER] {
+                if let Ok(Some(bytes)) = read_macos_keychain_utf8_account(account) {
+                    if let Ok(bundle) = parse_antigravity_credential_payload(&bytes) {
+                        return Ok(Some(bundle));
+                    }
+                }
             }
         }
     }
@@ -926,17 +997,26 @@ pub fn read_local_antigravity_credential(
         .map(Path::to_path_buf)
         .or_else(dirs::home_dir)
         .ok_or_else(|| "无法定位用户主目录".to_string())?;
-    let fallback_path = home.join(".gemini").join("jetski-standalone-oauth-token");
-    if !fallback_path.is_file() {
-        return Ok(None);
+    let gemini_dir = home.join(".gemini");
+    for file_name in [
+        "jetski-standalone-oauth-token-unified",
+        "jetski-standalone-oauth-token",
+    ] {
+        let fallback_path = gemini_dir.join(file_name);
+        if !fallback_path.is_file() {
+            continue;
+        }
+        reject_symlink(&fallback_path).map_err(|e| e.to_string())?;
+        let bytes = fs::read(&fallback_path)
+            .map_err(|e| format!("读取 {} 失败: {e}", fallback_path.display()))?;
+        if let Ok(bundle) = parse_antigravity_credential_payload(&bytes) {
+            return Ok(Some(bundle));
+        }
     }
-    reject_symlink(&fallback_path).map_err(|e| e.to_string())?;
-    let bytes = fs::read(&fallback_path)
-        .map_err(|e| format!("读取 {} 失败: {e}", fallback_path.display()))?;
-    parse_antigravity_credential_payload(&bytes).map(Some)
+    Ok(None)
 }
 
-/// 原子写入 Antigravity 2.x 系统凭据 + 回退文件 + 可选 CLI / 1.x state.vscdb 兼容层
+/// 原子写入 Antigravity 新版 Unified + 兼容 2.x 系统凭据 + 回退文件 + 可选 CLI / app_storage / 1.x state.vscdb 兼容层
 pub fn write_local_antigravity_credential(
     bundle: &AntigravityTokenBundle,
     custom_home_dir: Option<&Path>,
@@ -947,18 +1027,32 @@ pub fn write_local_antigravity_credential(
     } else {
         None
     };
-    let payload = build_antigravity_credential_payload(bundle, max_bytes)?;
+    let unified_payload = build_antigravity_credential_payload_ext(bundle, max_bytes, true)?;
+    let legacy_payload = build_antigravity_credential_payload_ext(bundle, max_bytes, false)?;
     let mut written_targets = Vec::new();
 
     if write_system_keyring {
         #[cfg(windows)]
         {
-            write_windows_credential_utf8(AGY_KEYRING_TARGET_WIN, AGY_KEYRING_USER, &payload)?;
+            write_windows_credential_utf8(
+                AGY_KEYRING_TARGET_UNIFIED_WIN,
+                AGY_KEYRING_USER_UNIFIED,
+                &unified_payload,
+            )?;
+            written_targets
+                .push("Windows Credential Manager (gemini:antigravity-unified)".to_string());
+            write_windows_credential_utf8(
+                AGY_KEYRING_TARGET_WIN,
+                AGY_KEYRING_USER,
+                &legacy_payload,
+            )?;
             written_targets.push("Windows Credential Manager (gemini:antigravity)".to_string());
         }
         #[cfg(target_os = "macos")]
         {
-            write_macos_keychain_utf8(&payload)?;
+            write_macos_keychain_utf8_account(AGY_KEYRING_USER_UNIFIED, &unified_payload)?;
+            written_targets.push("macOS Keychain (gemini/antigravity-unified)".to_string());
+            write_macos_keychain_utf8_account(AGY_KEYRING_USER, &legacy_payload)?;
             written_targets.push("macOS Keychain (gemini/antigravity)".to_string());
         }
     }
@@ -969,26 +1063,106 @@ pub fn write_local_antigravity_credential(
         .ok_or_else(|| "无法定位用户主目录".to_string())?;
     let gemini_dir = home.join(".gemini");
     let jetski_path = gemini_dir.join("jetski-standalone-oauth-token");
-    write_file_atomic_private(&jetski_path, &payload)
+    write_file_atomic_private(&jetski_path, &legacy_payload)
         .map_err(|e| format!("写入 {} 失败: {e}", jetski_path.display()))?;
     written_targets.push("~/.gemini/jetski-standalone-oauth-token".to_string());
+
+    let unified_session_flag = gemini_dir.join("antigravity-unified-session");
+    let jetski_unified_path = gemini_dir.join("jetski-standalone-oauth-token-unified");
+    let agy_data_dir = gemini_dir.join("antigravity");
+    if write_system_keyring
+        || unified_session_flag.exists()
+        || jetski_unified_path.is_file()
+        || agy_data_dir.is_dir()
+    {
+        write_file_atomic_private(&jetski_unified_path, &unified_payload)
+            .map_err(|e| format!("写入 {} 失败: {e}", jetski_unified_path.display()))?;
+        written_targets.push("~/.gemini/jetski-standalone-oauth-token-unified".to_string());
+        if agy_data_dir.is_dir() && !unified_session_flag.exists() {
+            let _ = write_file_atomic_private(&unified_session_flag, b"");
+        }
+    }
 
     let cli_dir = gemini_dir.join("antigravity-cli");
     if cli_dir.is_dir() {
         let cli_token_path = cli_dir.join("antigravity-oauth-token");
-        write_file_atomic_private(&cli_token_path, &payload)
+        write_file_atomic_private(&cli_token_path, &legacy_payload)
             .map_err(|e| format!("写入 {} 失败: {e}", cli_token_path.display()))?;
         written_targets.push("~/.gemini/antigravity-cli/antigravity-oauth-token".to_string());
     }
 
-    // 向下兼容旧版 Antigravity 1.x state.vscdb（仅当真实存在时更新，绝不凭空建空壳）
+    // 向下兼容旧版 Antigravity 1.x state.vscdb，并同步新版 app_storage.json 中的登录邮箱提示
     if write_system_keyring {
+        if let Some(updated_storage) = try_sync_app_storage_login_hint_if_present(bundle) {
+            written_targets.push(updated_storage);
+        }
         if let Some(updated_db) = try_sync_legacy_vscdb_if_present(bundle) {
             written_targets.push(updated_db);
         }
     }
 
     Ok(written_targets)
+}
+
+/// 仅当 Antigravity `app_storage.json` 真实存在且已含 `agy.onboarding.lastLoginUsername` 键时原地同步邮箱显示提示
+fn try_sync_app_storage_login_hint_if_present(bundle: &AntigravityTokenBundle) -> Option<String> {
+    let email = bundle
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('@') && !s.ends_with(".local"))
+        .map(str::to_string)
+        .or_else(|| {
+            bundle
+                .id_token
+                .as_deref()
+                .and_then(decode_jwt_email_unverified)
+                .map(|(e, _)| e)
+                .filter(|s| !s.is_empty() && !s.ends_with(".local"))
+        })?;
+
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    if let Some(roaming) = dirs::config_dir() {
+        candidates.push(roaming.join("Antigravity").join("app_storage.json"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("Antigravity")
+                .join("app_storage.json"),
+        );
+    }
+
+    for storage_path in candidates {
+        if !storage_path.is_file() || reject_symlink(&storage_path).is_err() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&storage_path) else {
+            continue;
+        };
+        let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object_mut() else {
+            continue;
+        };
+        if !obj.contains_key("agy.onboarding.lastLoginUsername") {
+            continue;
+        }
+        obj.insert(
+            "agy.onboarding.lastLoginUsername".to_string(),
+            Value::String(email.clone()),
+        );
+        if let Ok(updated_bytes) = serde_json::to_vec(&val) {
+            if write_file_atomic_private(&storage_path, &updated_bytes).is_ok() {
+                return Some(format!("app_storage.json ({})", storage_path.display()));
+            }
+        }
+    }
+    None
 }
 
 fn try_sync_legacy_vscdb_if_present(bundle: &AntigravityTokenBundle) -> Option<String> {

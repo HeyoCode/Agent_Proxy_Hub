@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration as ChronoDuration, Local, Utc};
 use serde_json::{json, Value};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -428,6 +428,66 @@ pub(crate) fn resolve_route_for_seat(
     };
 
     Ok((landing, relay, d.isolation.clone()))
+}
+
+/// 当账号跟随席位默认线路（未显式绑定专属节点）且席位当前节点离线/禁用且无有效中转时，
+/// 按「席位备用节点 -> 同组在线节点 -> 池中低延迟在线代理节点」顺序自动择优容灾（尊重国家门禁）。
+pub(crate) fn select_healthy_fallback_node_for_seat(
+    d: &aph_core::HubStateDocument,
+    seat: Option<&aph_core::AppSeat>,
+    current_landing: &aph_core::ProxyNode,
+) -> Option<aph_core::ProxyNode> {
+    let expected_cc = seat
+        .and_then(|s| s.expected_country_code.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let is_candidate = |n: &aph_core::ProxyNode| -> bool {
+        if n.id == current_landing.id
+            || !n.enabled
+            || n.is_info_entry()
+            || n.protocol == aph_core::ProxyProtocol::DIRECT_PHYSICAL
+            || !n.status.eq_ignore_ascii_case("online")
+        {
+            return false;
+        }
+        if let Some(cc) = expected_cc {
+            if !aph_net::node_matches_expected_country(n, cc) {
+                return false;
+            }
+        }
+        true
+    };
+
+    // 1. 优先席位显式配置的备用节点
+    if let Some(fb_id) = seat
+        .and_then(|s| s.fallback_node_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(n) = d.nodes.iter().find(|n| n.id == fb_id && is_candidate(n)) {
+            return Some(n.clone());
+        }
+    }
+
+    // 2. 其次优先同分组内延迟最低的在线节点
+    let cur_group = current_landing.group.trim();
+    if !cur_group.is_empty() {
+        let mut same_group: Vec<&aph_core::ProxyNode> = d
+            .nodes
+            .iter()
+            .filter(|n| is_candidate(n) && n.group.trim().eq_ignore_ascii_case(cur_group))
+            .collect();
+        same_group.sort_by_key(|n| n.latency_ms.unwrap_or(i32::MAX));
+        if let Some(best) = same_group.first() {
+            return Some((*best).clone());
+        }
+    }
+
+    // 3. 兜底挑选池中任意在线、非直出、延迟最低的健康代理节点
+    let mut others: Vec<&aph_core::ProxyNode> = d.nodes.iter().filter(|n| is_candidate(n)).collect();
+    others.sort_by_key(|n| n.latency_ms.unwrap_or(i32::MAX));
+    others.first().map(|n| (*n).clone())
 }
 
 fn resolve_account_route(
@@ -2802,11 +2862,17 @@ pub async fn api_switch_agy_account(
 
     let mut steps: Vec<Value> = Vec::new();
 
-    // Step 1: 解析目标出口线路，若设置了国家门禁则在关闭旧窗口前执行预检
-    let (landing, relay, iso) = match resolve_account_route(&coord, target_acct.bound_node_id.as_deref()) {
-        Ok(r) => r,
-        Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
-    };
+    // Step 1: 解析目标出口线路；若账号未绑专属节点且席位主线离线无中转，自动容灾到可用在线节点防重启后 Fail-Close 断网
+    let has_explicit_acct_node = target_acct
+        .bound_node_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let (mut landing, mut relay, iso) =
+        match resolve_account_route(&coord, target_acct.bound_node_id.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return err_json(StatusCode::BAD_REQUEST, e),
+        };
 
     let agy_seat_for_guard = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
@@ -2815,6 +2881,32 @@ pub async fn api_switch_agy_account(
             .find(|s| s.id.eq_ignore_ascii_case("agy"))
             .cloned()
     };
+
+    let mut auto_failover_node_id: Option<String> = None;
+    let mut auto_failover_from_name: Option<String> = None;
+    if !has_explicit_acct_node
+        && relay.is_none()
+        && landing.protocol != aph_core::ProxyProtocol::DIRECT_PHYSICAL
+        && (!landing.enabled || landing.status.eq_ignore_ascii_case("offline"))
+    {
+        let fallback_opt = {
+            let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+            select_healthy_fallback_node_for_seat(&d, agy_seat_for_guard.as_ref(), &landing)
+        };
+        if let Some(healthy) = fallback_opt {
+            let old_name = landing.name.clone();
+            auto_failover_node_id = Some(healthy.id.clone());
+            auto_failover_from_name = Some(old_name.clone());
+            steps.push(json!({
+                "step": "route_failover",
+                "ok": true,
+                "detail": format!("原席位节点「{old_name}」离线，已自动切换至可用节点「{}」", healthy.name)
+            }));
+            landing = healthy;
+            relay = None;
+        }
+    }
+
     if let Some(ref seat) = agy_seat_for_guard {
         if seat
             .expected_country_code
@@ -2840,6 +2932,7 @@ pub async fn api_switch_agy_account(
     // Step 2: 经目标专属节点刷新 Access Token（加单账号互斥锁防止与后台巡检并发）
     let _acct_guard = coord.account_refresh_lock(&id).lock_owned().await;
     let now_ts = Utc::now().timestamp();
+    let mut refresh_network_err: Option<String> = None;
     let fresh_bundle = match resolve_oauth_candidates(&coord) {
         Ok(candidates) => {
             match refresh_token_auto_match(&coord, relay.as_ref(), &landing, &iso, &candidates, &rt).await {
@@ -2880,12 +2973,13 @@ pub async fn api_switch_agy_account(
                     );
                 }
                 Err(e) => {
-                    // 非吊销类瞬时网络/代理抖动（如 TLS 解密失败）：若本地缓存的 Access Token 仍未过期，降级复用避免阻塞切号
+                    // 非吊销类瞬时网络/代理抖动（如 TLS 解密失败）：若本地缓存的 Access Token 仍未过期，暂存网络异常待 Step 2.5 联合判定
                     if let Some(existing_at) = target_acct
                         .access_token
                         .clone()
                         .filter(|s| !s.trim().is_empty() && target_acct.expiry_timestamp > now_ts + 60)
                     {
+                        refresh_network_err = Some(e.to_string());
                         let exp_ts = target_acct.expiry_timestamp;
                         let expiry_rfc = chrono::DateTime::<Utc>::from_timestamp(exp_ts, 0)
                             .unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(30))
@@ -2893,7 +2987,7 @@ pub async fn api_switch_agy_account(
                         steps.push(json!({
                             "step": "refresh",
                             "ok": true,
-                            "detail": format!("专线刷新遇瞬时波动（{e}），已复用仍有效的 Access Token 切号")
+                            "detail": format!("专线刷新遇瞬时波动（{e}），暂借仍有效的 Access Token 进入链路可用性复核")
                         }));
                         AntigravityTokenBundle {
                             access_token: existing_at,
@@ -3019,7 +3113,31 @@ pub async fn api_switch_agy_account(
                 "detail": "目标账号存在待验证/受限提示，已按用户确认强制切入"
             }));
         }
-        AgyCloudCodeProbeOutcome::Unavailable(_) => {}
+        AgyCloudCodeProbeOutcome::Unavailable(probe_err) => {
+            // 若刷新 Token 与 Cloud Code 预检双双网络不通，说明目标代理链路当前处于死节点/离线状态，
+            // 禁止在未强切时盲目关窗重启进入 Fail-Close 全程断网死胡同。
+            if let Some(ref net_err) = refresh_network_err {
+                if !force_switch {
+                    let msg = if has_explicit_acct_node {
+                        format!(
+                            "该账号绑定的专属线路「{}」当前离线或无法直连（{net_err}；{probe_err}），已中止切号保护账号防串 IP；请先检查节点状态或为其配置前置中转后再试",
+                            landing.name
+                        )
+                    } else {
+                        format!(
+                            "目标出口线路「{}」当前无法连接（{net_err}；{probe_err}），切号已保护中止以免重启后断网；请先在「独立线路池」切换可用节点或为该家宽节点配置前置中转后再试",
+                            landing.name
+                        )
+                    };
+                    return err_json(StatusCode::BAD_GATEWAY, msg);
+                }
+                steps.push(json!({
+                    "step": "verify_preflight",
+                    "ok": false,
+                    "detail": format!("目标出口「{}」当前不可达（{probe_err}），已按用户强制切入", landing.name)
+                }));
+            }
+        }
     }
 
     // Step 3: 备份当前本机在用凭据快照（仅当该账号在池中确实未收录时归档，严格按 RT + 真实邮箱 + AT 去重防账号分裂）
@@ -3148,6 +3266,9 @@ pub async fn api_switch_agy_account(
                     if !bn.trim().is_empty() {
                         seat.bound_node_id = Some(bn.clone());
                     }
+                } else if let Some(ref failover_id) = auto_failover_node_id {
+                    seat.bound_node_id = Some(failover_id.clone());
+                    seat.relay_node_id = None;
                 }
             }
             if auto_restart && !seat.enabled {
@@ -3232,13 +3353,42 @@ pub async fn api_switch_agy_account(
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         coord.build_account_pool_summary(&d)
     };
+    let base_message = if auto_restart {
+        launch_msg
+    } else {
+        format!("已切换至 {}，请手动重启 Antigravity 生效", target_acct.email)
+    };
+    let final_message = if let Some(ref old_name) = auto_failover_from_name {
+        format!(
+            "⚠ 原席位线路「{old_name}」连接超时离线，已自动切换至在线线路「{}」；{base_message}",
+            landing.name
+        )
+    } else {
+        base_message
+    };
+    let warning_msg = auto_failover_from_name
+        .as_ref()
+        .map(|old_name| {
+            format!(
+                "原席位线路「{old_name}」处于离线状态，已自动容灾切换至「{}」",
+                landing.name
+            )
+        })
+        .or_else(|| {
+            refresh_network_err.as_ref().map(|e| {
+                format!("出口线路「{}」刷新 Token 时出现波动（{e}），已复用仍有效的本地令牌", landing.name)
+            })
+        });
+
     ok_json(json!({
         "ok": true,
         "switchedEmail": target_acct.email,
         "nodeName": landing.name,
+        "failoverFrom": auto_failover_from_name,
+        "warning": warning_msg,
         "writtenTargets": written_targets,
         "launched": launched,
-        "message": if auto_restart { launch_msg } else { format!("已切换至 {}，请手动重启 Antigravity 生效", target_acct.email) },
+        "message": final_message,
         "steps": steps,
         "accounts": summary.accounts,
     }))
@@ -3260,19 +3410,12 @@ struct OAuthDualStackListeners {
 
 async fn bind_oauth_dual_stack_loopback() -> Result<OAuthDualStackListeners, String> {
     // 对标 cockpit-tools：先绑 [::1]:0 再尝试同端口 127.0.0.1（若无 IPv6 则反过来），
+    // Windows 下统一开启 SO_EXCLUSIVEADDRUSE 防本地端口抢注；
     // 仅当双栈均成功绑定时才对外宣告 localhost，单栈机器明确使用 127.0.0.1 或 [::1] 防浏览器连到未监听地址族。
-    let (first, first_is_v6) = match TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::LOCALHOST,
-        0,
-        0,
-        0,
-    )))
-    .await
-    {
+    let (first, first_is_v6) = match crate::server::bind_exclusive_loopback_v6(0) {
         Ok(l) => (l, true),
         Err(_) => (
-            TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-                .await
+            crate::server::bind_exclusive_loopback(0)
                 .map_err(|e| format!("绑定本地 OAuth 环回监听失败: {e}"))?,
             false,
         ),
@@ -3282,18 +3425,9 @@ async fn bind_oauth_dual_stack_loopback() -> Result<OAuthDualStackListeners, Str
         .map_err(|e| format!("读取本地 OAuth 端口失败: {e}"))?
         .port();
     let other = if first_is_v6 {
-        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))
-            .await
-            .ok()
+        crate::server::bind_exclusive_loopback(port).ok()
     } else {
-        TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            port,
-            0,
-            0,
-        )))
-        .await
-        .ok()
+        crate::server::bind_exclusive_loopback_v6(port).ok()
     };
     let (ipv4, ipv6) = if first_is_v6 {
         (other, Some(first))

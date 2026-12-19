@@ -311,7 +311,9 @@ impl NodeHealthChecker {
             (exit_res, claude_res, gpt_res, agy_res)
         };
 
-        match tokio::time::timeout(Duration::from_secs(6), probe_fut).await {
+        // 外层兜底超时必须大于内部单次子探测上限（出口最多 ~5.5s、AI 最多 4.8s），
+        // 避免某一子探测超时连坐取消已完成的其他探测
+        match tokio::time::timeout(Duration::from_millis(8500), probe_fut).await {
             Ok((exit_res, claude_res, gpt_res, agy_res)) => {
                 let ai_checks = vec![
                     if claude_res.0 {
@@ -345,14 +347,16 @@ impl NodeHealthChecker {
                     latencies.push(exit_res.elapsed_ms);
                 }
 
-                let any_ok = claude_res.0 || gpt_res.0 || agy_res.0 || exit_res.ip.is_some();
+                let valid_exit_ip = exit_res
+                    .ip
+                    .filter(|ip| crate::purity::NodePurityAnalyzer::is_valid_public_exit_ip(Some(ip)));
+                let any_ok = claude_res.0 || gpt_res.0 || agy_res.0 || valid_exit_ip.is_some();
                 node.status = if any_ok { "online" } else { "offline" }.to_string();
                 let best_lat = latencies.into_iter().min().map(|m| m.max(1));
                 node.latency_ms = best_lat;
                 record_stability_sample(node, best_lat, any_ok);
-                node.exit_ip = exit_res
-                    .ip
-                    .unwrap_or_else(|| if any_ok { node.host.clone() } else { "—".to_string() });
+                // 仅写入实测公网出口 IP，绝不用中转入口 host 冒充真实落地出口 IP
+                node.exit_ip = valid_exit_ip.unwrap_or_else(|| "—".to_string());
                 node.isp_summary = build_summary(any_ok, exit_res.loc.as_deref(), Some(node));
                 node.ai_reachability = if any_ok {
                     ai_checks
@@ -449,16 +453,19 @@ impl NodeHealthChecker {
                 if exit_res.ok && exit_res.elapsed_ms > 0 {
                     latencies.push(exit_res.elapsed_ms);
                 }
-                let any_ok = claude_res.0 || gpt_res.0 || agy_res.0 || exit_res.ip.is_some();
+                let valid_exit_ip = exit_res
+                    .ip
+                    .filter(|ip| crate::purity::NodePurityAnalyzer::is_valid_public_exit_ip(Some(ip)));
+                let any_ok = claude_res.0 || gpt_res.0 || agy_res.0 || valid_exit_ip.is_some();
                 landing.status = if any_ok { "online" } else { "offline" }.to_string();
                 let best_lat = latencies.into_iter().min().map(|m| m.max(1));
                 if any_ok && landing.latency_ms.is_none() {
                     landing.latency_ms = best_lat;
                 }
-                if let Some(ip) = exit_res.ip {
+                if let Some(ip) = valid_exit_ip {
                     landing.exit_ip = ip;
-                } else if any_ok && (landing.exit_ip.is_empty() || landing.exit_ip == "—") {
-                    landing.exit_ip = landing.host.clone();
+                } else if !any_ok {
+                    landing.exit_ip = "—".to_string();
                 }
                 landing.isp_summary = if any_ok {
                     format!(
@@ -712,8 +719,6 @@ impl NodeHealthChecker {
             if let Some(ref bn) = bound_node {
                 if bn.protocol == ProxyProtocol::DIRECT_PHYSICAL {
                     bn.exit_ip.clone()
-                } else if any_ok {
-                    bn.host.clone()
                 } else {
                     "—".to_string()
                 }
@@ -812,11 +817,21 @@ impl NodeHealthChecker {
                 elapsed_ms: 0,
             };
         }
-        let cf = self.probe_cloudflare_trace(node, settings).await;
-        if cf.ip.is_some() {
-            return cf;
+        // 优先走域名 cloudflare.com/cdn-cgi/trace（规避部分中转封禁裸 IP 1.1.1.1），超时控制在 3s
+        let cf_domain = self
+            .probe_cloudflare_trace_target(node, "cloudflare.com", Duration::from_millis(3000), settings)
+            .await;
+        if cf_domain.ip.is_some() {
+            return cf_domain;
         }
-        let ipify = self.probe_ipify(node, settings).await;
+        // 主源未命中时并发回退 api.ipify.org 与 1.1.1.1（总耗时不超过 ~2.4s，绝不撑爆外层验真超时）
+        let (ipify, cf_ip) = tokio::join!(
+            self.probe_ipify(node, settings),
+            self.probe_cloudflare_trace_target(node, "1.1.1.1", Duration::from_millis(2400), settings),
+        );
+        if cf_ip.ip.is_some() {
+            return cf_ip;
+        }
         if ipify.ip.is_some() {
             return ipify;
         }
@@ -835,13 +850,14 @@ impl NodeHealthChecker {
         settings: &IsolationSettings,
     ) -> ExitProbeResult {
         let sw = Instant::now();
-        let cf = tokio::time::timeout(Duration::from_secs(9), async {
+        let cf = tokio::time::timeout(Duration::from_secs(7), async {
             let stream = self
                 .connector
-                .connect_chain(Some(relay), landing, "1.1.1.1", 443, settings)
+                .connect_chain(Some(relay), landing, "cloudflare.com", 443, settings)
                 .await
                 .ok()?;
-            self.fetch_cf_trace_over_stream(stream, sw).await
+            self.fetch_cf_trace_over_stream(stream, "cloudflare.com", sw)
+                .await
         })
         .await
         .ok()
@@ -920,19 +936,21 @@ impl NodeHealthChecker {
         res.ok().flatten().unwrap_or((false, 0))
     }
 
-    async fn probe_cloudflare_trace(
+    async fn probe_cloudflare_trace_target(
         &self,
         node: &ProxyNode,
+        target_host: &str,
+        budget: Duration,
         settings: &IsolationSettings,
     ) -> ExitProbeResult {
         let sw = Instant::now();
-        let res = tokio::time::timeout(Duration::from_secs(5), async {
+        let res = tokio::time::timeout(budget, async {
             let stream = self
                 .connector
-                .connect_via_node(node, "1.1.1.1", 443, settings)
+                .connect_via_node(node, target_host, 443, settings)
                 .await
                 .ok()?;
-            self.fetch_cf_trace_over_stream(stream, sw).await
+            self.fetch_cf_trace_over_stream(stream, target_host, sw).await
         })
         .await;
         res.ok().flatten().unwrap_or(ExitProbeResult {
@@ -946,13 +964,14 @@ impl NodeHealthChecker {
     async fn fetch_cf_trace_over_stream(
         &self,
         stream: crate::upstream::BoxedStream,
+        host_header: &str,
         sw: Instant,
     ) -> Option<ExitProbeResult> {
         let connector = TlsConnector::from(Arc::clone(&self.tls_config));
         let server_name = ServerName::try_from("cloudflare.com".to_string()).ok()?;
         let mut tls = connector.connect(server_name, stream).await.ok()?;
         let req = format!(
-            "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\nUser-Agent: AgentProxyHub/{}\r\n\r\n",
+            "GET /cdn-cgi/trace HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: AgentProxyHub/{}\r\n\r\n",
             ProjectMetadata::VERSION
         );
         tls.write_all(req.as_bytes()).await.ok()?;
@@ -974,7 +993,7 @@ impl NodeHealthChecker {
         settings: &IsolationSettings,
     ) -> ExitProbeResult {
         let sw = Instant::now();
-        let res = tokio::time::timeout(Duration::from_secs(4), async {
+        let res = tokio::time::timeout(Duration::from_millis(2400), async {
             let stream = self
                 .connector
                 .connect_via_node(node, "api.ipify.org", 443, settings)
@@ -1019,7 +1038,7 @@ impl NodeHealthChecker {
         settings: &IsolationSettings,
     ) -> (bool, i32) {
         let sw = Instant::now();
-        let res = tokio::time::timeout(Duration::from_millis(4200), async {
+        let res = tokio::time::timeout(Duration::from_millis(4800), async {
             let stream = self
                 .connector
                 .connect_via_node(node, host, port, settings)

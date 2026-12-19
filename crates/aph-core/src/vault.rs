@@ -43,6 +43,11 @@ pub struct CredentialVault {
 impl CredentialVault {
     pub fn new(directory: &Path) -> io::Result<Self> {
         fs::create_dir_all(directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
+        }
         Ok(Self {
             key_path: directory.join(".vault.key"),
             cached_key: Mutex::new(None),
@@ -236,11 +241,60 @@ fn is_dpapi_blob(raw: &[u8]) -> bool {
     raw.len() > 4 && &raw[..4] == DPAPI_MAGIC
 }
 
-pub(crate) fn write_private_bytes_atomic(
+/// 生成加密安全随机十六进制令牌（每个字节输出 2 个小写 hex 字符）
+pub fn generate_random_hex_token(byte_len: usize) -> String {
+    let mut buf = vec![0u8; byte_len.max(16)];
+    rand::thread_rng().fill_bytes(&mut buf);
+    let mut out = String::with_capacity(buf.len() * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn reject_symlink_or_reparse_point(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("安全拦截：拒绝读写符号链接 {}", path.display()),
+                ));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("安全拦截：拒绝读写重解析点 {}", path.display()),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn write_private_bytes_atomic(
     tmp_path: &Path,
     final_path: &Path,
     bytes: &[u8],
 ) -> io::Result<()> {
+    if let Some(parent) = final_path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    reject_symlink_or_reparse_point(tmp_path)?;
+    reject_symlink_or_reparse_point(final_path)?;
+
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -253,6 +307,7 @@ pub(crate) fn write_private_bytes_atomic(
             .open(tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o600));
     }
 
     #[cfg(not(unix))]

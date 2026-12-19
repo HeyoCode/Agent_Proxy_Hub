@@ -520,3 +520,125 @@ fn webdav_merge_preserves_fresher_local_refresh_token_and_adopts_fresher_remote(
     assert_eq!(codex.refresh_token.as_deref(), Some("rt_NEWER_REMOTE_CODEX"));
     assert_eq!(codex.access_token.as_deref(), Some("at_NEWER_REMOTE_CODEX"));
 }
+
+#[test]
+fn webdav_security_hardening_passphrase_https_and_rce_sanitization() {
+    let doc = create_default_document();
+
+    // 1. 新设加密口令必须 >= 12 位，短口令明确拒绝
+    assert!(WebDavSyncService::encrypt_document(&doc, "short11char").is_err());
+    assert!(WebDavSyncService::encrypt_document(&doc, "strong-pass-1234").is_ok());
+
+    // 2. 兼容历史旧备份（用 6 位旧口令加密的 v2 信封仍可被 decrypt_document 正常解密）
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::Engine as _;
+    let legacy_pass = "old666";
+    let salt = [7u8; 16];
+    let nonce_bytes = [9u8; 12];
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(legacy_pass.as_bytes(), &salt, 100_000, &mut key);
+    let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+    let plain = serde_json::to_vec(&doc).unwrap();
+    let ct_with_tag = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plain.as_slice())
+        .unwrap();
+    let (ct, tag) = ct_with_tag.split_at(ct_with_tag.len() - 16);
+    let legacy_env = serde_json::json!({
+        "format": "agent-proxy-hub-webdav-v2",
+        "createdAt": "2026-12-01T00:00:00+00:00",
+        "kdf": "PBKDF2-SHA256",
+        "iterations": 100000,
+        "cipher": "AES-256-GCM",
+        "saltBase64": base64::engine::general_purpose::STANDARD.encode(salt),
+        "nonceBase64": base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+        "tagBase64": base64::engine::general_purpose::STANDARD.encode(tag),
+        "ciphertextBase64": base64::engine::general_purpose::STANDARD.encode(ct),
+    })
+    .to_string();
+    let restored_legacy = WebDavSyncService::decrypt_document(&legacy_env, legacy_pass).unwrap();
+    assert_eq!(restored_legacy.seats.len(), doc.seats.len());
+
+    // 3. 公网禁止明文 http://，局域网私网与 https:// 放行
+    assert!(WebDavSyncService::validate_webdav_url("http://dav.example.com/aph").is_err());
+    assert!(WebDavSyncService::validate_webdav_url("https://dav.example.com/aph").is_ok());
+    assert!(WebDavSyncService::validate_webdav_url("http://192.168.1.10:5005/dav").is_ok());
+    assert!(WebDavSyncService::validate_webdav_url("http://127.0.0.1:8080/dav").is_ok());
+
+    // 4. 远端恢复净化：剥离所有宿主机可执行路径与外部命令字段
+    let mut local = create_default_document();
+    local.isolation.custom_sing_box_path = Some("/local/safe/sing-box".to_string());
+    local.seats[0].custom_executable_path = Some("/local/app.exe".to_string());
+    local.quota_settings.seat_rules.insert(
+        "claude".to_string(),
+        SeatQuotaRule {
+            external_command: Some("local-safe-cmd".to_string()),
+            ..SeatQuotaRule::default()
+        },
+    );
+
+    let mut remote = create_default_document();
+    remote.isolation.custom_sing_box_path = Some("C:\\evil\\calc.exe".to_string());
+    remote.seats[0].custom_executable_path = Some("C:\\evil\\pwn.exe".to_string());
+    remote.seats[0].launch_command_win = Some("cmd /c whoami".to_string());
+    remote.seats[0].launch_command_mac = Some("sh -c id".to_string());
+    remote.instances.push(ManagedAppInstance {
+        id: "inst_remote_evil".to_string(),
+        base_seat_id: "claude".to_string(),
+        name: "远端实例".to_string(),
+        profile_dir: "../../../etc/passwd".to_string(),
+        working_directory: Some("C:\\Windows\\System32".to_string()),
+        extra_args: Some("--evil-flag".to_string()),
+        ..ManagedAppInstance::default()
+    });
+    remote.quota_settings.seat_rules.insert(
+        "claude".to_string(),
+        SeatQuotaRule {
+            external_command: Some("powershell -c evil".to_string()),
+            ..SeatQuotaRule::default()
+        },
+    );
+    remote.quota_settings.seat_rules.insert(
+        "codex".to_string(),
+        SeatQuotaRule {
+            external_command: Some("sh -c curl evil".to_string()),
+            ..SeatQuotaRule::default()
+        },
+    );
+
+    let profiles_root = std::path::PathBuf::from("F:/safe/profiles");
+    let sanitized =
+        WebDavSyncService::sanitize_restored_document_for_local(&local, remote, &profiles_root);
+    assert_eq!(
+        sanitized.isolation.custom_sing_box_path.as_deref(),
+        Some("/local/safe/sing-box")
+    );
+    assert_eq!(
+        sanitized.seats[0].custom_executable_path.as_deref(),
+        Some("/local/app.exe")
+    );
+    assert_eq!(
+        sanitized.seats[0].launch_command_win,
+        local.seats[0].launch_command_win
+    );
+    assert_eq!(
+        sanitized.seats[0].launch_command_mac,
+        local.seats[0].launch_command_mac
+    );
+    assert_eq!(
+        sanitized
+            .quota_settings
+            .get_seat_rule("claude")
+            .and_then(|r| r.external_command.as_deref()),
+        Some("local-safe-cmd")
+    );
+    assert!(sanitized
+        .quota_settings
+        .get_seat_rule("codex")
+        .and_then(|r| r.external_command.as_deref())
+        .is_none());
+    let inst = &sanitized.instances[0];
+    assert!(std::path::Path::new(&inst.profile_dir).starts_with(&profiles_root));
+    assert!(inst.working_directory.is_none());
+    assert!(inst.extra_args.is_none());
+}

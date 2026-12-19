@@ -15,7 +15,11 @@ export const accountsAgyEn: DeepSchema<typeof accountsAgyZhCN> = {
   },
   node: {
     followSeatDefault: 'Follow Antigravity seat default',
+    followSeatDefaultWithNode: 'Seat default ({node} · {status})',
     followSeatDefaultShort: 'Seat default',
+    statusOnlineShort: 'Online',
+    statusOfflineShort: 'Offline',
+    statusUnverifiedShort: 'Unverified',
     purityScoreSuffix: ' · {grade} {score}pts',
     directExit: 'Direct Physical NIC',
     directExitMasked: 'Direct NIC (Masked)',
@@ -90,6 +94,19 @@ export const accountsAgyEn: DeepSchema<typeof accountsAgyZhCN> = {
   },
   switchBanner: {
     title: 'Switched to {email} (Exit: {node})',
+    failedTitle: 'Switch to {email} aborted (current session preserved)',
+  },
+  routeAlert: {
+    badge: 'Exit Offline',
+    seatOfflineTitle: 'Seat default exit "{node}"{endpoint} is timed out / offline',
+    relayOfflineTitle: 'Seat relay node "{node}" is offline or disabled; traffic is fail-closed',
+    descWithFallback: 'Accounts following the seat default will auto-failover to online node "{fallback}" on switch. To keep using a static residential exit, configure an active relay node.',
+    descNoFallback: 'No verified online proxy nodes are available in the pool. Switching directly will be blocked or fail-closed offline. Please verify or add an online node first.',
+    switchToNodeBtn: 'Switch seat to "{node}"',
+    switchingBtn: 'Switching...',
+    switchedSeatToast: 'Seat exit switched to online node "{node}"',
+    configRelayBtn: 'Configure Relay',
+    openNodesBtn: 'Open Proxy Pool',
   },
   empty: {
     title: 'Antigravity Account Pool is Empty',
@@ -110,6 +127,10 @@ export const accountsAgyEn: DeepSchema<typeof accountsAgyZhCN> = {
     boundNodeLabel: 'Dedicated Exit Node',
     boundNodeAria: 'Select dedicated exit node for this account',
     sharedIpWarn: '⚠ {count} accounts share exit IP {ip}. Assign separate nodes to avoid correlation risk.',
+    offlineNodeBadge: 'Node Offline',
+    offlineExclusiveWarn: 'Dedicated exit "{node}" is offline / timed out. Switching will be blocked to prevent disconnect; pick an online node or configure a relay.',
+    offlineFollowFailoverWarn: 'Seat default exit "{node}" is offline; switching will auto-failover to online node "{fallback}".',
+    offlineFollowNoFallbackWarn: 'Seat default exit "{node}" is offline and no online proxy node is available. Restore a node in Proxy Pool first.',
     errBadgeRevoked: 'RT Revoked',
     errBadgeBanned: 'Banned',
     errBadgeRefresh: 'Notice',
@@ -194,6 +215,8 @@ export const accountsAgyEn: DeepSchema<typeof accountsAgyZhCN> = {
   confirm: {
     forceSwitchRegionBlocked: 'Account {email} is bound to an exit region unsupported by Google Cloud Code. Switching directly may cause IDE chat errors.\nWe recommend switching to a US/JP/SG node first. Force switch anyway?',
     forceSwitchVerifyRequired: 'Account {email} has not completed Google security verification. Switching directly may block IDE responses.\nWe recommend running "🛡 Isolated Verify" first. Force switch anyway?',
+    offlineExclusiveNode: 'The dedicated exit "{node}" bound to this account is currently offline / timed out.\nSwitching directly may fail or leave the app offline under fail-close protection (static residential nodes typically need a relay node).\n\nForce switch anyway?',
+    offlineSeatNoFallback: 'The seat default exit "{node}" is currently offline and no other online proxy node is available in the pool.\nSwitching directly may leave the app unable to connect. We recommend checking Proxy Pool first.\n\nForce switch anyway?',
     deleteAccount: 'Remove {email} from the account pool? (Does not affect the active local login credentials)',
   },
   oauth: {

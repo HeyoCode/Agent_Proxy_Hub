@@ -22,10 +22,11 @@ pub use account_export::{
     ACCOUNT_EXPORT_ENCRYPTED_FORMAT, ACCOUNT_EXPORT_JSON_FORMAT,
 };
 pub use agy_accounts::{
-    build_antigravity_credential_payload, build_google_oauth_authorize_url,
-    decode_base32_rfc4648, decode_jwt_aud_unverified, decode_jwt_email_unverified,
-    discover_local_antigravity_oauth_candidates, exchange_google_auth_code,
-    fetch_antigravity_plan_and_quota, fetch_google_userinfo, generate_totp_at, generate_totp_now,
+    build_antigravity_credential_payload, build_antigravity_credential_payload_ext,
+    build_google_oauth_authorize_url, decode_base32_rfc4648, decode_jwt_aud_unverified,
+    decode_jwt_email_unverified, discover_local_antigravity_oauth_candidates,
+    exchange_google_auth_code, fetch_antigravity_plan_and_quota, fetch_google_userinfo,
+    format_macos_security_add_password_stdin, generate_totp_at, generate_totp_now,
     http_json_over_node, is_canonical_agy_quota_bucket_key, is_canonical_agy_quota_snapshot,
     normalize_totp_secret, parse_account_import_batch, parse_antigravity_credential_payload,
     parse_cloudcode_available_models, parse_cloudcode_error_outcome, parse_cloudcode_load_assist,

@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 const MAX_MEMORY_ENTRIES: usize = 500;
 const MAX_DAILY_LOG_FILES: usize = 5;
@@ -55,13 +55,20 @@ static DEFAULT_LOGGER: Lazy<HubEventLogger> = Lazy::new(|| HubEventLogger::new(N
 pub struct HubEventLogger {
     entries: Mutex<VecDeque<HubLogEntry>>,
     disk_lock: Mutex<()>,
-    log_dir: PathBuf,
+    log_dir: RwLock<PathBuf>,
     last_prune_unix: AtomicI64,
 }
 
 impl HubEventLogger {
     pub fn default_logger() -> &'static Self {
         &DEFAULT_LOGGER
+    }
+
+    /// 供隔离测试或自定义数据目录重定向默认日志落盘目录，防止测试污染用户真实主目录 `~/.agent-proxy-hub/logs`
+    pub fn redirect_log_dir(&self, dir: PathBuf) {
+        if let Ok(mut g) = self.log_dir.write() {
+            *g = dir;
+        }
     }
 
     pub fn new(custom_directory: Option<&Path>) -> Self {
@@ -73,11 +80,11 @@ impl HubEventLogger {
         let logger = Self {
             entries: Mutex::new(VecDeque::with_capacity(MAX_MEMORY_ENTRIES)),
             disk_lock: Mutex::new(()),
-            log_dir,
+            log_dir: RwLock::new(log_dir.clone()),
             last_prune_unix: AtomicI64::new(0),
         };
 
-        if fs::create_dir_all(&logger.log_dir).is_ok() {
+        if fs::create_dir_all(&log_dir).is_ok() {
             logger.preload_recent_from_disk();
         }
         logger
@@ -201,7 +208,12 @@ impl HubEventLogger {
     }
 
     fn preload_recent_from_disk(&self) {
-        let Ok(read_dir) = fs::read_dir(&self.log_dir) else {
+        let dir = self
+            .log_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_hub_home_dir().join("logs"));
+        let Ok(read_dir) = fs::read_dir(&dir) else {
             return;
         };
         let mut files: Vec<PathBuf> = read_dir
@@ -284,12 +296,17 @@ impl HubEventLogger {
     }
 
     fn append_to_daily_file(&self, entry: &HubLogEntry) {
-        if fs::create_dir_all(&self.log_dir).is_err() {
+        let dir = self
+            .log_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| default_hub_home_dir().join("logs"));
+        if fs::create_dir_all(&dir).is_err() {
             return;
         }
         let local_ts = entry.timestamp.with_timezone(&Local);
         let file_name = format!("hub-{}.log", local_ts.format("%Y%m%d"));
-        let file_path = self.log_dir.join(file_name);
+        let file_path = dir.join(file_name);
 
         let line = format!(
             "{} [{}] [{}] {}\n",
@@ -307,7 +324,7 @@ impl HubEventLogger {
         let prev = self.last_prune_unix.load(Ordering::Relaxed);
         if now_unix - prev > 3600 {
             self.last_prune_unix.store(now_unix, Ordering::Relaxed);
-            if let Ok(read_dir) = fs::read_dir(&self.log_dir) {
+            if let Ok(read_dir) = fs::read_dir(&dir) {
                 let mut files: Vec<PathBuf> = read_dir
                     .filter_map(|e| e.ok().map(|x| x.path()))
                     .filter(|p| {

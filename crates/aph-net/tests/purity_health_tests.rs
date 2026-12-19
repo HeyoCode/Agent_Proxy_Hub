@@ -183,7 +183,7 @@ async fn health_checker_guards_and_local_seat_verification() {
     let dns = Arc::new(CleanDnsResolver::new(Arc::clone(&nic)));
     let connector = Arc::new(UpstreamConnector::new(nic, dns, None));
     let proxy = MixedProxyServer::new(Arc::clone(&connector));
-    let checker = NodeHealthChecker::new(connector);
+    let checker = NodeHealthChecker::new(Arc::clone(&connector));
 
     // 1. 未批准 allowInsecure 节点拒绝验真
     let mut insecure_node = ProxyNode {
@@ -199,7 +199,8 @@ async fn health_checker_guards_and_local_seat_verification() {
     assert_eq!(checked.status, "unverified");
     assert_eq!(checked.ai_reachability, vec!["待批准风险".to_string()]);
 
-    // 2. 通过本地席位端口全链路验真模拟目标
+    // 2. 通过本地席位端口全链路验真模拟目标（仅单测内显式放行本地 mock HTTP 环回目标）
+    connector.set_allow_loopback_target_for_test(true);
     let direct_node = ProxyNode {
         id: "direct-phy".to_string(),
         name: "物理直出".to_string(),
@@ -291,4 +292,109 @@ fn purity_spamhaus_penalty_and_stability_jitter_metrics() {
         "高丢包/高抖动节点应触发席位风险告警: {:?}",
         alerts
     );
+}
+
+#[test]
+fn purity_ai_probe_all_failed_scores_critical_and_refresh_tracks_changes() {
+    let all_failed = PurityRawSignals {
+        exit_ip: "73.120.45.10".to_string(),
+        asn: Some("AS7922".to_string()),
+        asn_org: Some("Comcast".to_string()),
+        asn_type_raw: Some("isp".to_string()),
+        company_type_raw: Some("isp".to_string()),
+        data_sources: vec!["ipapi.is".to_string(), "AliDNS PTR".to_string()],
+        ai_reachability: vec![
+            "Claude ✕".to_string(),
+            "ChatGPT ✕".to_string(),
+            "AGY ✕".to_string(),
+        ],
+        ..PurityRawSignals::default()
+    };
+    let rep = NodePurityAnalyzer::compute_purity_report(&all_failed, None);
+    let ai_dim = rep.dimensions.iter().find(|d| d.key == "ai_probe").unwrap();
+    assert_eq!(ai_dim.score, 1);
+    assert_eq!(ai_dim.tone, "critical");
+    assert_eq!(rep.analyzed_exit_ip.as_deref(), Some("73.120.45.10"));
+    assert_eq!(rep.ai_probe_signature.as_deref(), Some("ok:0,fail:3,cf:0"));
+
+    let mut node = ProxyNode {
+        id: "n-refresh".to_string(),
+        name: "测试线".to_string(),
+        protocol: ProxyProtocol::SOCKS5,
+        status: "online".to_string(),
+        exit_ip: "73.120.45.10".to_string(),
+        ai_reachability: all_failed.ai_reachability.clone(),
+        purity: Some(rep),
+        ..ProxyNode::default()
+    };
+    assert!(!NodePurityAnalyzer::needs_refresh(&node, false));
+
+    // AI 可达性恢复后应自动判定需刷新纯净度
+    node.ai_reachability = vec![
+        "Claude 210ms".to_string(),
+        "ChatGPT 260ms".to_string(),
+        "AGY 190ms".to_string(),
+    ];
+    assert!(NodePurityAnalyzer::needs_refresh(&node, false));
+
+    // 恢复 AI 后若出口 IP 变化也应立即判定需刷新
+    node.ai_reachability = all_failed.ai_reachability;
+    node.exit_ip = "203.0.113.88".to_string();
+    assert!(NodePurityAnalyzer::needs_refresh(&node, false));
+}
+
+#[test]
+fn subscription_sync_clears_stale_verification_when_node_config_changes() {
+    let mut sub = SubscriptionSource {
+        id: "sub-1".to_string(),
+        name: "测试订阅".to_string(),
+        group: "订阅池".to_string(),
+        ..SubscriptionSource::default()
+    };
+    let old_node = ProxyNode {
+        id: "n-sub-1".to_string(),
+        name: "JP-01".to_string(),
+        group: "订阅池".to_string(),
+        protocol: ProxyProtocol::SHADOWSOCKS,
+        host: "jp1.example.com".to_string(),
+        port: 443,
+        method: Some("aes-256-gcm".to_string()),
+        password: Some("old-pass".to_string()),
+        source_subscription_id: Some("sub-1".to_string()),
+        status: "online".to_string(),
+        latency_ms: Some(120),
+        exit_ip: "203.0.113.10".to_string(),
+        ai_reachability: vec!["Claude 120ms".to_string()],
+        purity: Some(NodePurityReport {
+            score: 88,
+            grade: "S".to_string(),
+            ..NodePurityReport::default()
+        }),
+        ..ProxyNode::default()
+    };
+    let mut doc = HubStateDocument {
+        nodes: vec![old_node],
+        ..HubStateDocument::default()
+    };
+    let incoming = ProxyNode {
+        id: "n-new-tmp".to_string(),
+        name: "JP-01".to_string(),
+        group: "订阅池".to_string(),
+        protocol: ProxyProtocol::SHADOWSOCKS,
+        host: "jp1.example.com".to_string(),
+        port: 443,
+        method: Some("aes-256-gcm".to_string()),
+        password: Some("new-pass".to_string()),
+        ..ProxyNode::default()
+    };
+
+    let diff = SubscriptionSyncEngine::merge_parsed_nodes(&mut doc, &mut sub, vec![incoming]);
+    assert_eq!(diff.updated_count, 1);
+    assert_eq!(diff.changed_node_ids, vec!["n-sub-1".to_string()]);
+    let updated = doc.nodes.iter().find(|n| n.id == "n-sub-1").unwrap();
+    assert_eq!(updated.status, "unverified");
+    assert_eq!(updated.exit_ip, "—");
+    assert!(updated.latency_ms.is_none());
+    assert!(updated.ai_reachability.is_empty());
+    assert!(updated.purity.is_none());
 }

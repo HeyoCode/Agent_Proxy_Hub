@@ -1605,6 +1605,10 @@ pub struct NodePurityReport {
     #[serde(default)]
     pub recommendations: Vec<String>,
     #[serde(default)]
+    pub analyzed_exit_ip: Option<String>,
+    #[serde(default)]
+    pub ai_probe_signature: Option<String>,
+    #[serde(default)]
     pub dimensions: Vec<NodePurityDimension>,
     #[serde(default = "now_local_fixed")]
     pub checked_at: DateTime<FixedOffset>,
@@ -1639,6 +1643,8 @@ impl Default for NodePurityReport {
             cloudflare_challenged: false,
             risk_flags: Vec::new(),
             recommendations: Vec::new(),
+            analyzed_exit_ip: None,
+            ai_probe_signature: None,
             dimensions: Vec::new(),
             checked_at: now_local_fixed(),
         }

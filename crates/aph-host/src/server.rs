@@ -38,7 +38,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
@@ -244,6 +244,10 @@ pub fn build_router(coord: Arc<HubCoordinator>, wwwroot: Option<PathBuf>) -> Rou
         // 7. 本地存储维护
         .route("/api/maintenance/stats", get(api_maintenance_stats))
         .route("/api/maintenance/cleanup", post(api_maintenance_cleanup))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&coord),
+            api_token_auth_middleware,
+        ))
         .with_state(coord);
 
     let router = if let Some(dir) = wwwroot.filter(|d| d.is_dir()) {
@@ -287,6 +291,37 @@ pub fn bind_exclusive_loopback(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::from_std(std_listener)
 }
 
+/// 绑定独占 IPv6 `[::1]` 端口（Windows 启用 `SO_EXCLUSIVEADDRUSE` 防本地端口抢注）
+pub fn bind_exclusive_loopback_v6(port: u16) -> std::io::Result<TcpListener> {
+    let addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0));
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    let _ = sock.set_only_v6(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_EXCLUSIVEADDRUSE};
+        let optval: i32 = 1;
+        unsafe {
+            setsockopt(
+                sock.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                &optval as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as i32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sock.set_reuse_address(true);
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_listener)
+}
+
 /// 已启动的嵌入式/独立控制面句柄
 pub struct RunningHubServer {
     pub local_addr: SocketAddr,
@@ -297,6 +332,10 @@ pub struct RunningHubServer {
 impl RunningHubServer {
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.local_addr.port())
+    }
+
+    pub fn api_token(&self) -> &str {
+        &self.coordinator.api_token
     }
 
     pub fn shutdown(&self) {
@@ -405,6 +444,85 @@ pub async fn start_hub_server(opts: HubHostOptions) -> Result<RunningHubServer, 
 }
 
 // ==================== 中间件 ====================
+
+/// 常量时间字节比对（防止本地会话令牌比对的时序侧信道）
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_ws_query_token(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        if k == "token" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn api_token_auth_middleware(
+    State(coord): State<Arc<HubCoordinator>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path == "/api/health" {
+        return next.run(req).await;
+    }
+
+    let expected = coord.api_token.as_bytes();
+    let header_token = req
+        .headers()
+        .get("x-aph-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let bearer_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let ws_query_token = if path == "/ws/events" {
+        extract_ws_query_token(req.uri().query())
+    } else {
+        None
+    };
+
+    let authed = header_token
+        .map(|t| constant_time_eq(t.as_bytes(), expected))
+        .unwrap_or(false)
+        || bearer_token
+            .map(|t| constant_time_eq(t.as_bytes(), expected))
+            .unwrap_or(false)
+        || ws_query_token
+            .as_deref()
+            .map(|t| constant_time_eq(t.as_bytes(), expected))
+            .unwrap_or(false);
+
+    if !authed {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Unauthorized: missing or invalid X-APH-Token" })),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
+}
 
 async fn loopback_security_middleware(req: Request, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
@@ -546,9 +664,11 @@ async fn api_approve_insecure(
     let redacted = node.to_redacted_copy();
     let name = node.name.clone();
     let _ = coord.store.save(&d);
+    drop(d);
     coord.bump_revision();
     HubEventLogger::default_logger()
         .warn("GUARD", format!("用户已批准节点「{name}」跳过 TLS 证书校验"));
+    coord.spawn_auto_verify_and_score(vec![id], "批准证书");
     ok_json(redacted)
 }
 
@@ -608,15 +728,19 @@ async fn api_add_manual_node(
         ..ProxyNode::default()
     };
     let redacted = node.to_redacted_copy();
+    let new_node_id = node.id.clone();
 
-    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
-    d.nodes.insert(0, node);
-    let _ = coord.store.save(&d);
-    if !coord.is_verify_only {
-        let eff = build_effective_seats(&d);
-        coord.proxy_server.update_topology(&eff, &d.nodes, &d.isolation);
+    {
+        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        d.nodes.insert(0, node);
+        let _ = coord.store.save(&d);
+        if !coord.is_verify_only {
+            let eff = build_effective_seats(&d);
+            coord.proxy_server.update_topology(&eff, &d.nodes, &d.isolation);
+        }
     }
     coord.bump_revision();
+    coord.spawn_auto_verify_and_score(vec![new_node_id], "手动添加");
     ok_json(redacted)
 }
 
@@ -644,9 +768,10 @@ async fn api_fetch_subscription(
         .unwrap_or("订阅导入池")
         .to_string();
 
-    match ProxyNodeImporter::fetch_subscription_with_meta(
+    match ProxyNodeImporter::fetch_subscription_with_meta_checked(
         parsed_url.as_str(),
         req.proxy_url.as_deref(),
+        coord.allow_loopback_subscription,
     )
     .await
     {
@@ -750,10 +875,15 @@ async fn api_upsert_subscription(
     };
 
     match coord.refresh_subscription_by_id(&sub_id).await {
-        Ok((sub, diff)) => ok_json(json!({
-            "subscription": sub.to_public_dto(),
-            "diff": diff
-        })),
+        Ok((sub, diff)) => {
+            if !diff.changed_node_ids.is_empty() {
+                coord.spawn_auto_verify_and_score(diff.changed_node_ids.clone(), "订阅托管");
+            }
+            ok_json(json!({
+                "subscription": sub.to_public_dto(),
+                "diff": diff
+            }))
+        }
         Err((sub, msg)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -776,10 +906,15 @@ async fn api_refresh_subscription(
         return err_json(StatusCode::NOT_FOUND, "未找到对应订阅源");
     }
     match coord.refresh_subscription_by_id(&id).await {
-        Ok((sub, diff)) => ok_json(json!({
-            "subscription": sub.to_public_dto(),
-            "diff": diff
-        })),
+        Ok((sub, diff)) => {
+            if !diff.changed_node_ids.is_empty() {
+                coord.spawn_auto_verify_and_score(diff.changed_node_ids.clone(), "订阅刷新");
+            }
+            ok_json(json!({
+                "subscription": sub.to_public_dto(),
+                "diff": diff
+            }))
+        }
         Err((sub, msg)) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -804,10 +939,29 @@ async fn api_delete_subscription(
     }
 
     let bound_ids = d.get_referenced_node_ids();
-    if q.remove_nodes == Some(true) {
+    let remove_nodes = q.remove_nodes == Some(true);
+    let mut removed_nodes = 0usize;
+    let mut removed_info_entries = 0usize;
+    let mut kept_bound_nodes = 0usize;
+
+    if remove_nodes {
         d.nodes.retain(|n| {
-            !(n.source_subscription_id.as_deref() == Some(id.as_str())
-                && !bound_ids.contains(&n.id))
+            let belongs = n.source_subscription_id.as_deref() == Some(id.as_str());
+            if !belongs {
+                return true;
+            }
+            if bound_ids.contains(&n.id) {
+                if !n.is_info_entry() {
+                    kept_bound_nodes += 1;
+                }
+                return true;
+            }
+            if n.is_info_entry() {
+                removed_info_entries += 1;
+            } else {
+                removed_nodes += 1;
+            }
+            false
         });
     }
     for n in &mut d.nodes {
@@ -821,9 +975,20 @@ async fn api_delete_subscription(
         coord.proxy_server.update_topology(&eff, &d.nodes, &d.isolation);
     }
     coord.bump_revision();
-    HubEventLogger::default_logger()
-        .info("SUB", format!("已移除订阅源 {id}（保留已绑定席位快照）"));
-    ok_json(json!({ "removed": removed }))
+    let log_msg = if remove_nodes {
+        format!(
+            "已移除订阅源 {id}，批量删除 {removed_nodes} 条节点（另清理 {removed_info_entries} 条提示项，安全保留 {kept_bound_nodes} 条已绑定节点）"
+        )
+    } else {
+        format!("已移除订阅源 {id}（保留所有已导入节点与已绑定席位快照）")
+    };
+    HubEventLogger::default_logger().info("SUB", log_msg);
+    ok_json(json!({
+        "removed": removed,
+        "removedNodes": removed_nodes,
+        "removedInfoEntries": removed_info_entries,
+        "keptBoundNodes": kept_bound_nodes
+    }))
 }
 
 async fn api_batch_preview(
@@ -845,30 +1010,42 @@ async fn api_batch_import(
     State(coord): State<Arc<HubCoordinator>>,
     Json(req): Json<BatchPreviewRequest>,
 ) -> ApiResult {
-    let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
-    let parsed =
-        ProxyNodeImporter::parse(&req.raw_text, req.default_protocol, &req.default_group, Some(&d.nodes));
-    let mut added = Vec::new();
-    for item in &parsed.items {
-        if item.valid {
-            if let Some(ref n) = item.node {
-                d.nodes.push(n.clone());
-                added.push(n.to_redacted_copy());
+    let (parsed_dup, parsed_err, added, added_ids) = {
+        let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let parsed = ProxyNodeImporter::parse(
+            &req.raw_text,
+            req.default_protocol,
+            &req.default_group,
+            Some(&d.nodes),
+        );
+        let mut added = Vec::new();
+        let mut added_ids = Vec::new();
+        for item in &parsed.items {
+            if item.valid {
+                if let Some(ref n) = item.node {
+                    added_ids.push(n.id.clone());
+                    d.nodes.push(n.clone());
+                    added.push(n.to_redacted_copy());
+                }
             }
         }
-    }
-    if !added.is_empty() {
-        let _ = coord.store.save(&d);
-        if !coord.is_verify_only {
-            let eff = build_effective_seats(&d);
-            coord.proxy_server.update_topology(&eff, &d.nodes, &d.isolation);
+        if !added.is_empty() {
+            let _ = coord.store.save(&d);
+            if !coord.is_verify_only {
+                let eff = build_effective_seats(&d);
+                coord.proxy_server.update_topology(&eff, &d.nodes, &d.isolation);
+            }
         }
+        (parsed.duplicate_count, parsed.error_count, added, added_ids)
+    };
+    if !added.is_empty() {
         coord.bump_revision();
+        coord.spawn_auto_verify_and_score(added_ids, "批量导入");
     }
     ok_json(json!({
         "addedCount": added.len(),
-        "duplicateCount": parsed.duplicate_count,
-        "errorCount": parsed.error_count,
+        "duplicateCount": parsed_dup,
+        "errorCount": parsed_err,
         "addedNodes": added
     }))
 }
@@ -948,7 +1125,12 @@ async fn api_verify_node(
         {
             let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(n) = d.nodes.iter_mut().find(|x| x.id == id) {
-                *n = target.clone();
+                n.status = target.status.clone();
+                n.latency_ms = target.latency_ms;
+                n.exit_ip = target.exit_ip.clone();
+                n.isp_summary = target.isp_summary.clone();
+                n.ai_reachability = target.ai_reachability.clone();
+                n.last_checked_at = target.last_checked_at;
             }
             let _ = coord.store.save(&d);
         }
@@ -961,7 +1143,7 @@ async fn api_verify_node(
     }
 
     let _ = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(10),
         coord.health_checker.verify_node(&mut target, &iso),
     )
     .await;
@@ -993,26 +1175,11 @@ async fn api_verify_node(
                 target.latency_ms.unwrap_or(1)
             ),
         );
-        let need_purity = target.purity.as_ref().is_none_or(|p| {
-            (Local::now().fixed_offset() - p.checked_at).num_hours() >= 24
-        });
-        if need_purity && !coord.is_verify_only {
-            let coord_bg = Arc::clone(&coord);
-            let node_bg = target.clone();
-            let iso_bg = iso.clone();
-            let node_id = id.clone();
-            tokio::spawn(async move {
-                if let Some(report) = NodePurityAnalyzer::analyze_node(&node_bg, &iso_bg).await {
-                    {
-                        let mut d = coord_bg.doc.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(n) = d.nodes.iter_mut().find(|x| x.id == node_id) {
-                            n.purity = Some(report);
-                        }
-                        let _ = coord_bg.store.save(&d);
-                    }
-                    coord_bg.bump_revision();
-                }
-            });
+        if NodePurityAnalyzer::is_valid_public_exit_ip(Some(&target.exit_ip))
+            && NodePurityAnalyzer::needs_refresh(&target, false)
+            && !coord.is_verify_only
+        {
+            coord.spawn_background_purity_refresh(vec![id.clone()], "单节点验真");
         }
     } else {
         HubEventLogger::default_logger()
@@ -1042,12 +1209,7 @@ async fn api_node_purity(
     if target.protocol == ProxyProtocol::DIRECT_PHYSICAL || target.is_info_entry() {
         return ok_json(target.to_redacted_copy());
     }
-    if q.force != Some(true)
-        && target
-            .purity
-            .as_ref()
-            .is_some_and(|p| (Local::now().fixed_offset() - p.checked_at).num_hours() < 24)
-    {
+    if !NodePurityAnalyzer::needs_refresh(&target, q.force == Some(true)) {
         return ok_json(target.to_redacted_copy());
     }
 
@@ -1136,17 +1298,13 @@ async fn api_purity_all(
             .iter()
             .filter(|n| n.protocol != ProxyProtocol::DIRECT_PHYSICAL && !n.is_info_entry())
             .collect();
-        let now = Local::now().fixed_offset();
         let targets: Vec<_> = eligible
             .iter()
             .filter(|n| {
                 (NodePurityAnalyzer::is_valid_public_exit_ip(Some(&n.exit_ip))
                     || n.status.eq_ignore_ascii_case("online")
                     || relay_map.contains_key(&n.id))
-                    && (force
-                        || n.purity
-                            .as_ref()
-                            .is_none_or(|p| (now - p.checked_at).num_hours() >= 24))
+                    && NodePurityAnalyzer::needs_refresh(n, force)
             })
             .map(|n| (*n).clone())
             .collect();
@@ -1233,12 +1391,14 @@ async fn api_purity_all(
                         }
                     }
                     an.fetch_add(1, Ordering::SeqCst);
+                    c.bump_revision();
                 }
             });
         }
         while set.join_next().await.is_some() {}
     };
-    let _ = tokio::time::timeout(Duration::from_secs(65), batch_fut).await;
+    let purity_budget_secs = (((total_candidates as u64) + 3) / 4 * 12 + 25).clamp(65, 180);
+    let _ = tokio::time::timeout(Duration::from_secs(purity_budget_secs), batch_fut).await;
 
     let an_cnt = analyzed.load(Ordering::SeqCst);
     let sk_cnt = skipped_no_exit_ip.load(Ordering::SeqCst);
@@ -1289,12 +1449,14 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
         .collect();
     let l2_ids: Vec<String> = l2_targets.iter().map(|n| n.id.clone()).collect();
     if !l2_targets.is_empty() && coord.sidecar.get_status().installed {
-        let _ = coord.sidecar.ensure_ephemeral_nodes_ready(
-            &l2_targets,
-            locked_nic_name.as_deref(),
-            &iso,
-            None,
-        );
+        let sidecar = Arc::clone(&coord.sidecar);
+        let l2_clone = l2_targets.clone();
+        let nic_clone = locked_nic_name.clone();
+        let iso_clone = iso.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            sidecar.ensure_ephemeral_nodes_ready(&l2_clone, nic_clone.as_deref(), &iso_clone, None)
+        })
+        .await;
     }
 
     let verified_map: Arc<std::sync::Mutex<HashMap<String, ProxyNode>>> =
@@ -1304,6 +1466,7 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
     let batch_fut = async {
         let mut set = tokio::task::JoinSet::new();
         for mut n in targets.clone() {
+            let coord_c = Arc::clone(&coord);
             let checker = Arc::clone(&coord.health_checker);
             let sem = Arc::clone(&gate);
             let iso_c = iso.clone();
@@ -1313,14 +1476,31 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
                     return;
                 };
                 let res = checker.verify_node(&mut n, &iso_c).await;
+                {
+                    let mut d = coord_c.doc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(orig) = d.nodes.iter_mut().find(|x| x.id == res.id) {
+                        orig.status = res.status.clone();
+                        orig.latency_ms = res.latency_ms;
+                        orig.jitter_ms = res.jitter_ms;
+                        orig.loss_rate_pct = res.loss_rate_pct;
+                        orig.recent_latencies_ms = res.recent_latencies_ms.clone();
+                        orig.exit_ip = res.exit_ip.clone();
+                        orig.isp_summary = res.isp_summary.clone();
+                        orig.ai_reachability = res.ai_reachability.clone();
+                        orig.last_checked_at = res.last_checked_at;
+                    }
+                }
                 if let Ok(mut g) = map.lock() {
                     g.insert(res.id.clone(), res);
                 }
+                coord_c.bump_revision();
             });
         }
         while set.join_next().await.is_some() {}
     };
-    let timed_out = tokio::time::timeout(Duration::from_secs(22), batch_fut)
+    // 按节点数动态分配总预算（每 8 条并发给足 ~10s + 20s 缓冲，上限 180s），绝不因硬编码 22s 误杀未轮到的节点
+    let verify_budget_secs = (((targets.len() as u64) + 7) / 8 * 10 + 20).clamp(35, 180);
+    let _timed_out = tokio::time::timeout(Duration::from_secs(verify_budget_secs), batch_fut)
         .await
         .is_err();
 
@@ -1331,6 +1511,7 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
 
     let verified_results = verified_map.lock().map(|g| g.clone()).unwrap_or_default();
     let mut online_count = 0usize;
+    let mut purity_refresh_ids = Vec::new();
     let nodes_redacted = {
         let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         for target in &targets {
@@ -1347,14 +1528,12 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
                     orig.last_checked_at = v.last_checked_at;
                     if orig.status == "online" {
                         online_count += 1;
+                        if NodePurityAnalyzer::is_valid_public_exit_ip(Some(&orig.exit_ip))
+                            && NodePurityAnalyzer::needs_refresh(orig, false)
+                        {
+                            purity_refresh_ids.push(orig.id.clone());
+                        }
                     }
-                } else if timed_out {
-                    orig.status = "offline".to_string();
-                    orig.latency_ms = None;
-                    orig.exit_ip = "—".to_string();
-                    orig.isp_summary = "批量验真超时".to_string();
-                    orig.ai_reachability = vec!["连接超时".to_string()];
-                    orig.last_checked_at = Some(utc_now_fixed());
                 }
             }
         }
@@ -1362,12 +1541,16 @@ async fn api_verify_all(State(coord): State<Arc<HubCoordinator>>) -> ApiResult {
         d.nodes.iter().map(|n| n.to_redacted_copy()).collect::<Vec<_>>()
     };
     coord.bump_revision();
+    if !purity_refresh_ids.is_empty() {
+        coord.spawn_background_purity_refresh(purity_refresh_ids, "全量验真");
+    }
     HubEventLogger::default_logger().info(
         "VERIFY",
         format!(
-            "全量线路验真完成：共 {} 条，在线 {online_count} 条 / 离线 {} 条",
+            "全量线路验真完成：已测 {}/{} 条，在线 {online_count} 条 / 离线 {} 条",
+            verified_results.len(),
             targets.len(),
-            targets.len().saturating_sub(online_count)
+            verified_results.len().saturating_sub(online_count)
         ),
     );
     ok_json(nodes_redacted)
@@ -3068,6 +3251,7 @@ async fn api_webdav_push(
     State(coord): State<Arc<HubCoordinator>>,
     Json(req): Json<WebDavActionRequest>,
 ) -> ApiResult {
+    let _wd_guard = coord.webdav_lock.lock().await;
     let (snapshot, url, user, pass, passphrase) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         let p = &d.preferences;
@@ -3093,7 +3277,7 @@ async fn api_webdav_push(
         return ok_json(json!({ "ok": false, "message": "请先填写 WebDAV 地址" }));
     };
     let Some(passphrase) = passphrase.filter(|s| !s.trim().is_empty()) else {
-        return ok_json(json!({ "ok": false, "message": "请设置加密同步口令（至少 4 位）" }));
+        return ok_json(json!({ "ok": false, "message": "请设置加密同步口令（至少 12 位）" }));
     };
     let res = WebDavSyncService::push_backup(&snapshot, &url, user.as_deref(), pass.as_deref(), &passphrase)
         .await;
@@ -3115,6 +3299,7 @@ async fn api_webdav_pull(
     State(coord): State<Arc<HubCoordinator>>,
     Json(req): Json<WebDavActionRequest>,
 ) -> ApiResult {
+    let _wd_guard = coord.webdav_lock.lock().await;
     let (url, user, pass, passphrase) = {
         let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
         let p = &d.preferences;
@@ -3149,8 +3334,14 @@ async fn api_webdav_pull(
     };
 
     let synced_at = utc_now_fixed();
+    let profiles_root = coord.store.hub_dir().join("profiles");
     {
         let mut d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let restored = WebDavSyncService::sanitize_restored_document_for_local(
+            &d,
+            restored,
+            &profiles_root,
+        );
         d.isolation = restored.isolation;
         d.nodes = restored.nodes;
         d.seats = restored.seats;

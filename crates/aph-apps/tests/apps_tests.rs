@@ -798,3 +798,93 @@ fn clash_bridge_safe_paths_payload_fallback_and_transactional_rollback() {
     stop_flag.store(true, Ordering::Relaxed);
     let _ = server.join();
 }
+
+#[test]
+fn antigravity_unified_credential_priority_and_macos_security_stdin_escaping() {
+    use aph_apps::{
+        build_antigravity_credential_payload_ext, format_macos_security_add_password_stdin,
+        read_local_antigravity_credential, write_local_antigravity_credential,
+        AntigravityTokenBundle,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let gemini_dir = home.join(".gemini");
+    fs::create_dir_all(gemini_dir.join("antigravity")).unwrap();
+
+    let legacy_bundle = AntigravityTokenBundle {
+        access_token: "ya29.legacy_access".to_string(),
+        token_type: "Bearer".to_string(),
+        refresh_token: "1//0gLegacyRefreshToken".to_string(),
+        expiry: "2026-12-30T00:00:00Z".to_string(),
+        expiry_timestamp: 1_800_000_000,
+        id_token: None,
+        email: Some("legacy@gmail.com".to_string()),
+    };
+    let unified_bundle = AntigravityTokenBundle {
+        access_token: "ya29.unified_access".to_string(),
+        token_type: "Bearer".to_string(),
+        refresh_token: "1//0gUnifiedRefreshToken".to_string(),
+        expiry: "2026-12-30T00:00:00Z".to_string(),
+        expiry_timestamp: 1_800_000_000,
+        id_token: None,
+        email: Some("unified@gmail.com".to_string()),
+    };
+
+    // 1. Unified payload 必须携带 "unified": true 字段
+    let unified_bytes =
+        build_antigravity_credential_payload_ext(&unified_bundle, Some(2500), true).unwrap();
+    let unified_json: serde_json::Value = serde_json::from_slice(&unified_bytes).unwrap();
+    assert_eq!(unified_json["unified"], true);
+    assert_eq!(unified_json["id_token_email"], "unified@gmail.com");
+
+    // 2. 同时存在 legacy 与 unified 文件时，读取必须优先命中 unified（复现并修复旧靶标滞后问题）
+    let legacy_bytes =
+        build_antigravity_credential_payload_ext(&legacy_bundle, None, false).unwrap();
+    fs::write(gemini_dir.join("jetski-standalone-oauth-token"), &legacy_bytes).unwrap();
+    fs::write(
+        gemini_dir.join("jetski-standalone-oauth-token-unified"),
+        &unified_bytes,
+    )
+    .unwrap();
+    let read_back = read_local_antigravity_credential(Some(home), false)
+        .unwrap()
+        .expect("should read unified credential");
+    assert_eq!(read_back.email.as_deref(), Some("unified@gmail.com"));
+    assert_eq!(read_back.refresh_token, "1//0gUnifiedRefreshToken");
+
+    // 3. 写入新号时双写 legacy + unified 文件，随后读回即为最新账号
+    let next_bundle = AntigravityTokenBundle {
+        access_token: "ya29.next_access".to_string(),
+        token_type: "Bearer".to_string(),
+        refresh_token: "1//0gNextRefreshToken".to_string(),
+        expiry: "2026-12-31T00:00:00Z".to_string(),
+        expiry_timestamp: 1_800_086_400,
+        id_token: None,
+        email: Some("switched@gmail.com".to_string()),
+    };
+    let targets = write_local_antigravity_credential(&next_bundle, Some(home), false).unwrap();
+    assert!(targets
+        .iter()
+        .any(|t| t.contains("jetski-standalone-oauth-token-unified")));
+    assert!(targets
+        .iter()
+        .any(|t| t.ends_with("jetski-standalone-oauth-token")));
+    let after_write = read_local_antigravity_credential(Some(home), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_write.email.as_deref(), Some("switched@gmail.com"));
+    assert_eq!(after_write.refresh_token, "1//0gNextRefreshToken");
+
+    // 4. macOS Keychain stdin 构造转义与防换行注入校验
+    let cmd = format_macos_security_add_password_stdin(
+        "gemini",
+        "antigravity-unified",
+        r#"{"tok":"a\"b\\c"}"#,
+    )
+    .unwrap();
+    assert!(cmd.starts_with("add-generic-password -U -s \"gemini\" -a \"antigravity-unified\" -w "));
+    assert!(cmd.ends_with('\n'));
+    assert!(format_macos_security_add_password_stdin("gemini", "acct", "bad\nline").is_err());
+    assert!(format_macos_security_add_password_stdin("gemini", "acct", "bad\0nul").is_err());
+}

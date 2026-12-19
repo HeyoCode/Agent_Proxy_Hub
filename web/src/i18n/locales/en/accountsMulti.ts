@@ -87,6 +87,7 @@ export const accountsMultiEn: DeepSchema<typeof accountsMultiZhCN> = {
   },
   node: {
     followSeatDefault: 'Follow {name} seat default',
+    followSeatDefaultWithNode: '{name} default ({node} · {status})',
     purityScoreSuffix: ' · {grade} {score}pts',
     directExit: 'Direct Physical NIC',
     directExitMasked: 'Direct NIC (Masked)',
@@ -173,6 +174,7 @@ export const accountsMultiEn: DeepSchema<typeof accountsMultiZhCN> = {
   },
   banner: {
     switchedTitle: 'Switched {name} to {email} (Exit: {node})',
+    switchFailedTitle: 'Switch {name} to {email} aborted (current session preserved)',
   },
   empty: {
     title: '{name} Account Pool Is Empty',
