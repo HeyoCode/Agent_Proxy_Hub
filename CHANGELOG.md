@@ -2,6 +2,21 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.9.2] - 2026-12-19
+
+### ✨ 独立线路池排序与验真增强、Antigravity Unified 切号修复、出口离线主动预警及全链路安全加固
+- **独立线路池智能排序、导入验真优化与订阅联动清理**：
+  - 新增「综合推荐」默认排序与表头点击排序（名称、协议、真实出口纯净度、AI 可达性、延迟）双向联动，排序期间自动保持物理网卡直出通道固定置顶。
+  - 优化线路导入后的自动验真、真实出口 IP 探测与纯净度评分流程，显著提升节点可用性与评分数据准确性；删除订阅链接时支持联动批量删除其归属节点。
+- **修复 Antigravity Unified Session 切号失败与出口线路离线四层主动预警**：
+  - 兼容新版 Antigravity Unified Session 凭据格式（`gemini:antigravity-unified` 与 `jetski-standalone-oauth-token-unified` 双写与优先读取），补全 `agy-desktop-helper`/`rtc` 进程清理与退出确认，并支持离线席位自动容灾及专属离线节点 `502` 明确报错。
+  - 构建出口线路离线四层主动预警体系（顶部横幅、账号池与右侧检视器高亮提示、应用接管页节点异常状态及切号容灾 Toast），多平台账号池同步接入离线席位容灾并在过期 OAuth 令牌离线续期失败时显式返回错误，不再静默吞错。
+- **全项目安全加固与遥测性能优化**：
+  - 为本地控制面 API 全面引入 `X-APH-Token` 会话鉴权、严格 CSP 与 `withGlobalTauri: false` 桌面隔离，收紧 Tauri 桥接窗口标签/Origin 校验及外部链接协议白名单。
+  - 强化 WebDAV 同步安全（强制 12 位新口令且向下兼容解密、公网强制 HTTPS、32MB 流式上限、Pull 剥离宿主机本地路径/命令与并发互斥锁）；补齐上游环回/私网 SSRF 防护、端口独占绑定与流式增量日志扫描。
+
+---
+
 ## [v2.9.1] - 2026-12-14
 
 ### 🔧 修复 macOS Apple Silicon 安装包「已损坏，无法打开」并完善标准 DMG 体验
