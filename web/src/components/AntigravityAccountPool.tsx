@@ -950,8 +950,10 @@ export const AntigravityAccountPool: React.FC<Props> = ({
       }
       const firstErrRaw = (res.results ?? []).find(r => !r.ok)?.message;
       const firstErr = firstErrRaw ? formatBackendMsg(firstErrRaw) : undefined;
-      const platHint = res.crossPlatform && (res.importedPlatforms?.length ?? 0) > 1
-        ? tp('accountsAgy.import.crossPlatformRestoredHint', res.importedPlatforms!.length)
+      const importedPlats = res.importedPlatforms ?? [];
+      const hasOtherPlatform = importedPlats.some(p => p !== 'antigravity');
+      const platHint = res.crossPlatform && (importedPlats.length > 1 || hasOtherPlatform)
+        ? tp('accountsAgy.import.crossPlatformRestoredHint', importedPlats.length)
         : '';
       onToast(
         firstErr

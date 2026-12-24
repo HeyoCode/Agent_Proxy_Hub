@@ -33,6 +33,10 @@ pub const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_OAUTH_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 /// 对标 cockpit-tools：包含 Antigravity 2.x 所需的全部 scope（含 aicode）
 pub const GOOGLE_OAUTH_SCOPES: &str = "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode";
+/// Gemini CLI 官方 OAuth 标准 Scope（不含 Antigravity 专属 aicode/cclog，避免使用 Gemini CLI Client 授权时被拒）
+pub const GEMINI_CLI_OAUTH_SCOPES: &str = "openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
+/// Gemini CLI 官方公开客户端 ID 前缀（仅用于多候选排序优先命中，绝不含任何 client_secret）
+pub const GEMINI_CLI_OFFICIAL_OAUTH_CLIENT_ID_PREFIX: &str = "681255809395-";
 /// 对标 cockpit-tools：原生 Antigravity OAuth User-Agent
 pub const NATIVE_OAUTH_USER_AGENT: &str = "vscode/1.X.X (Antigravity/4.3.0)";
 
@@ -1278,6 +1282,61 @@ pub fn resolve_oauth_client_candidates(
 static DISCOVERED_OAUTH_CACHE: once_cell::sync::Lazy<std::sync::Mutex<Option<DiscoveredOAuthCandidates>>> =
     once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
 
+struct CachedGeminiInstallScan {
+    custom_exe_key: Option<String>,
+    pairs: Vec<(String, String)>,
+    scanned_at: std::time::Instant,
+}
+
+static GEMINI_CLI_INSTALL_SCAN_CACHE: once_cell::sync::Lazy<
+    std::sync::Mutex<Option<CachedGeminiInstallScan>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+
+/// 读取本地显式 Google OAuth Client JSON（兼容平铺字段与 Google Cloud Console `installed`/`web` 包装格式）
+fn read_google_oauth_client_json(path: &Path) -> Option<(String, String)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let extract = |obj: &Value| -> Option<(String, String)> {
+        let cid = obj
+            .get("client_id")
+            .or_else(|| obj.get("clientId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let csec = obj
+            .get("client_secret")
+            .or_else(|| obj.get("clientSecret"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((cid.to_string(), csec.to_string()))
+    };
+    extract(&val)
+        .or_else(|| val.get("installed").and_then(extract))
+        .or_else(|| val.get("web").and_then(extract))
+}
+
+/// 将匹配指定 `client_id`（例如 JWT `id_token` 解码出的 `aud`）的 OAuth 候选稳定提升至队首
+pub fn prioritize_oauth_candidates_by_client_id(
+    list: &mut Vec<OAuthClientConfig>,
+    preferred_client_id: Option<&str>,
+) {
+    let Some(target) = preferred_client_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let mut matched = Vec::new();
+    let mut rest = Vec::new();
+    for cfg in list.drain(..) {
+        if cfg.client_id == target {
+            matched.push(cfg);
+        } else {
+            rest.push(cfg);
+        }
+    }
+    list.extend(matched);
+    list.extend(rest);
+}
+
 /// 仅扫描已安装 Antigravity 本地文件（流式分块读取，不占大内存），免除普通用户手动填写 Client ID/Secret
 pub fn discover_local_antigravity_oauth_candidates(
     custom_exe_path: Option<&str>,
@@ -1288,39 +1347,20 @@ pub fn discover_local_antigravity_oauth_candidates(
         }
     }
 
-    // 1. 优先检查本地显式 JSON 文件（如 ~/.gemini/oauth_client.json）
+    // 1. 仅检查 Antigravity 专属显式 JSON 文件（~/.gemini/oauth_client.json 归 Gemini CLI 专用，避免跨平台串号与笛卡尔积错配）
     if let Some(home) = dirs::home_dir() {
-        for path in [
-            home.join(".gemini").join("oauth_client.json"),
-            home.join(".agent-proxy-hub").join("agy_oauth_client.json"),
-        ] {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    let cid = val
-                        .get("client_id")
-                        .or_else(|| val.get("clientId"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let csec = val
-                        .get("client_secret")
-                        .or_else(|| val.get("clientSecret"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let (Some(id), Some(sec)) = (cid, csec) {
-                        let res = DiscoveredOAuthCandidates {
-                            client_ids: vec![id.to_string()],
-                            client_secrets: vec![sec.to_string()],
-                            source_label: "本地 oauth_client.json".to_string(),
-                        };
-                        if let Ok(mut g) = DISCOVERED_OAUTH_CACHE.lock() {
-                            *g = Some(res.clone());
-                        }
-                        return Some(res);
-                    }
-                }
+        if let Some((id, sec)) =
+            read_google_oauth_client_json(&home.join(".agent-proxy-hub").join("agy_oauth_client.json"))
+        {
+            let res = DiscoveredOAuthCandidates {
+                client_ids: vec![id],
+                client_secrets: vec![sec],
+                source_label: "本地 agy_oauth_client.json".to_string(),
+            };
+            if let Ok(mut g) = DISCOVERED_OAUTH_CACHE.lock() {
+                *g = Some(res.clone());
             }
+            return Some(res);
         }
     }
 
@@ -1435,6 +1475,571 @@ pub fn discover_local_antigravity_oauth_candidates(
     Some(res)
 }
 
+fn push_unique_path(list: &mut Vec<PathBuf>, p: PathBuf, max_len: usize) {
+    if list.len() >= max_len {
+        return;
+    }
+    if !list.iter().any(|x| x == &p) {
+        list.push(p);
+    }
+}
+
+/// 按规范化真实路径去重追加（解决 Windows `\\?\` 前缀重复与 pnpm 符号链接重复问题）
+fn push_unique_canonical_path(list: &mut Vec<PathBuf>, p: PathBuf, max_len: usize) {
+    if list.len() >= max_len {
+        return;
+    }
+    let norm = fs::canonicalize(&p).unwrap_or(p);
+    if !list.iter().any(|x| x == &norm) {
+        list.push(norm);
+    }
+}
+
+/// 从 shim 文本提取包含 `@google/gemini-cli` 或 `@google/gemini-cli-core` 的所有路径片段（支持 Windows 含空格引号路径与多种基目录变量前缀）
+fn extract_shim_gemini_pkg_dirs(text: &str, parent: &Path) -> Vec<PathBuf> {
+    const MARKERS: &[&str] = &[
+        "node_modules\\@google\\gemini-cli-core",
+        "node_modules/@google/gemini-cli-core",
+        "node_modules\\@google\\gemini-cli",
+        "node_modules/@google/gemini-cli",
+        "@google\\gemini-cli-core",
+        "@google/gemini-cli-core",
+        "@google\\gemini-cli",
+        "@google/gemini-cli",
+    ];
+    let mut found = Vec::new();
+    let lower_text = text.to_ascii_lowercase();
+
+    for marker in MARKERS {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = lower_text[search_from..].find(marker) {
+            let idx = search_from + rel_idx;
+            let end_idx = idx + marker.len();
+            search_from = end_idx;
+
+            // 校验边界字符，避免 `@google/gemini-cli` 误截断 `@google/gemini-cli-core`
+            let at_boundary = text[end_idx..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '/' | '\\' | '"' | '\'') || c.is_whitespace());
+            if !at_boundary {
+                continue;
+            }
+
+            let line_start = text[..idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let before_in_line = &text[line_start..idx];
+            let after_in_line = match text[end_idx..].find(['\r', '\n']) {
+                Some(off) => &text[end_idx..end_idx + off],
+                None => &text[end_idx..],
+            };
+
+            let mut extracted: Option<&str> = None;
+            for q in ['"', '\''] {
+                let quote_count_before = before_in_line.chars().filter(|&c| c == q).count();
+                if quote_count_before % 2 == 1 {
+                    if let Some(rel_q) = before_in_line.rfind(q) {
+                        if after_in_line.contains(q) {
+                            extracted = Some(&text[line_start + rel_q + 1..end_idx]);
+                            break;
+                        }
+                    }
+                }
+            }
+            let raw_segment = extracted.unwrap_or_else(|| {
+                let start = before_in_line
+                    .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                    .map(|i| line_start + i + 1)
+                    .unwrap_or(line_start);
+                &text[start..end_idx]
+            });
+
+            let mut candidate = raw_segment.trim();
+            loop {
+                let low = candidate.to_ascii_lowercase();
+                let stripped = if low.starts_with("%~dp0\\") || low.starts_with("%~dp0/") {
+                    Some(&candidate[6..])
+                } else if low.starts_with("%dp0%\\") || low.starts_with("%dp0%/") {
+                    Some(&candidate[6..])
+                } else if low.starts_with("$basedir/") || low.starts_with("$basedir\\") {
+                    Some(&candidate[9..])
+                } else if low.starts_with("${basedir}/") || low.starts_with("${basedir}\\") {
+                    Some(&candidate[11..])
+                } else if low.starts_with("$psscriptroot/") || low.starts_with("$psscriptroot\\") {
+                    Some(&candidate[14..])
+                } else {
+                    None
+                };
+                match stripped {
+                    Some(rest) => candidate = rest.trim_start_matches(['\\', '/']),
+                    None => break,
+                }
+            }
+
+            if candidate.is_empty() {
+                continue;
+            }
+            let cand_path = Path::new(candidate);
+            let resolved = if cand_path.is_absolute() {
+                cand_path.to_path_buf()
+            } else {
+                parent.join(cand_path)
+            };
+            if resolved.is_dir() {
+                push_unique_path(&mut found, resolved, 24);
+            }
+        }
+    }
+    found
+}
+
+fn collect_gemini_cli_pkg_dirs_from_entry(entry: &Path, pkg_dirs: &mut Vec<PathBuf>, scan_files: &mut Vec<PathBuf>) {
+    if entry.is_dir() {
+        push_unique_path(pkg_dirs, entry.to_path_buf(), 24);
+        push_unique_path(
+            pkg_dirs,
+            entry.join("node_modules").join("@google").join("gemini-cli"),
+            24,
+        );
+        push_unique_path(
+            pkg_dirs,
+            entry.join("node_modules").join("@google").join("gemini-cli-core"),
+            24,
+        );
+        return;
+    }
+
+    if !entry.is_file() {
+        return;
+    }
+
+    let ext = entry
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+        push_unique_canonical_path(scan_files, entry.to_path_buf(), 16);
+    }
+
+    // 1. 解析符号链接（macOS / Linux / pnpm / Homebrew 常见）
+    if let Ok(real) = fs::canonicalize(entry) {
+        let real_ext = real
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(real_ext.as_str(), "js" | "mjs" | "cjs") {
+            push_unique_canonical_path(scan_files, real.clone(), 16);
+        }
+        let mut cur = real.parent();
+        for _ in 0..5 {
+            let Some(dir) = cur else { break };
+            if dir.join("package.json").is_file()
+                || dir.join("bundle").join("gemini.js").is_file()
+                || dir.join("dist").join("src").join("code_assist").join("oauth2.js").is_file()
+            {
+                push_unique_path(pkg_dirs, dir.to_path_buf(), 24);
+            }
+            cur = dir.parent();
+        }
+    }
+
+    // 2. 解析 npm / pnpm / yarn 的轻量 shim（.cmd / .ps1 / 无后缀 shell wrapper）
+    if let Ok(meta) = fs::metadata(entry) {
+        if meta.len() <= 32 * 1024 {
+            if let Ok(text) = fs::read_to_string(entry) {
+                if let Some(parent) = entry.parent() {
+                    let direct_pkg = parent.join("node_modules").join("@google").join("gemini-cli");
+                    if direct_pkg.is_dir() {
+                        push_unique_path(pkg_dirs, direct_pkg, 24);
+                    }
+                    let lib_pkg = parent
+                        .join("..")
+                        .join("lib")
+                        .join("node_modules")
+                        .join("@google")
+                        .join("gemini-cli");
+                    if lib_pkg.is_dir() {
+                        push_unique_path(pkg_dirs, lib_pkg, 24);
+                    }
+                    for resolved in extract_shim_gemini_pkg_dirs(&text, parent) {
+                        push_unique_path(pkg_dirs, resolved, 24);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_gemini_cli_scan_files(
+    custom_exe_path: Option<&str>,
+    custom_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut pkg_dirs: Vec<PathBuf> = Vec::new();
+    let mut scan_files: Vec<PathBuf> = Vec::new();
+
+    if let Some(custom) = custom_exe_path.map(str::trim).filter(|s| !s.is_empty()) {
+        collect_gemini_cli_pkg_dirs_from_entry(Path::new(custom), &mut pkg_dirs, &mut scan_files);
+    }
+
+    let resolved_home = custom_home
+        .map(Path::to_path_buf)
+        .or_else(dirs::home_dir);
+
+    let mut npm_roots: Vec<PathBuf> = Vec::new();
+    if let Some(ref home) = resolved_home {
+        push_unique_path(&mut npm_roots, home.join(".npm-global"), 32);
+        push_unique_path(&mut npm_roots, home.join(".npm-global").join("lib"), 32);
+        push_unique_path(&mut npm_roots, home.join(".bun").join("install").join("global"), 32);
+        push_unique_path(&mut npm_roots, home.join(".local").join("share").join("pnpm").join("global").join("5"), 32);
+        push_unique_path(&mut npm_roots, home.join(".yarn").join("global"), 32);
+        push_unique_path(&mut npm_roots, home.join(".volta").join("tools").join("image").join("packages").join("@google").join("gemini-cli"), 32);
+
+        // 浅层检查 ~/.npm/_npx（支持通过 npx @google/gemini-cli 运行过的缓存，限制最多 32 个子目录）
+        let npx_root = home.join(".npm").join("_npx");
+        if let Ok(rd) = fs::read_dir(&npx_root) {
+            for entry in rd.flatten().take(32) {
+                let p = entry.path();
+                if p.is_dir() {
+                    let cand = p.join("node_modules").join("@google").join("gemini-cli");
+                    if cand.is_dir() {
+                        push_unique_path(&mut pkg_dirs, cand, 24);
+                    }
+                }
+            }
+        }
+    }
+
+    // 仅在未指定隔离 custom_home 时扫描宿主 PATH 及全局包管理器路径（保证单元测试零宿主污染）
+    if custom_home.is_none() {
+        for env_key in [
+            "npm_config_prefix",
+            "NPM_CONFIG_PREFIX",
+            "PNPM_HOME",
+            "BUN_INSTALL",
+            "VOLTA_HOME",
+            "NVM_SYMLINK",
+        ] {
+            if let Ok(val) = std::env::var(env_key) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    let base = PathBuf::from(t);
+                    push_unique_path(&mut npm_roots, base.clone(), 32);
+                    push_unique_path(&mut npm_roots, base.join("lib"), 32);
+                    push_unique_path(&mut npm_roots, base.join("install").join("global"), 32);
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(roaming) = dirs::config_dir() {
+                push_unique_path(&mut npm_roots, roaming.join("npm"), 32);
+            }
+            if let Some(local) = dirs::data_local_dir() {
+                push_unique_path(&mut npm_roots, local.join("pnpm").join("global").join("5"), 32);
+                push_unique_path(&mut npm_roots, local.join("Yarn").join("Data").join("global"), 32);
+            }
+            if let Some(ref home) = resolved_home {
+                push_unique_path(
+                    &mut npm_roots,
+                    home.join("scoop").join("persist").join("nodejs").join("bin"),
+                    32,
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            push_unique_path(&mut npm_roots, PathBuf::from("/opt/homebrew/lib"), 32);
+            push_unique_path(&mut npm_roots, PathBuf::from("/usr/local/lib"), 32);
+            push_unique_path(&mut npm_roots, PathBuf::from("/usr/lib"), 32);
+        }
+
+        if let Some(path_os) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_os) {
+                if dir.as_os_str().is_empty() {
+                    continue;
+                }
+                for bin_name in ["gemini", "gemini.cmd", "gemini.ps1", "gemini.exe"] {
+                    let bin_path = dir.join(bin_name);
+                    if bin_path.is_file() {
+                        collect_gemini_cli_pkg_dirs_from_entry(&bin_path, &mut pkg_dirs, &mut scan_files);
+                    }
+                }
+                let direct_pkg = dir.join("node_modules").join("@google").join("gemini-cli");
+                if direct_pkg.is_dir() {
+                    push_unique_path(&mut pkg_dirs, direct_pkg, 24);
+                }
+                let parent_lib_pkg = dir
+                    .join("..")
+                    .join("lib")
+                    .join("node_modules")
+                    .join("@google")
+                    .join("gemini-cli");
+                if parent_lib_pkg.is_dir() {
+                    push_unique_path(&mut pkg_dirs, parent_lib_pkg, 24);
+                }
+            }
+        }
+    }
+
+    for root in npm_roots {
+        for rel in [
+            PathBuf::from("node_modules").join("@google").join("gemini-cli"),
+            PathBuf::from("node_modules").join("@google").join("gemini-cli-core"),
+            PathBuf::from("@google").join("gemini-cli"),
+        ] {
+            let cand = root.join(rel);
+            if cand.is_dir() {
+                push_unique_path(&mut pkg_dirs, cand, 24);
+            }
+        }
+    }
+
+    // 统一按规范化真实路径去重，既解引用 pnpm 符号链接，也避免 Windows `\\?\` 前缀导致同一文件重复扫描
+    let mut expanded_pkg_dirs: Vec<PathBuf> = Vec::new();
+    for pkg in pkg_dirs {
+        push_unique_canonical_path(&mut expanded_pkg_dirs, pkg, 32);
+    }
+
+    for pkg in expanded_pkg_dirs {
+        let rel_targets = [
+            PathBuf::from("bundle").join("gemini.js"),
+            PathBuf::from("dist").join("src").join("code_assist").join("oauth2.js"),
+            PathBuf::from("node_modules")
+                .join("@google")
+                .join("gemini-cli-core")
+                .join("dist")
+                .join("src")
+                .join("code_assist")
+                .join("oauth2.js"),
+            PathBuf::from("..")
+                .join("gemini-cli-core")
+                .join("dist")
+                .join("src")
+                .join("code_assist")
+                .join("oauth2.js"),
+            PathBuf::from("dist").join("index.js"),
+        ];
+        for rel in rel_targets {
+            let target = pkg.join(rel);
+            if target.is_file() {
+                push_unique_canonical_path(&mut scan_files, target, 16);
+            }
+        }
+    }
+
+    scan_files
+}
+
+/// 扫描本机已安装的 `@google/gemini-cli` 文件提取成对 OAuth 凭据（按规范化自定义路径为键缓存，非空永久缓存、空结果 60s 负缓存）
+fn scan_installed_gemini_cli_oauth_pairs(
+    custom_exe_path: Option<&str>,
+    custom_home: Option<&Path>,
+) -> Vec<(String, String)> {
+    let norm_exe: Option<String> = custom_exe_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let use_cache = custom_home.is_none();
+    if use_cache {
+        if let Ok(guard) = GEMINI_CLI_INSTALL_SCAN_CACHE.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.custom_exe_key == norm_exe
+                    && (!cached.pairs.is_empty()
+                        || cached.scanned_at.elapsed() < Duration::from_secs(60))
+                {
+                    return cached.pairs.clone();
+                }
+            }
+        }
+    }
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for file_path in collect_gemini_cli_scan_files(norm_exe.as_deref(), custom_home) {
+        let (mut ids, mut secs) = scan_file_for_google_oauth_tokens(&file_path);
+        ids.truncate(6);
+        secs.truncate(6);
+        for cid in &ids {
+            for csec in &secs {
+                if !pairs.iter().any(|(id, sec)| id == cid && sec == csec) {
+                    pairs.push((cid.clone(), csec.clone()));
+                }
+            }
+        }
+    }
+
+    if use_cache {
+        if let Ok(mut g) = GEMINI_CLI_INSTALL_SCAN_CACHE.lock() {
+            *g = Some(CachedGeminiInstallScan {
+                custom_exe_key: norm_exe,
+                pairs: pairs.clone(),
+                scanned_at: std::time::Instant::now(),
+            });
+        }
+    }
+    pairs
+}
+
+/// 扫描本机已安装的 `@google/gemini-cli` 或显式 `~/.gemini/oauth_client.json`，提取 Gemini CLI OAuth Client 候选（零硬编码密钥）
+pub fn discover_local_gemini_cli_oauth_candidates(
+    custom_exe_path: Option<&str>,
+    custom_home: Option<&Path>,
+) -> Option<DiscoveredOAuthCandidates> {
+    let resolved_home = custom_home.map(Path::to_path_buf).or_else(dirs::home_dir);
+    let mut client_ids: Vec<String> = Vec::new();
+    let mut client_secrets: Vec<String> = Vec::new();
+    let mut source_label = String::new();
+
+    if let Some(ref home) = resolved_home {
+        for (path, label) in [
+            (
+                home.join(".agent-proxy-hub")
+                    .join("gemini_cli_oauth_client.json"),
+                "本地 gemini_cli_oauth_client.json",
+            ),
+            (
+                home.join(".gemini").join("oauth_client.json"),
+                "本地 ~/.gemini/oauth_client.json",
+            ),
+        ] {
+            if let Some((cid, csec)) = read_google_oauth_client_json(&path) {
+                if !client_ids.contains(&cid) {
+                    client_ids.push(cid);
+                }
+                if !client_secrets.contains(&csec) {
+                    client_secrets.push(csec);
+                }
+                if source_label.is_empty() {
+                    source_label = label.to_string();
+                }
+            }
+        }
+    }
+
+    for (cid, csec) in scan_installed_gemini_cli_oauth_pairs(custom_exe_path, custom_home) {
+        if !client_ids.contains(&cid) {
+            client_ids.push(cid);
+        }
+        if !client_secrets.contains(&csec) {
+            client_secrets.push(csec);
+        }
+        if source_label.is_empty() {
+            source_label = "已自动适配本机 Gemini CLI 客户端".to_string();
+        }
+    }
+
+    if client_ids.is_empty() || client_secrets.is_empty() {
+        return None;
+    }
+
+    // 优先将 Gemini CLI 官方公开前缀客户端排至首位
+    let mut official = Vec::new();
+    let mut others = Vec::new();
+    for id in client_ids {
+        if id.starts_with(GEMINI_CLI_OFFICIAL_OAUTH_CLIENT_ID_PREFIX) {
+            official.push(id);
+        } else {
+            others.push(id);
+        }
+    }
+    official.extend(others);
+    official.truncate(6);
+    client_secrets.truncate(6);
+
+    Some(DiscoveredOAuthCandidates {
+        client_ids: official,
+        client_secrets,
+        source_label: if source_label.is_empty() {
+            "已自动适配本机 Gemini CLI 客户端".to_string()
+        } else {
+            source_label
+        },
+    })
+}
+
+/// 解析 Gemini CLI 专属 OAuth Client 候选列表（环境变量 > 显式配置文件 > 本机已安装 Gemini CLI 扫描），不混入 Antigravity 缓存
+pub fn resolve_gemini_cli_oauth_client_candidates(
+    custom_exe_path: Option<&str>,
+    custom_home: Option<&Path>,
+    preferred_client_id: Option<&str>,
+) -> Result<Vec<OAuthClientConfig>, OAuthError> {
+    let mut pairs: Vec<OAuthClientConfig> = Vec::new();
+    let push_pair = |list: &mut Vec<OAuthClientConfig>, cid: String, csec: String| {
+        if !list
+            .iter()
+            .any(|p| p.client_id == cid && p.client_secret == csec)
+        {
+            list.push(OAuthClientConfig {
+                client_id: cid,
+                client_secret: csec,
+                token_endpoint_override: None,
+                userinfo_endpoint_override: None,
+            });
+        }
+    };
+
+    // 1. 环境变量显式覆写（仅在未指定隔离 custom_home 时读取宿主环境变量）
+    if custom_home.is_none() {
+        let env_id = std::env::var("APH_GEMINI_CLI_OAUTH_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let env_sec = std::env::var("APH_GEMINI_CLI_OAUTH_CLIENT_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let (Some(cid), Some(csec)) = (env_id, env_sec) {
+            push_pair(&mut pairs, cid, csec);
+        }
+    }
+
+    // 2. 显式本地 JSON 配置文件（即时读取，成对精确匹配，不产生交叉笛卡尔积）
+    if let Some(home) = custom_home.map(Path::to_path_buf).or_else(dirs::home_dir) {
+        for path in [
+            home.join(".agent-proxy-hub")
+                .join("gemini_cli_oauth_client.json"),
+            home.join(".gemini").join("oauth_client.json"),
+        ] {
+            if let Some((cid, csec)) = read_google_oauth_client_json(&path) {
+                push_pair(&mut pairs, cid, csec);
+            }
+        }
+    }
+
+    // 3. 本机已安装 Gemini CLI 扫描（复用进程级缓存，同文件精确成对）
+    for (cid, csec) in scan_installed_gemini_cli_oauth_pairs(custom_exe_path, custom_home) {
+        push_pair(&mut pairs, cid, csec);
+    }
+
+    if pairs.is_empty() {
+        return Err(OAuthError::ConfigMissing(
+            "未检测到 Gemini CLI OAuth 客户端凭据：请先安装 @google/gemini-cli（自动识别），或在 ~/.agent-proxy-hub/gemini_cli_oauth_client.json / ~/.gemini/oauth_client.json / 环境变量 APH_GEMINI_CLI_OAUTH_CLIENT_ID & APH_GEMINI_CLI_OAUTH_CLIENT_SECRET 中配置。".to_string(),
+        ));
+    }
+
+    if preferred_client_id.is_some() {
+        prioritize_oauth_candidates_by_client_id(&mut pairs, preferred_client_id);
+    } else {
+        let mut official = Vec::new();
+        let mut rest = Vec::new();
+        for cfg in pairs {
+            if cfg
+                .client_id
+                .starts_with(GEMINI_CLI_OFFICIAL_OAUTH_CLIENT_ID_PREFIX)
+            {
+                official.push(cfg);
+            } else {
+                rest.push(cfg);
+            }
+        }
+        official.extend(rest);
+        pairs = official;
+    }
+
+    Ok(pairs)
+}
+
 fn scan_bytes_for_google_oauth_tokens(slice: &[u8], ids: &mut Vec<String>, secs: &mut Vec<String>) {
     static CID_RE: once_cell::sync::Lazy<regex::bytes::Regex> = once_cell::sync::Lazy::new(|| {
         regex::bytes::Regex::new(r"\d{10,14}-[a-z0-9]{20,40}\.apps\.googleusercontent\.com").unwrap()
@@ -1511,6 +2116,25 @@ pub fn build_google_oauth_authorize_url(
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("response_type", "code")
         .append_pair("scope", GOOGLE_OAUTH_SCOPES)
+        .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent")
+        .append_pair("include_granted_scopes", "true")
+        .append_pair("state", state);
+    Ok(url.to_string())
+}
+
+/// 构造 Gemini CLI 专属 Google OAuth 2.0 授权 URL（使用标准 cloud-platform/userinfo scope，不带 Antigravity 专属 scope）
+pub fn build_gemini_cli_oauth_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+) -> Result<String, String> {
+    let mut url = Url::parse(GOOGLE_OAUTH_AUTH_URL).map_err(|e| e.to_string())?;
+    url.query_pairs_mut()
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("response_type", "code")
+        .append_pair("scope", GEMINI_CLI_OAUTH_SCOPES)
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent")
         .append_pair("include_granted_scopes", "true")
@@ -4225,5 +4849,202 @@ only.email@gmail.com----NoRtPassword----JBSWY3DPEHPK3PXP
         assert_eq!(mg_5h.tone, "critical");
         let mc_5h = mb.iter().find(|b| b.key == "claude:5h").expect("claude:5h");
         assert_eq!(mc_5h.remaining_percent, 88);
+    }
+
+    #[test]
+    fn gemini_cli_oauth_discovery_from_installed_bundle_shim_and_oauth_client_json() {
+        let tmp = tempfile::tempdir().expect("tmp dir");
+        let fake_cid_official =
+            "681255809395-00000000000000000000000000000000.apps.googleusercontent.com";
+        let fake_cid_custom =
+            "999999999999-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.apps.googleusercontent.com";
+        // 构造满足格式的长度占位测试串（非真实凭据）
+        let fake_sec_bundle = format!("{}{}", "GOCSPX-", "TestBundleSecret1234567890AB");
+        let fake_sec_json = format!("{}{}", "GOCSPX-", "TestCustomSecret1234567890CD");
+
+        // 1. 模拟本机 npm 全局安装的 @google/gemini-cli/bundle/gemini.js 与 .cmd shim
+        let npm_root = tmp.path().join(".npm-global");
+        let bundle_dir = npm_root
+            .join("node_modules")
+            .join("@google")
+            .join("gemini-cli")
+            .join("bundle");
+        fs::create_dir_all(&bundle_dir).expect("mkdir bundle");
+        fs::write(
+            bundle_dir.join("gemini.js"),
+            format!(
+                "const OAUTH_CLIENT_ID = '{fake_cid_official}'; const OAUTH_CLIENT_SECRET = '{fake_sec_bundle}';"
+            ),
+        )
+        .expect("write gemini.js");
+        let shim_path = npm_root.join("gemini.cmd");
+        fs::write(
+            &shim_path,
+            "@echo off\r\nnode \"%dp0%\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js\" %*\r\n",
+        )
+        .expect("write shim");
+
+        let from_bundle = resolve_gemini_cli_oauth_client_candidates(
+            Some(shim_path.to_str().unwrap()),
+            Some(tmp.path()),
+            None,
+        )
+        .expect("resolve from simulated gemini-cli bundle");
+        assert_eq!(from_bundle.len(), 1);
+        assert_eq!(from_bundle[0].client_id, fake_cid_official);
+        assert_eq!(from_bundle[0].client_secret, fake_sec_bundle);
+
+        // 2. 模拟 ~/.gemini/oauth_client.json（Google Console installed 包装格式）并验证 aud 优先排序
+        let gemini_dir = tmp.path().join(".gemini");
+        fs::create_dir_all(&gemini_dir).expect("mkdir .gemini");
+        fs::write(
+            gemini_dir.join("oauth_client.json"),
+            json!({
+                "installed": {
+                    "client_id": fake_cid_custom,
+                    "client_secret": fake_sec_json
+                }
+            })
+            .to_string(),
+        )
+        .expect("write oauth_client.json");
+
+        let mut combined = resolve_gemini_cli_oauth_client_candidates(
+            Some(shim_path.to_str().unwrap()),
+            Some(tmp.path()),
+            None,
+        )
+        .expect("resolve combined");
+        assert_eq!(combined.len(), 2);
+        // 未指定 preferred_client_id 时，官方 681255809395- 前缀自动排在首位
+        assert_eq!(combined[0].client_id, fake_cid_official);
+
+        // 指定 preferred_client_id 时，精准匹配的客户端应被稳定提升至首位
+        prioritize_oauth_candidates_by_client_id(&mut combined, Some(fake_cid_custom));
+        assert_eq!(combined[0].client_id, fake_cid_custom);
+        assert_eq!(combined[0].client_secret, fake_sec_json);
+
+        // 3. 验证 Gemini CLI 专属授权 URL 使用标准 scope，不含 Antigravity 专属 scope
+        let auth_url = build_gemini_cli_oauth_authorize_url(
+            fake_cid_official,
+            "http://127.0.0.1:45281/callback",
+            "state-123",
+        )
+        .expect("build gemini auth url");
+        assert!(auth_url.contains(fake_cid_official));
+        assert!(auth_url.contains("cloud-platform"));
+        assert!(!auth_url.contains("aicode"));
+        assert!(!auth_url.contains("cclog"));
+    }
+
+    #[test]
+    fn gemini_cli_shim_with_spaces_pnpm_layout_and_discover_consistency() {
+        let tmp = tempfile::tempdir().expect("tmp dir");
+        let fake_cid = "681255809395-spacepnpmtest000000000000000000.apps.googleusercontent.com";
+        let fake_sec = format!("{}{}", "GOCSPX-", "SpacePnpmTestSecret123456789");
+
+        // 1. 含空格目录 + 模拟 pnpm .pnpm 同级 ../gemini-cli-core/dist/src/code_assist/oauth2.js 结构
+        let spaced_root = tmp.path().join("My Program Files").join("pnpm global");
+        let pnpm_node_modules = spaced_root
+            .join("5")
+            .join(".pnpm")
+            .join("@google+gemini-cli@0.1.0")
+            .join("node_modules")
+            .join("@google");
+        let cli_real_dir = pnpm_node_modules.join("gemini-cli");
+        let core_oauth_dir = pnpm_node_modules
+            .join("gemini-cli-core")
+            .join("dist")
+            .join("src")
+            .join("code_assist");
+        fs::create_dir_all(&cli_real_dir).expect("mkdir cli_real_dir");
+        fs::create_dir_all(&core_oauth_dir).expect("mkdir core_oauth_dir");
+        fs::write(
+            core_oauth_dir.join("oauth2.js"),
+            format!(
+                "export const OAUTH_CLIENT_ID = '{fake_cid}';\nexport const OAUTH_CLIENT_SECRET = '{fake_sec}';\n"
+            ),
+        )
+        .expect("write oauth2.js");
+
+        // 模拟含双引号空格绝对路径、前序已闭合双引号、以及大小写混合 %DP0%/ 前缀的 Windows shim
+        let shim_dir = tmp.path().join("My Shim Bin");
+        fs::create_dir_all(&shim_dir).expect("mkdir shim_dir");
+        let shim_cmd = shim_dir.join("gemini.cmd");
+        let cli_real_str = cli_real_dir.to_string_lossy();
+        fs::write(
+            &shim_cmd,
+            format!(
+                "@echo off\r\nset \"NODE_ENV=production\"\r\n\"%DP0%/node.exe\" \"{cli_real_str}\\dist\\index.js\" %*\r\n"
+            ),
+        )
+        .expect("write spaced shim.cmd");
+
+        let resolved = resolve_gemini_cli_oauth_client_candidates(
+            Some(shim_cmd.to_str().unwrap()),
+            Some(tmp.path()),
+            None,
+        )
+        .expect("resolve from spaced pnpm shim");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].client_id, fake_cid);
+        assert_eq!(resolved[0].client_secret, fake_sec);
+
+        // 2. 验证 discover_local_gemini_cli_oauth_candidates 与 resolve 复用一致结果
+        let discovered = discover_local_gemini_cli_oauth_candidates(
+            Some(shim_cmd.to_str().unwrap()),
+            Some(tmp.path()),
+        )
+        .expect("discover from spaced pnpm shim");
+        assert_eq!(discovered.client_ids, vec![fake_cid.to_string()]);
+        assert_eq!(discovered.client_secrets, vec![fake_sec.clone()]);
+
+        // 3. 验证相对 $PSScriptRoot/ 前缀在含空格目录的 .ps1 shim 中也能解析
+        let ps_shim_dir = spaced_root.join("5");
+        let ps_shim = ps_shim_dir.join("gemini.ps1");
+        fs::write(
+            &ps_shim,
+            "& node \"$PSScriptRoot/.pnpm/@google+gemini-cli@0.1.0/node_modules/@google/gemini-cli/dist/index.js\" $args\n",
+        )
+        .expect("write gemini.ps1");
+        let from_ps1 = resolve_gemini_cli_oauth_client_candidates(
+            Some(ps_shim.to_str().unwrap()),
+            Some(tmp.path()),
+            None,
+        )
+        .expect("resolve from ps1 shim");
+        assert_eq!(from_ps1[0].client_id, fake_cid);
+        assert_eq!(from_ps1[0].client_secret, fake_sec);
+
+        // 4. 校验物理脚本路径去重（防止 Windows `\\?\` 前缀导致同一文件被扫描两遍）
+        let scan_files = collect_gemini_cli_scan_files(
+            Some(shim_cmd.to_str().unwrap()),
+            Some(tmp.path()),
+        );
+        assert_eq!(
+            scan_files.len(),
+            1,
+            "同一 oauth2.js 不应因 canonicalize 前缀差异重复入列: {scan_files:?}"
+        );
+
+        // 5. 校验 shim 指向 `@google/gemini-cli-core` 时不会被 `@google/gemini-cli` 前缀截断
+        let core_only_root = tmp.path().join("Core Only Shim");
+        fs::create_dir_all(&core_only_root).expect("mkdir core_only_root");
+        let core_shim = core_only_root.join("gemini-core.cmd");
+        let core_pkg_dir = pnpm_node_modules.join("gemini-cli-core");
+        fs::write(
+            &core_shim,
+            format!(
+                "@echo off\r\nnode \"{}\\dist\\src\\code_assist\\oauth2.js\" %*\r\n",
+                core_pkg_dir.to_string_lossy()
+            ),
+        )
+        .expect("write core_shim");
+        let extracted_core = extract_shim_gemini_pkg_dirs(
+            &fs::read_to_string(&core_shim).unwrap(),
+            &core_only_root,
+        );
+        assert_eq!(extracted_core.len(), 1);
+        assert_eq!(extracted_core[0], core_pkg_dir);
     }
 }

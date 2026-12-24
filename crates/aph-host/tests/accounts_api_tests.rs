@@ -3243,3 +3243,829 @@ async fn antigravity_switch_auto_failover_from_offline_seat_node_and_blocks_dead
     mock_handle.abort();
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn external_credentials_export_bundle_preview_cross_platform_import_and_security_gates() {
+    fn b64url_nopad(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+        let mut i = 0;
+        while i + 3 <= input.len() {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(TABLE[(n & 63) as usize] as char);
+            i += 3;
+        }
+        let rem = input.len() - i;
+        if rem == 1 {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        } else if rem == 2 {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        out
+    }
+
+    fn make_jwt(payload: Value) -> String {
+        let h = b64url_nopad(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let p = b64url_nopad(payload.to_string().as_bytes());
+        format!("{h}.{p}.sig")
+    }
+
+    let tmp_hub = tempfile::tempdir().expect("hub dir");
+    let tmp_home = tempfile::tempdir().expect("home dir");
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: None,
+        override_bind_port: Some(0),
+        ..HubHostOptions::default()
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+    let client = authed_client(srv.api_token());
+
+    let codex_at = make_jwt(json!({
+        "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+        "exp": 1_786_459_299i64,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "39c8cf89-a45a-40f8-a0a1-10ff459d4917",
+            "chatgpt_plan_type": "k12"
+        },
+        "https://api.openai.com/profile": {
+            "email": "ext.codex+k12@outlook.com",
+            "name": "Ext User"
+        }
+    }));
+    let codex_id = make_jwt(json!({
+        "email": "ext.codex+k12@outlook.com",
+        "name": "Ext User",
+        "exp": 1_785_598_899i64,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "39c8cf89-a45a-40f8-a0a1-10ff459d4917",
+            "chatgpt_plan_type": "k12"
+        }
+    }));
+
+    let external_bundle = json!({
+        "exported_at": "2026-08-01T14:55:53Z",
+        "proxies": [],
+        "accounts": [
+            {
+                "name": "ext.codex+k12@outlook.com",
+                "platform": "openai",
+                "type": "oauth",
+                "credentials": {
+                    "access_token": codex_at,
+                    "chatgpt_account_id": "39c8cf89-a45a-40f8-a0a1-10ff459d4917",
+                    "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+                    "email": "ext.codex+k12@outlook.com",
+                    "expires_at": 1_786_459_299i64,
+                    "id_token": codex_id,
+                    "plan_type": "k12",
+                    "refresh_token": "rt.1.ext_bundle_codex_token"
+                },
+                "extra": {
+                    "email": "ext.codex+k12@outlook.com",
+                    "workspace_id": "39c8cf89-a45a-40f8-a0a1-10ff459d4917"
+                },
+                "concurrency": 10,
+                "priority": 1
+            },
+            {
+                "name": "Claude 企业中转",
+                "platform": "anthropic",
+                "type": "apikey",
+                "credentials": {
+                    "api_key": "sk-ant-api03-ext-bundle-key",
+                    "base_url": "https://relay.claude.example/v1"
+                }
+            },
+            {
+                "name": "unsupported@example.com",
+                "platform": "unknown-gateway",
+                "type": "oauth",
+                "credentials": {
+                    "refresh_token": "rt_unsupported_platform"
+                }
+            }
+        ]
+    })
+    .to_string();
+
+    // 1. 从 Antigravity 页签预览混合多平台外部导出包，应自动识别为跨平台包并带回 hasAccessToken
+    let prev: Value = client
+        .post(format!("{base}/api/accounts/antigravity/import-preview"))
+        .json(&json!({ "rawText": external_bundle }))
+        .send()
+        .await
+        .expect("preview external bundle")
+        .json()
+        .await
+        .expect("preview json");
+    assert_eq!(prev["isBundle"], true);
+    assert_eq!(prev["encryptedBackup"], false);
+    assert_eq!(prev["total"], 3);
+    assert_eq!(prev["validCount"], 2);
+    let plats: Vec<&str> = prev["platforms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(plats, vec!["codex", "claude"]);
+    assert_eq!(prev["items"][0]["platformName"], "Codex / ChatGPT");
+    assert_eq!(prev["items"][0]["hasRefreshToken"], true);
+    assert_eq!(prev["items"][0]["hasAccessToken"], true);
+    assert_eq!(prev["items"][1]["platformName"], "Claude Code");
+    assert_eq!(prev["items"][1]["hasApiKey"], true);
+    assert_eq!(prev["items"][2]["valid"], false);
+    assert_eq!(prev["items"][2]["platformName"], "unknown-gateway");
+
+    // 2. 经 Antigravity 入口执行跨平台分发（skipVerify: true）
+    let imported: Value = client
+        .post(format!("{base}/api/accounts/antigravity/import-rt"))
+        .json(&json!({
+            "rawText": external_bundle,
+            "skipVerify": true
+        }))
+        .send()
+        .await
+        .expect("import external bundle")
+        .json()
+        .await
+        .expect("import json");
+    assert_eq!(imported["importedCount"], 2);
+    assert_eq!(imported["failedCount"], 1);
+    assert_eq!(imported["crossPlatform"], true);
+    let touched: Vec<&str> = imported["importedPlatforms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(touched, vec!["codex", "claude"]);
+
+    {
+        let doc = srv.coordinator.doc.lock().unwrap();
+        let codex_acct = doc
+            .accounts
+            .iter()
+            .find(|a| a.platform == "codex" && a.email == "ext.codex+k12@outlook.com")
+            .expect("codex account distributed");
+        assert_eq!(codex_acct.auth_mode, "oauth");
+        assert_eq!(codex_acct.status, "unverified");
+        assert_eq!(codex_acct.label, None);
+        assert_eq!(codex_acct.plan_tier.as_deref(), Some("K12"));
+        assert_eq!(codex_acct.expiry_timestamp, 1_786_459_299);
+        assert!(codex_acct.last_refreshed_at.is_none());
+        assert_eq!(
+            codex_acct.provider_meta.get("chatgpt_account_id").map(String::as_str),
+            Some("39c8cf89-a45a-40f8-a0a1-10ff459d4917")
+        );
+
+        let claude_acct = doc
+            .accounts
+            .iter()
+            .find(|a| a.platform == "claude" && a.label.as_deref() == Some("Claude 企业中转"))
+            .expect("claude apikey distributed");
+        assert_eq!(claude_acct.auth_mode, "api_key");
+        assert_eq!(claude_acct.status, "valid");
+        assert_eq!(
+            claude_acct.api_key_secret().as_deref(),
+            Some("sk-ant-api03-ext-bundle-key")
+        );
+        assert_eq!(
+            claude_acct.provider_meta.get("api_base_url").map(String::as_str),
+            Some("https://relay.claude.example/v1")
+        );
+    }
+
+    // 3. 安全门禁：外部导出包携带非法 base_url（非 http/https）必须被拦截
+    let bad_url_bundle = json!({
+        "exported_at": "2026-08-01T14:55:53Z",
+        "accounts": [
+            {
+                "name": "Evil Relay",
+                "platform": "openai",
+                "type": "apikey",
+                "credentials": {
+                    "api_key": "sk-evil-test-1234",
+                    "base_url": "ftp://evil.example/v1"
+                }
+            }
+        ]
+    })
+    .to_string();
+    let bad_url_resp: Value = client
+        .post(format!("{base}/api/accounts/codex/import"))
+        .json(&json!({ "rawText": bad_url_bundle, "skipVerify": true }))
+        .send()
+        .await
+        .expect("bad url import")
+        .json()
+        .await
+        .expect("bad url json");
+    assert_eq!(bad_url_resp["importedCount"], 0);
+    assert_eq!(bad_url_resp["failedCount"], 1);
+    assert!(bad_url_resp["results"][0]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("http://"));
+
+    // 4. 严格验活门禁：外部 OAuth 包在 skipVerify=false 且无可用出口节点时绝不能静默假阳性入库
+    let strict_oauth_bundle = json!({
+        "exported_at": "2026-08-01T14:55:53Z",
+        "accounts": [
+            {
+                "name": "strict.verify@outlook.com",
+                "platform": "openai",
+                "type": "oauth",
+                "credentials": {
+                    "access_token": codex_at,
+                    "refresh_token": "rt.1.strict_verify_token",
+                    "email": "strict.verify@outlook.com",
+                    "expires_at": 1_786_459_299i64
+                }
+            }
+        ]
+    })
+    .to_string();
+    let strict_resp: Value = client
+        .post(format!("{base}/api/accounts/codex/import"))
+        .json(&json!({ "rawText": strict_oauth_bundle, "skipVerify": false }))
+        .send()
+        .await
+        .expect("strict verify import")
+        .json()
+        .await
+        .expect("strict verify json");
+    assert_eq!(strict_resp["importedCount"], 0);
+    assert_eq!(strict_resp["failedCount"], 1);
+    assert_eq!(strict_resp["results"][0]["ok"], false);
+
+    // 5. 标准 ~/.codex/auth.json 预览回归：不走跨平台包分支，正确带出 hasRefreshToken & hasAccessToken
+    let auth_json_raw = json!({
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": Value::Null,
+        "tokens": {
+            "id_token": codex_id,
+            "access_token": codex_at,
+            "refresh_token": "rt_auth_json_preview_01",
+            "account_id": "39c8cf89-a45a-40f8-a0a1-10ff459d4917"
+        },
+        "last_refresh": "2026-03-15T18:01:39Z"
+    })
+    .to_string();
+    let auth_prev: Value = client
+        .post(format!("{base}/api/accounts/codex/import-preview"))
+        .json(&json!({ "rawText": auth_json_raw }))
+        .send()
+        .await
+        .expect("auth json preview")
+        .json()
+        .await
+        .expect("auth json preview body");
+    assert!(auth_prev.get("isBundle").is_none());
+    assert_eq!(auth_prev["validCount"], 1);
+    assert_eq!(auth_prev["items"][0]["email"], "ext.codex+k12@outlook.com");
+    assert_eq!(auth_prev["items"][0]["hasRefreshToken"], true);
+    assert_eq!(auth_prev["items"][0]["hasAccessToken"], true);
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn claude_primary_api_key_import_and_gemini_cli_isolated_oauth_refresh() {
+    use axum::http::StatusCode;
+    use std::sync::{Arc, Mutex};
+
+    fn b64url_nopad(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+        let mut i = 0;
+        while i + 3 <= input.len() {
+            let n =
+                ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(TABLE[(n & 63) as usize] as char);
+            i += 3;
+        }
+        let rem = input.len() - i;
+        if rem == 1 {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        } else if rem == 2 {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        out
+    }
+
+    let agy_cid = "1071006060591-agytestclientid0000000000000000.apps.googleusercontent.com";
+    let agy_sec = format!("{}{}", "GOCSPX-", "AgyMockClientSecret123456789");
+    let gemini_cid = "681255809395-geminitestclientid000000000000.apps.googleusercontent.com";
+    let gemini_sec = format!("{}{}", "GOCSPX-", "GeminiMockClientSecret123456");
+
+    let seen_client_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_srv = seen_client_ids.clone();
+    let expected_cid = gemini_cid.to_string();
+    let expected_sec = gemini_sec.clone();
+
+    let h = b64url_nopad(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let p = b64url_nopad(
+        json!({
+            "iss": "https://accounts.google.com",
+            "aud": gemini_cid,
+            "azp": gemini_cid,
+            "email": "gemini.oauth.user@gmail.com",
+            "exp": 1_774_463_011i64
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let gemini_id_jwt = format!("{h}.{p}.sig");
+    let id_jwt_for_srv = gemini_id_jwt.clone();
+
+    let app = Router::new()
+        .route(
+            "/token",
+            post(move |body: String| {
+                let seen = seen_for_srv.clone();
+                let exp_cid = expected_cid.clone();
+                let exp_sec = expected_sec.clone();
+                let resp_id_jwt = id_jwt_for_srv.clone();
+                async move {
+                    let mut cid = String::new();
+                    let mut csec = String::new();
+                    for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+                        if k == "client_id" {
+                            cid = v.into_owned();
+                        } else if k == "client_secret" {
+                            csec = v.into_owned();
+                        }
+                    }
+                    seen.lock().unwrap().push(cid.clone());
+                    if cid == exp_cid && csec == exp_sec {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "access_token": "ya29.gemini-fresh-token",
+                                "refresh_token": "1//03e2e-gemini-rotated-rt",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "id_token": resp_id_jwt
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "error": "unauthorized_client",
+                                "error_description": "Unauthorized"
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/userinfo",
+            get(|| async {
+                Json(json!({
+                    "email": "gemini.oauth.user@gmail.com",
+                    "name": "Gemini CLI Tester"
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let mock_base = format!("http://127.0.0.1:{}", addr.port());
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_hub = tempfile::tempdir().expect("hub dir");
+    let tmp_home = tempfile::tempdir().expect("home dir");
+    // 在隔离 HOME 下放置 Gemini CLI 的 ~/.gemini/oauth_client.json
+    std::fs::create_dir_all(tmp_home.path().join(".gemini")).expect("mkdir .gemini");
+    std::fs::write(
+        tmp_home.path().join(".gemini").join("oauth_client.json"),
+        json!({
+            "client_id": gemini_cid,
+            "client_secret": gemini_sec
+        })
+        .to_string(),
+    )
+    .expect("write gemini oauth_client.json");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+        ..HubHostOptions::default()
+    })
+    .await
+    .expect("start hub");
+
+    {
+        let mut d = srv.coordinator.doc.lock().unwrap();
+        d.preferences.agy_oauth_client_id = Some(agy_cid.to_string());
+        d.preferences.agy_oauth_client_secret = Some(agy_sec.clone());
+        let _ = srv.coordinator.store.save(&d);
+    }
+    {
+        let mut ep = srv.coordinator.oauth_endpoint_override.lock().unwrap();
+        *ep = Some((format!("{mock_base}/token"), format!("{mock_base}/userinfo")));
+    }
+
+    let base = srv.base_url();
+    let client = authed_client(srv.api_token());
+
+    // 1. Claude primaryApiKey JSON 预览 -> 导入 -> 写入 ~/.claude/settings.json
+    let claude_json = json!({
+        "primaryApiKey": "sk-ant-api03-E2E-TEST-PRIMARY-KEY-B5ukfgAA",
+        "customApiKeyResponses": {
+            "approved": ["PRIMARY-KEY-B5ukfgAA"]
+        }
+    })
+    .to_string();
+    let claude_prev: Value = client
+        .post(format!("{base}/api/accounts/claude/import-preview"))
+        .json(&json!({ "rawText": claude_json }))
+        .send()
+        .await
+        .expect("claude preview")
+        .json()
+        .await
+        .expect("claude preview json");
+    assert_eq!(claude_prev["validCount"], 1);
+    assert_eq!(claude_prev["items"][0]["hasApiKey"], true);
+    assert_eq!(claude_prev["items"][0]["authMode"], "api_key");
+
+    let claude_imp: Value = client
+        .post(format!("{base}/api/accounts/claude/import"))
+        .json(&json!({ "rawText": claude_json, "skipVerify": true }))
+        .send()
+        .await
+        .expect("claude import")
+        .json()
+        .await
+        .expect("claude import json");
+    assert_eq!(claude_imp["importedCount"], 1);
+    assert_eq!(claude_imp["failedCount"], 0);
+
+    let claude_id = {
+        let d = srv.coordinator.doc.lock().unwrap();
+        let acct = d
+            .accounts
+            .iter()
+            .find(|a| a.platform == "claude")
+            .expect("claude acct saved");
+        assert_eq!(
+            acct.api_key_secret().as_deref(),
+            Some("sk-ant-api03-E2E-TEST-PRIMARY-KEY-B5ukfgAA")
+        );
+        acct.id.clone()
+    };
+    let claude_sw: Value = client
+        .post(format!("{base}/api/accounts/claude/{claude_id}/switch"))
+        .json(&json!({ "syncSeatNode": false, "launchTerminal": false }))
+        .send()
+        .await
+        .expect("claude switch")
+        .json()
+        .await
+        .expect("claude switch json");
+    assert_eq!(claude_sw["ok"], true);
+    let settings_txt =
+        std::fs::read_to_string(tmp_home.path().join(".claude").join("settings.json"))
+            .expect("read claude settings.json");
+    assert!(settings_txt.contains("ANTHROPIC_API_KEY"));
+    assert!(settings_txt.contains("sk-ant-api03-E2E-TEST-PRIMARY-KEY-B5ukfgAA"));
+
+    // 2. Gemini CLI oauth_creds.json 导入并启用实时刷新（skipVerify: false）
+    let gemini_creds = json!({
+        "access_token": "ya29.expired-old-token",
+        "scope": "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.profile",
+        "token_type": "Bearer",
+        "id_token": gemini_id_jwt,
+        "expiry_date": 1_774_463_010_082i64,
+        "refresh_token": "1//03e2e-gemini-refresh-token"
+    })
+    .to_string();
+    let gm_imp: Value = client
+        .post(format!("{base}/api/accounts/gemini-cli/import"))
+        .json(&json!({ "rawText": gemini_creds, "skipVerify": false }))
+        .send()
+        .await
+        .expect("gemini import")
+        .json()
+        .await
+        .expect("gemini import json");
+    assert_eq!(gm_imp["importedCount"], 1);
+    assert_eq!(gm_imp["failedCount"], 0);
+
+    // 验证第一次刷新即直接按 aud 命中 Gemini CLI 客户端，且绝未污染 Antigravity preferences
+    {
+        let calls = seen_client_ids.lock().unwrap();
+        assert_eq!(calls.first().map(String::as_str), Some(gemini_cid));
+    }
+    {
+        let d = srv.coordinator.doc.lock().unwrap();
+        assert_eq!(d.preferences.agy_oauth_client_id.as_deref(), Some(agy_cid));
+        assert_eq!(
+            d.preferences.agy_oauth_client_secret.as_deref(),
+            Some(agy_sec.as_str())
+        );
+        let gm_acct = d
+            .accounts
+            .iter()
+            .find(|a| a.platform == "gemini-cli" && a.email == "gemini.oauth.user@gmail.com")
+            .expect("gemini acct saved");
+        assert_eq!(gm_acct.access_token.as_deref(), Some("ya29.gemini-fresh-token"));
+        assert_eq!(
+            gm_acct.refresh_token.as_deref(),
+            Some("1//03e2e-gemini-rotated-rt")
+        );
+        assert_eq!(gm_acct.status, "valid");
+    }
+
+    // 3. 验证 Gemini CLI OAuth 浏览器授权链接使用 Gemini CLI Client ID 与标准 Scope
+    let gm_oauth: Value = client
+        .post(format!("{base}/api/accounts/gemini-cli/oauth/start"))
+        .json(&json!({ "openBrowser": false }))
+        .send()
+        .await
+        .expect("gemini oauth start")
+        .json()
+        .await
+        .expect("gemini oauth start json");
+    let auth_url = gm_oauth["authUrl"].as_str().unwrap_or("");
+    assert!(auth_url.contains(gemini_cid));
+    assert!(auth_url.contains("cloud-platform"));
+    assert!(!auth_url.contains("aicode"));
+
+    mock_handle.abort();
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn gemini_cli_aud_mismatch_prevents_false_revoke_and_external_non_rt_no_false_valid() {
+    use aph_core::{ProxyNode, ProxyProtocol};
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn b64url_nopad(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+        let mut i = 0;
+        while i + 3 <= input.len() {
+            let n =
+                ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+            out.push(TABLE[(n & 63) as usize] as char);
+            i += 3;
+        }
+        let rem = input.len() - i;
+        if rem == 1 {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        } else if rem == 2 {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        out
+    }
+
+    let agy_cid = "1071006060591-onlyagyclient000000000000000000.apps.googleusercontent.com";
+    let agy_sec = format!("{}{}", "GOCSPX-", "OnlyAgyClientSecret123456789");
+    let gemini_aud = "681255809395-missinggeminicli00000000000000.apps.googleusercontent.com";
+
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = token_calls.clone();
+    let app = Router::new().route(
+        "/token",
+        post(move || {
+            let c = calls_srv.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_grant",
+                        "error_description": "Token issued to a different client"
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let mock_base = format!("http://127.0.0.1:{}", addr.port());
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_hub = tempfile::tempdir().expect("hub dir");
+    let tmp_home = tempfile::tempdir().expect("home dir");
+    // 故意不在 tmp_home 放 ~/.gemini/oauth_client.json，仅在 preferences 中配置 Antigravity 客户端
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: Some(0),
+        override_bind_port: Some(0),
+        ..HubHostOptions::default()
+    })
+    .await
+    .expect("start hub");
+
+    let dead_node_id = "n_dead_copilot_audit".to_string();
+    {
+        let mut d = srv.coordinator.doc.lock().unwrap();
+        d.preferences.agy_oauth_client_id = Some(agy_cid.to_string());
+        d.preferences.agy_oauth_client_secret = Some(agy_sec);
+        d.nodes.push(ProxyNode {
+            id: dead_node_id.clone(),
+            name: "测试离线节点".to_string(),
+            group: "测试".to_string(),
+            protocol: ProxyProtocol::SOCKS5,
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            enabled: true,
+            status: "online".to_string(),
+            ..ProxyNode::default()
+        });
+        if let Some(seat) = d.seats.iter_mut().find(|s| s.id == "vscode-copilot") {
+            seat.bound_node_id = Some(dead_node_id.clone());
+        }
+        let _ = srv.coordinator.store.save(&d);
+    }
+    {
+        let mut ep = srv.coordinator.oauth_endpoint_override.lock().unwrap();
+        *ep = Some((format!("{mock_base}/token"), format!("{mock_base}/userinfo")));
+    }
+
+    let base = srv.base_url();
+    let client = authed_client(srv.api_token());
+
+    let h = b64url_nopad(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let p = b64url_nopad(
+        json!({
+            "iss": "https://accounts.google.com",
+            "aud": gemini_aud,
+            "email": "native.gemini@gmail.com",
+            "exp": 1_774_463_011i64
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let gemini_creds = json!({
+        "access_token": "ya29.expired",
+        "token_type": "Bearer",
+        "id_token": format!("{h}.{p}.sig"),
+        "expiry_date": 1_774_463_010_082i64,
+        "refresh_token": "1//03native-gemini-rt"
+    })
+    .to_string();
+
+    // 1. 先 skipVerify=true 导入原生 Gemini CLI 账号，再调用单账号检活 -> 应直接 428 拦截，绝不盲刷也不误标 revoked
+    let imp_skip: Value = client
+        .post(format!("{base}/api/accounts/gemini-cli/import"))
+        .json(&json!({ "rawText": gemini_creds, "skipVerify": true }))
+        .send()
+        .await
+        .expect("import skip")
+        .json()
+        .await
+        .expect("import skip json");
+    assert_eq!(imp_skip["importedCount"], 1);
+    let gm_id = {
+        let d = srv.coordinator.doc.lock().unwrap();
+        d.accounts
+            .iter()
+            .find(|a| a.platform == "gemini-cli" && a.email == "native.gemini@gmail.com")
+            .expect("gm acct")
+            .id
+            .clone()
+    };
+
+    let refresh_resp = client
+        .post(format!("{base}/api/accounts/gemini-cli/{gm_id}/refresh"))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("refresh gm");
+    assert_eq!(refresh_resp.status().as_u16(), 428);
+    let refresh_body: Value = refresh_resp.json().await.expect("refresh body");
+    let msg = refresh_body["message"].as_str().unwrap_or("");
+    assert!(msg.contains(gemini_aud));
+    assert!(msg.contains("gemini-cli"));
+    assert_eq!(token_calls.load(Ordering::SeqCst), 0);
+    {
+        let d = srv.coordinator.doc.lock().unwrap();
+        let acct = d.accounts.iter().find(|a| a.id == gm_id).unwrap();
+        assert_ne!(acct.status, "revoked");
+        assert_eq!(acct.status, "unverified");
+    }
+
+    // 2. 外部导出包包含非 RT 刷新平台（Copilot：oauth_token 会同时填充 rt 与 at），当配额校验失败时绝不能假阳性标为 valid
+    let external_copilot_bundle = json!({
+        "exported_at": "2026-08-01T14:55:53Z",
+        "accounts": [
+            {
+                "name": "copilot-audit-user",
+                "platform": "copilot",
+                "type": "oauth",
+                "credentials": {
+                    "oauth_token": "ghu_dead_copilot_token_audit_001",
+                    "user": "copilot-audit-user"
+                }
+            }
+        ]
+    })
+    .to_string();
+    let ext_imp: Value = client
+        .post(format!("{base}/api/accounts/copilot/import"))
+        .json(&json!({
+            "rawText": external_copilot_bundle,
+            "skipVerify": false,
+            "boundNodeId": dead_node_id
+        }))
+        .send()
+        .await
+        .expect("import external copilot")
+        .json()
+        .await
+        .expect("import external copilot json");
+    assert_eq!(ext_imp["importedCount"], 1);
+    {
+        let d = srv.coordinator.doc.lock().unwrap();
+        let cp = d
+            .accounts
+            .iter()
+            .find(|a| a.platform == "copilot")
+            .expect("copilot saved");
+        assert_eq!(cp.status, "unverified");
+        assert!(cp.last_refreshed_at.is_none());
+    }
+
+    // 3. 补上 Gemini CLI 客户端配置后，刷新真吊销（invalid_grant）的原生账号：仅应向匹配 aud 的客户端发 1 次请求，绝不跨客户端拿 Antigravity 重试
+    let gemini_sec_for_revoke = format!("{}{}", "GOCSPX-", "GeminiRevokeSecret1234567890");
+    std::fs::create_dir_all(tmp_home.path().join(".gemini")).expect("mkdir .gemini");
+    std::fs::write(
+        tmp_home.path().join(".gemini").join("oauth_client.json"),
+        json!({
+            "client_id": gemini_aud,
+            "client_secret": gemini_sec_for_revoke
+        })
+        .to_string(),
+    )
+    .expect("write gemini oauth_client.json");
+
+    let revoked_resp = client
+        .post(format!("{base}/api/accounts/gemini-cli/{gm_id}/refresh"))
+        .json(&json!({}))
+        .send()
+        .await
+        .expect("refresh revoked gm");
+    assert_eq!(revoked_resp.status().as_u16(), 401);
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        1,
+        "已匹配 aud 时绝不应在吊销后继续拿 Antigravity Client 发第二次跨客户端请求"
+    );
+    {
+        let d = srv.coordinator.doc.lock().unwrap();
+        let acct = d.accounts.iter().find(|a| a.id == gm_id).unwrap();
+        assert_eq!(acct.status, "revoked");
+    }
+
+    mock_handle.abort();
+    srv.shutdown();
+}

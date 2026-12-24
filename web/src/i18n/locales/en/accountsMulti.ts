@@ -26,12 +26,12 @@ export const accountsMultiEn: DeepSchema<typeof accountsMultiZhCN> = {
     },
     codex: {
       oauthBtnLabel: '⊕ OAuth PKCE (:1455)',
-      importHint: 'Supports ~/.codex/auth.json, cockpit-tools JSON, plain OpenAI API Key (sk-...), or email----password----2fa----rt',
+      importHint: 'Supports ~/.codex/auth.json, accounts[].credentials export JSON, cockpit-tools JSON, plain OpenAI API Key (sk-...), or email----password----2fa----rt',
       quotaHeadPrefix: 'Official wham/usage Live Quota',
     },
     claude: {
       oauthBtnLabel: '⊕ OAuth PKCE Login',
-      importHint: 'Supports ~/.claude/.credentials.json, sk-ant-... API Key, BaseURL|sk-ant-..., or delimited lines with password/2FA',
+      importHint: 'Supports ~/.claude/.credentials.json, ~/.claude/settings.json, ~/.claude.json (primaryApiKey), sk-ant-... API Key, BaseURL|sk-ant-..., or delimited lines with password/2FA',
       quotaHeadPrefix: 'Official /api/oauth/usage Live Quota',
     },
     geminiCli: {

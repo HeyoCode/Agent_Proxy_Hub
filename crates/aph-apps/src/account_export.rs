@@ -1151,6 +1151,148 @@ pub fn parse_aph_accounts_bundle(
     Some(out)
 }
 
+/// 解析外部多平台导出包（例如 Sub2API 风格的 `{ "exported_at": ..., "accounts": [{ "platform": "openai", "credentials": { ... }, "extra": { ... } }] }`）。
+/// 严格要求：非 `aph-accounts-bundle-v1`、顶层存在非空 `accounts` 数组，且数组内至少有一条对象包含对象型 `credentials` 字段，避免误伤旧版单平台 JSON。
+pub fn parse_external_accounts_bundle(
+    raw: &str,
+    fallback_platform: &str,
+) -> Option<Vec<CrossPlatformBundleItem>> {
+    let trimmed = raw.trim().trim_start_matches('\u{FEFF}').trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    if val.get("format").and_then(Value::as_str) == Some(ACCOUNT_EXPORT_JSON_FORMAT) {
+        return None;
+    }
+    let arr = val.get("accounts").and_then(Value::as_array)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let has_credentials_obj = arr
+        .iter()
+        .any(|item| item.get("credentials").is_some_and(Value::is_object));
+    if !has_credentials_obj {
+        return None;
+    }
+
+    let fallback_norm = normalize_platform_id(fallback_platform).unwrap_or("antigravity");
+    let mut out = Vec::with_capacity(arr.len());
+
+    for (idx, item) in arr.iter().enumerate() {
+        let line_number = idx + 1;
+        let Some(obj) = item.as_object() else {
+            out.push(CrossPlatformBundleItem {
+                line_number,
+                platform: fallback_norm.to_string(),
+                email: None,
+                display_name: None,
+                label: None,
+                auth_mode: "oauth".to_string(),
+                source: None,
+                plan_tier: None,
+                refresh_token: None,
+                access_token: None,
+                id_token: None,
+                expiry_timestamp: 0,
+                api_key: None,
+                api_base_url: None,
+                account_password: None,
+                recovery_email: None,
+                totp_secret: None,
+                provider_meta: BTreeMap::new(),
+                extra_secrets: BTreeMap::new(),
+                quota: None,
+                valid: false,
+                error: Some("账号条目不是合法 JSON 对象".to_string()),
+            });
+            continue;
+        };
+
+        let raw_plat = obj
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resolved_plat = match raw_plat {
+            Some(rp) => match normalize_platform_id(rp) {
+                Some(norm) => norm,
+                None => {
+                    let hint_email = obj
+                        .get("credentials")
+                        .and_then(|c| c.get("email"))
+                        .or_else(|| obj.get("extra").and_then(|e| e.get("email")))
+                        .or_else(|| obj.get("email"))
+                        .or_else(|| obj.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    out.push(CrossPlatformBundleItem {
+                        line_number,
+                        platform: rp.to_string(),
+                        email: hint_email,
+                        display_name: None,
+                        label: None,
+                        auth_mode: "oauth".to_string(),
+                        source: None,
+                        plan_tier: None,
+                        refresh_token: None,
+                        access_token: None,
+                        id_token: None,
+                        expiry_timestamp: 0,
+                        api_key: None,
+                        api_base_url: None,
+                        account_password: None,
+                        recovery_email: None,
+                        totp_secret: None,
+                        provider_meta: BTreeMap::new(),
+                        extra_secrets: BTreeMap::new(),
+                        quota: None,
+                        valid: false,
+                        error: Some(format!("不支持的目标平台标识: {rp}")),
+                    });
+                    continue;
+                }
+            },
+            None => fallback_norm,
+        };
+
+        let parsed = crate::multi_accounts::parse_platform_json_item_inner(
+            resolved_plat,
+            line_number,
+            item,
+            false,
+        );
+        out.push(CrossPlatformBundleItem {
+            line_number: parsed.line_number,
+            platform: resolved_plat.to_string(),
+            email: parsed.email,
+            display_name: parsed.display_name,
+            label: parsed.label,
+            auth_mode: parsed.auth_mode,
+            source: None,
+            plan_tier: parsed.plan_tier,
+            refresh_token: parsed.refresh_token,
+            access_token: parsed.access_token,
+            id_token: parsed.id_token,
+            expiry_timestamp: parsed.expiry_timestamp,
+            api_key: parsed.api_key,
+            api_base_url: parsed.api_base_url,
+            account_password: parsed.account_password,
+            recovery_email: parsed.recovery_email,
+            totp_secret: parsed.totp_secret,
+            provider_meta: parsed.provider_meta,
+            extra_secrets: parsed.extra_secrets,
+            quota: None,
+            valid: parsed.valid,
+            error: parsed.error,
+        });
+    }
+
+    Some(out)
+}
+
 /// 将指定账号列表按选定格式与敏感度导出（同时返回防窥遮罩预览）
 pub fn export_accounts_bundle(
     accounts: &[ManagedAccount],
@@ -1633,5 +1775,111 @@ mod tests {
         assert!(!is_safe_export_filename("../secret.json"));
         assert!(!is_safe_export_filename("aph-accounts-all.exe"));
         assert!(!is_safe_export_filename("C:\\Users\\test\\aph-accounts-1.json"));
+    }
+
+    #[test]
+    fn external_accounts_credentials_bundle_parses_multi_platform_and_skips_legacy_accounts_array() {
+        let external_raw = serde_json::json!({
+            "exported_at": "2026-08-01T14:55:53Z",
+            "proxies": [],
+            "accounts": [
+                {
+                    "name": "codex.ext@outlook.com",
+                    "platform": "openai",
+                    "type": "oauth",
+                    "credentials": {
+                        "access_token": "at_ext_codex_01",
+                        "refresh_token": "rt.1.ext_codex_01",
+                        "id_token": "idt_ext_codex_01",
+                        "chatgpt_account_id": "39c8cf89-a45a-40f8-a0a1-10ff459d4917",
+                        "email": "codex.ext@outlook.com",
+                        "expires_at": 1_786_459_299i64,
+                        "plan_type": "k12"
+                    },
+                    "extra": {
+                        "email": "codex.ext@outlook.com",
+                        "workspace_id": "39c8cf89-a45a-40f8-a0a1-10ff459d4917"
+                    },
+                    "concurrency": 10,
+                    "priority": 1
+                },
+                {
+                    "name": "Anthropic 中转",
+                    "platform": "anthropic",
+                    "type": "apikey",
+                    "credentials": {
+                        "api_key": "sk-ant-api03-ext-9999",
+                        "base_url": "https://relay.anthropic.example/v1"
+                    }
+                },
+                {
+                    "name": "unsupported@vendor.test",
+                    "platform": "unknown-vendor",
+                    "type": "oauth",
+                    "credentials": {
+                        "refresh_token": "rt_unknown_01"
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = parse_external_accounts_bundle(&external_raw, "antigravity")
+            .expect("should parse external bundle");
+        assert_eq!(parsed.len(), 3);
+
+        assert!(parsed[0].valid);
+        assert_eq!(parsed[0].platform, "codex");
+        assert_eq!(parsed[0].auth_mode, "oauth");
+        assert_eq!(parsed[0].email.as_deref(), Some("codex.ext@outlook.com"));
+        assert_eq!(parsed[0].label, None);
+        assert_eq!(parsed[0].plan_tier.as_deref(), Some("K12"));
+        assert_eq!(parsed[0].expiry_timestamp, 1_786_459_299);
+        assert_eq!(
+            parsed[0].provider_meta.get("chatgpt_account_id").map(String::as_str),
+            Some("39c8cf89-a45a-40f8-a0a1-10ff459d4917")
+        );
+
+        assert!(parsed[1].valid);
+        assert_eq!(parsed[1].platform, "claude");
+        assert_eq!(parsed[1].auth_mode, "api_key");
+        assert_eq!(parsed[1].label.as_deref(), Some("Anthropic 中转"));
+        assert_eq!(parsed[1].api_key.as_deref(), Some("sk-ant-api03-ext-9999"));
+        assert_eq!(
+            parsed[1].api_base_url.as_deref(),
+            Some("https://relay.anthropic.example/v1")
+        );
+
+        assert!(!parsed[2].valid);
+        assert_eq!(parsed[2].platform, "unknown-vendor");
+        assert!(parsed[2]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("不支持的目标平台标识"));
+
+        // 传统无 credentials 嵌套的 accounts 数组不应被误识别为外部跨平台导出包
+        let legacy_raw = serde_json::json!({
+            "accounts": [
+                { "email": "legacy@example.com", "refresh_token": "rt_legacy_01" }
+            ]
+        })
+        .to_string();
+        assert!(parse_external_accounts_bundle(&legacy_raw, "codex").is_none());
+
+        // 标准 aph-accounts-bundle-v1 也不应由外部导出包解析器截胡
+        let aph_bundle_raw = serde_json::json!({
+            "format": ACCOUNT_EXPORT_JSON_FORMAT,
+            "accounts": [
+                {
+                    "platform": "codex",
+                    "email": "bundle@example.com",
+                    "refresh_token": "rt_bundle_01",
+                    "credentials": { "refresh_token": "rt_bundle_01" }
+                }
+            ]
+        })
+        .to_string();
+        assert!(parse_external_accounts_bundle(&aph_bundle_raw, "codex").is_none());
     }
 }

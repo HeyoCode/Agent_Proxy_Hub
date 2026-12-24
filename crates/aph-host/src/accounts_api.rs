@@ -8,8 +8,9 @@ use aph_apps::{
     discover_local_antigravity_oauth_candidates, exchange_google_auth_code,
     fetch_google_userinfo, generate_totp_now, is_canonical_agy_quota_snapshot,
     normalize_totp_secret, parse_account_import_batch, parse_manual_oauth_callback,
-    probe_antigravity_cloudcode_state, probe_antigravity_cloudcode_state_with_endpoints,
-    read_local_antigravity_credential, refresh_google_access_token,
+    prioritize_oauth_candidates_by_client_id, probe_antigravity_cloudcode_state,
+    probe_antigravity_cloudcode_state_with_endpoints, read_local_antigravity_credential,
+    refresh_google_access_token, resolve_gemini_cli_oauth_client_candidates,
     resolve_oauth_client_candidates, write_local_antigravity_credential, AgyCloudCodeProbeOutcome,
     AntigravityTokenBundle, OAuthClientConfig, OAuthError, OAuthTokenResponse,
 };
@@ -91,6 +92,138 @@ pub(crate) fn resolve_oauth_candidates(coord: &HubCoordinator) -> Result<Vec<OAu
     Ok(list)
 }
 
+/// 解析 Gemini CLI 专属 OAuth 客户端候选：
+/// 1. 优先环境变量 / `~/.agent-proxy-hub/gemini_cli_oauth_client.json` / `~/.gemini/oauth_client.json` / 本机已安装 `@google/gemini-cli` 自动探测；
+/// 2. 追加 Antigravity 候选作为历史兼容兜底（去重，隔离 `custom_user_home` 模式下不穿透宿主 Antigravity 安装目录）；
+/// 3. 若账号 `id_token` 已明确给出 `aud`（`preferred_client_id`）：
+///    - 候选包含该 `aud` 时将其提至首位；
+///    - 候选均不匹配该 `aud`（且非测试期 Mock 占位兜底）时直接返回 `ConfigMissing`，防止拿 Antigravity Client 盲刷导致健康账号被误标 `revoked`；
+/// 4. 绝不覆写 `preferences.agy_oauth_client_id/secret`。
+pub(crate) fn resolve_gemini_cli_oauth_candidates(
+    coord: &HubCoordinator,
+    preferred_client_id: Option<&str>,
+) -> Result<Vec<OAuthClientConfig>, OAuthError> {
+    let (gemini_exe, pref_agy_pair) = {
+        let d = coord.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let exe = d
+            .seats
+            .iter()
+            .find(|s| {
+                s.id.eq_ignore_ascii_case("gemini-cli") || s.id.eq_ignore_ascii_case("gemini")
+            })
+            .and_then(|s| s.custom_executable_path.clone());
+        let agy_pair = match (
+            d.preferences
+                .agy_oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            d.preferences
+                .agy_oauth_client_secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(cid), Some(csec)) => Some((cid.to_string(), csec.to_string())),
+            _ => None,
+        };
+        (exe, agy_pair)
+    };
+
+    let mut list: Vec<OAuthClientConfig> = Vec::new();
+    let mut first_err: Option<OAuthError> = None;
+
+    match resolve_gemini_cli_oauth_client_candidates(
+        gemini_exe.as_deref(),
+        coord.custom_user_home.as_deref(),
+        preferred_client_id,
+    ) {
+        Ok(cands) => {
+            for cfg in cands {
+                if !list
+                    .iter()
+                    .any(|p| p.client_id == cfg.client_id && p.client_secret == cfg.client_secret)
+                {
+                    list.push(cfg);
+                }
+            }
+        }
+        Err(e) => first_err = Some(e),
+    }
+
+    // 兼容历史由 Antigravity OAuth 签发的 Gemini CLI 账号；隔离 custom_user_home 下仅读取显式偏好配置，不穿透扫描宿主 Antigravity
+    if coord.custom_user_home.is_some() {
+        if let Some((cid, csec)) = pref_agy_pair {
+            if !list
+                .iter()
+                .any(|p| p.client_id == cid && p.client_secret == csec)
+            {
+                list.push(OAuthClientConfig {
+                    client_id: cid,
+                    client_secret: csec,
+                    token_endpoint_override: None,
+                    userinfo_endpoint_override: None,
+                });
+            }
+        }
+    } else if let Ok(agy_cands) = resolve_oauth_candidates(coord) {
+        for cfg in agy_cands {
+            if !list
+                .iter()
+                .any(|p| p.client_id == cfg.client_id && p.client_secret == cfg.client_secret)
+            {
+                list.push(cfg);
+            }
+        }
+    }
+
+    let mut used_mock_fallback = false;
+    if let Ok(guard) = coord.oauth_endpoint_override.lock() {
+        if let Some((ref tok_ep, ref ui_ep)) = *guard {
+            if list.is_empty() {
+                used_mock_fallback = true;
+                list.push(OAuthClientConfig {
+                    client_id: "test-client-id".to_string(),
+                    client_secret: "test-client-secret".to_string(),
+                    token_endpoint_override: None,
+                    userinfo_endpoint_override: None,
+                });
+            }
+            for c in &mut list {
+                c.token_endpoint_override = Some(tok_ep.clone());
+                c.userinfo_endpoint_override = Some(ui_ep.clone());
+            }
+        }
+    }
+
+    if list.is_empty() {
+        return Err(first_err.unwrap_or_else(|| {
+            OAuthError::ConfigMissing(
+                "未检测到 Gemini CLI OAuth 客户端凭据：请先安装 @google/gemini-cli（自动识别），或在 ~/.agent-proxy-hub/gemini_cli_oauth_client.json / ~/.gemini/oauth_client.json / 环境变量 APH_GEMINI_CLI_OAUTH_CLIENT_ID & APH_GEMINI_CLI_OAUTH_CLIENT_SECRET 中配置。".to_string(),
+            )
+        }));
+    }
+
+    if let Some(pref_aud) = preferred_client_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let has_matching_client = list.iter().any(|c| c.client_id == pref_aud);
+        if !has_matching_client && !used_mock_fallback {
+            return Err(OAuthError::ConfigMissing(format!(
+                "该账号令牌由客户端 {pref_aud} 签发，当前未检测到匹配的 Gemini CLI OAuth 客户端凭据：请先安装 @google/gemini-cli（自动识别），或在 ~/.agent-proxy-hub/gemini_cli_oauth_client.json / ~/.gemini/oauth_client.json 中配置对应凭据。"
+            )));
+        }
+        if has_matching_client && !used_mock_fallback {
+            // Google OAuth RT 严格绑定单一 client_id，匹配成功后剔除无关 client 避免吊销时跨客户端撞库
+            list.retain(|c| c.client_id == pref_aud);
+        }
+    }
+
+    prioritize_oauth_candidates_by_client_id(&mut list, preferred_client_id);
+    Ok(list)
+}
+
 fn resolve_oauth_cfg(coord: &HubCoordinator) -> Result<OAuthClientConfig, OAuthError> {
     let list = resolve_oauth_candidates(coord)?;
     Ok(list.into_iter().next().unwrap())
@@ -126,12 +259,26 @@ pub(crate) async fn refresh_token_auto_match(
     candidates: &[OAuthClientConfig],
     rt: &str,
 ) -> Result<(OAuthTokenResponse, OAuthClientConfig), OAuthError> {
+    refresh_token_auto_match_with_cache(coord, relay, landing, iso, candidates, rt, true).await
+}
+
+pub(crate) async fn refresh_token_auto_match_with_cache(
+    coord: &HubCoordinator,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    candidates: &[OAuthClientConfig],
+    rt: &str,
+    cache_for_agy: bool,
+) -> Result<(OAuthTokenResponse, OAuthClientConfig), OAuthError> {
     let mut last_err = OAuthError::ConfigMissing("未找到可用 OAuth 客户端配置".to_string());
     let mut revoked_err: Option<OAuthError> = None;
     for cfg in candidates {
         match refresh_google_access_token(&coord.connector, relay, landing, iso, cfg, rt).await {
             Ok(tok) => {
-                cache_verified_oauth_pair_if_auto(coord, cfg);
+                if cache_for_agy {
+                    cache_verified_oauth_pair_if_auto(coord, cfg);
+                }
                 return Ok((tok, cfg.clone()));
             }
             Err(OAuthError::InvalidClient(msg)) => {
@@ -160,11 +307,27 @@ pub(crate) async fn exchange_code_auto_match(
     code: &str,
     redirect_uri: &str,
 ) -> Result<(OAuthTokenResponse, OAuthClientConfig), OAuthError> {
+    exchange_code_auto_match_with_cache(coord, relay, landing, iso, candidates, code, redirect_uri, true)
+        .await
+}
+
+pub(crate) async fn exchange_code_auto_match_with_cache(
+    coord: &HubCoordinator,
+    relay: Option<&ProxyNode>,
+    landing: &ProxyNode,
+    iso: &IsolationSettings,
+    candidates: &[OAuthClientConfig],
+    code: &str,
+    redirect_uri: &str,
+    cache_for_agy: bool,
+) -> Result<(OAuthTokenResponse, OAuthClientConfig), OAuthError> {
     let mut last_err = OAuthError::ConfigMissing("未找到可用 OAuth 客户端配置".to_string());
     for cfg in candidates {
         match exchange_google_auth_code(&coord.connector, relay, landing, iso, cfg, code, redirect_uri).await {
             Ok(tok) => {
-                cache_verified_oauth_pair_if_auto(coord, cfg);
+                if cache_for_agy {
+                    cache_verified_oauth_pair_if_auto(coord, cfg);
+                }
                 return Ok((tok, cfg.clone()));
             }
             Err(OAuthError::InvalidClient(msg)) => {
@@ -1154,9 +1317,9 @@ pub async fn api_preview_agy_import(
         }
         crate::account_export_api::ImportPreprocessOutcome::CrossPlatformBundle {
             items,
-            from_encrypted,
+            source_kind,
         } => {
-            return crate::account_export_api::build_bundle_preview_response(&items, from_encrypted);
+            return crate::account_export_api::build_bundle_preview_response(&items, source_kind);
         }
         crate::account_export_api::ImportPreprocessOutcome::StandardText(text) => text,
     };
@@ -1214,14 +1377,14 @@ pub async fn api_import_agy_rt(
         }
         crate::account_export_api::ImportPreprocessOutcome::CrossPlatformBundle {
             items,
-            from_encrypted,
+            source_kind,
         } => {
             return crate::account_export_api::import_cross_platform_bundle(
                 coord,
                 "antigravity",
                 items,
                 &req,
-                from_encrypted,
+                source_kind,
             )
             .await;
         }

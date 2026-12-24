@@ -1531,8 +1531,10 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
       } else {
         setImportResults(res.results ?? []);
       }
-      const platHint = res.crossPlatform && (res.importedPlatforms?.length ?? 0) > 1
-        ? tp('accountsMulti.toast.importCrossPlatformHint', res.importedPlatforms!.length)
+      const importedPlats = res.importedPlatforms ?? [];
+      const hasOtherPlatform = importedPlats.some(p => p !== activePlatform);
+      const platHint = res.crossPlatform && (importedPlats.length > 1 || hasOtherPlatform)
+        ? tp('accountsMulti.toast.importCrossPlatformHint', importedPlats.length)
         : '';
       onToast(t('accountsMulti.toast.importDone', { ok: res.importedCount, fail: res.failedCount, hint: platHint }));
     } catch (err) {

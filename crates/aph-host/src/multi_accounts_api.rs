@@ -3,16 +3,18 @@
 //! - 换码、Device Code 轮询、Refresh 续期与官方配额查询全部经由该账号的 `bound_node_id` 物理网卡直绑隔离发出
 
 use crate::accounts_api::{
-    best_effort_fetch_agy_quota, exchange_code_auto_match, refresh_token_auto_match,
-    resolve_oauth_candidates, resolve_route_for_seat, upsert_account_locked,
+    best_effort_fetch_agy_quota, exchange_code_auto_match_with_cache,
+    refresh_token_auto_match_with_cache, resolve_gemini_cli_oauth_candidates,
+    resolve_route_for_seat, upsert_account_locked,
 };
 use crate::coordinator::{build_effective_seats, HubCoordinator, OAuthSessionRecord};
 use crate::requests::*;
 use crate::server::open_url_in_default_browser;
 use aph_apps::{
     build_claude_oauth_authorize_url, build_cli_profile_env_vars, build_codex_oauth_authorize_url,
-    build_google_oauth_authorize_url, build_windsurf_oauth_authorize_url,
-    build_zed_native_signin_url, capture_local_cli_env_credential, decode_jwt_email_unverified,
+    build_gemini_cli_oauth_authorize_url, build_windsurf_oauth_authorize_url,
+    build_zed_native_signin_url, capture_local_cli_env_credential, decode_jwt_aud_unverified,
+    decode_jwt_email_unverified,
     decrypt_zed_access_token, exchange_claude_auth_code, exchange_codex_auth_code,
     exchange_trae_oauth_code_over_node, extract_codex_jwt_claims,
     fetch_claude_plan_and_quota_checked, fetch_codebuddy_user_and_quota,
@@ -863,9 +865,9 @@ pub async fn api_preview_platform_import(
         }
         crate::account_export_api::ImportPreprocessOutcome::CrossPlatformBundle {
             items,
-            from_encrypted,
+            source_kind,
         } => {
-            return crate::account_export_api::build_bundle_preview_response(&items, from_encrypted);
+            return crate::account_export_api::build_bundle_preview_response(&items, source_kind);
         }
         crate::account_export_api::ImportPreprocessOutcome::StandardText(text) => text,
     };
@@ -892,6 +894,7 @@ pub async fn api_preview_platform_import(
                 "valid": i.valid,
                 "error": i.error,
                 "hasRefreshToken": i.refresh_token.is_some(),
+                "hasAccessToken": i.access_token.is_some(),
                 "hasApiKey": i.api_key.is_some(),
                 "hasPassword": i.account_password.is_some(),
                 "hasRecoveryEmail": i.recovery_email.is_some(),
@@ -936,14 +939,14 @@ pub async fn api_import_platform_accounts(
         }
         crate::account_export_api::ImportPreprocessOutcome::CrossPlatformBundle {
             items,
-            from_encrypted,
+            source_kind,
         } => {
             return crate::account_export_api::import_cross_platform_bundle(
                 coord,
                 platform,
                 items,
                 &req,
-                from_encrypted,
+                source_kind,
             )
             .await;
         }
@@ -1006,21 +1009,23 @@ pub async fn api_import_platform_accounts(
         }
 
         let mut email = item.email.clone();
-        let mut display_name = None;
+        let mut display_name = item.display_name.clone();
         let mut access_token = item.access_token.clone();
         let mut refresh_token = item.refresh_token.clone();
         let mut id_token = item.id_token.clone();
-        let mut expiry_ts = 0i64;
+        let mut expiry_ts = item.expiry_timestamp;
         let mut status = if item.auth_mode == "api_key" || !skip_verify {
             "valid".to_string()
         } else {
             "unverified".to_string()
         };
-        let mut plan_tier = if item.auth_mode == "api_key" {
-            Some("API KEY".to_string())
-        } else {
-            None
-        };
+        let mut plan_tier = item.plan_tier.clone().or_else(|| {
+            if item.auth_mode == "api_key" {
+                Some("API KEY".to_string())
+            } else {
+                None
+            }
+        });
 
         // OAuth 验活刷新（经由选定独立出口节点）
         if !skip_verify && item.auth_mode != "api_key" {
@@ -1091,7 +1096,8 @@ pub async fn api_import_platform_accounts(
                         }
                     }
                     PLATFORM_GEMINI_CLI => {
-                        let cands = match resolve_oauth_candidates(&coord) {
+                        let pref_aud = id_token.as_deref().and_then(decode_jwt_aud_unverified);
+                        let cands = match resolve_gemini_cli_oauth_candidates(&coord, pref_aud.as_deref()) {
                             Ok(c) => c,
                             Err(e) => {
                                 failed += 1;
@@ -1104,7 +1110,17 @@ pub async fn api_import_platform_accounts(
                                 continue;
                             }
                         };
-                        match refresh_token_auto_match(&coord, relay.as_ref(), &landing, &iso, &cands, rt).await {
+                        match refresh_token_auto_match_with_cache(
+                            &coord,
+                            relay.as_ref(),
+                            &landing,
+                            &iso,
+                            &cands,
+                            rt,
+                            false,
+                        )
+                        .await
+                        {
                             Ok((tok, cfg)) => {
                                 let jwt_hint = tok.id_token.as_deref().and_then(decode_jwt_email_unverified);
                                 let ui = fetch_google_userinfo(&coord.connector, relay.as_ref(), &landing, &iso, &cfg, &tok.access_token).await.ok();
@@ -1113,6 +1129,9 @@ pub async fn api_import_platform_accounts(
                                 }
                                 display_name = ui.and_then(|u| u.display_name).or_else(|| jwt_hint.and_then(|(_, n)| n));
                                 access_token = Some(tok.access_token);
+                                if tok.refresh_token.is_some() {
+                                    refresh_token = tok.refresh_token;
+                                }
                                 if tok.id_token.is_some() {
                                     id_token = tok.id_token;
                                 }
@@ -1805,9 +1824,23 @@ async fn perform_platform_token_refresh(
             }
         }
         PLATFORM_GEMINI_CLI => {
-            let cands = resolve_oauth_candidates(coord)
+            let pref_aud = acct_snap
+                .id_token
+                .as_deref()
+                .and_then(decode_jwt_aud_unverified);
+            let cands = resolve_gemini_cli_oauth_candidates(coord, pref_aud.as_deref())
                 .map_err(|e| (StatusCode::PRECONDITION_REQUIRED, e.to_string(), None))?;
-            match refresh_token_auto_match(coord, relay, landing, iso, &cands, refresh_tok).await {
+            match refresh_token_auto_match_with_cache(
+                coord,
+                relay,
+                landing,
+                iso,
+                &cands,
+                refresh_tok,
+                false,
+            )
+            .await
+            {
                 Ok((tok, cfg)) => {
                     let ui = fetch_google_userinfo(&coord.connector, relay, landing, iso, &cfg, &tok.access_token)
                         .await
@@ -2434,23 +2467,42 @@ pub async fn api_switch_platform_account(
                             Err(e) => Some(e.to_string()),
                         }
                     }
-                    PLATFORM_GEMINI_CLI => match resolve_oauth_candidates(&coord) {
-                        Ok(cands) => {
-                            match refresh_token_auto_match(&coord, relay.as_ref(), &landing, &iso, &cands, rt).await {
-                                Ok((tok, _)) => {
-                                    target_acct.access_token = Some(tok.access_token);
-                                    if tok.id_token.is_some() {
-                                        target_acct.id_token = tok.id_token;
+                    PLATFORM_GEMINI_CLI => {
+                        let pref_aud = target_acct
+                            .id_token
+                            .as_deref()
+                            .and_then(decode_jwt_aud_unverified);
+                        match resolve_gemini_cli_oauth_candidates(&coord, pref_aud.as_deref()) {
+                            Ok(cands) => {
+                                match refresh_token_auto_match_with_cache(
+                                    &coord,
+                                    relay.as_ref(),
+                                    &landing,
+                                    &iso,
+                                    &cands,
+                                    rt,
+                                    false,
+                                )
+                                .await
+                                {
+                                    Ok((tok, _)) => {
+                                        target_acct.access_token = Some(tok.access_token);
+                                        if tok.refresh_token.is_some() {
+                                            target_acct.refresh_token = tok.refresh_token;
+                                        }
+                                        if tok.id_token.is_some() {
+                                            target_acct.id_token = tok.id_token;
+                                        }
+                                        target_acct.expiry_timestamp = now_ts + tok.expires_in;
+                                        steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Google Token", landing.name) }));
+                                        None
                                     }
-                                    target_acct.expiry_timestamp = now_ts + tok.expires_in;
-                                    steps.push(json!({ "step": "refresh", "ok": true, "detail": format!("已通过「{}」续期 Google Token", landing.name) }));
-                                    None
+                                    Err(e) => Some(e.to_string()),
                                 }
-                                Err(e) => Some(e.to_string()),
                             }
+                            Err(e) => Some(e.to_string()),
                         }
-                        Err(e) => Some(e.to_string()),
-                    },
+                    }
                     PLATFORM_KIRO => {
                         let reg = target_acct.provider_meta.get("idc_region").map(String::as_str);
                         let cid = target_acct.extra_secret_field("kiro_client_id");
@@ -3003,7 +3055,7 @@ async fn complete_platform_oauth_exchange(
     override_verifier: Option<String>,
     override_redirect_uri: Option<String>,
 ) -> Result<aph_core::AccountPublicDto, String> {
-    let (platform, expected_state, redirect_uri, code_verifier, bound_node_id, label, region_hint) = {
+    let (platform, expected_state, redirect_uri, code_verifier, bound_node_id, label, region_hint, oauth_client_id) = {
         let mut sessions = coord.oauth_sessions.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = sessions.get_mut(&session_id) else {
             return Err("OAuth 授权会话不存在或已过期".to_string());
@@ -3037,6 +3089,7 @@ async fn complete_platform_oauth_exchange(
             rec.bound_node_id.clone(),
             rec.label.clone(),
             rec.device_auth_id.clone(),
+            rec.oauth_client_id.clone(),
         )
     };
 
@@ -3109,8 +3162,9 @@ async fn complete_platform_oauth_exchange(
                 )
             }
             PLATFORM_GEMINI_CLI => {
-                let cands = resolve_oauth_candidates(&coord).map_err(|e| e.to_string())?;
-                let (tok, cfg) = exchange_code_auto_match(
+                let cands = resolve_gemini_cli_oauth_candidates(&coord, Some(&oauth_client_id))
+                    .map_err(|e| e.to_string())?;
+                let (tok, cfg) = exchange_code_auto_match_with_cache(
                     &coord,
                     relay.as_ref(),
                     &landing,
@@ -3118,6 +3172,7 @@ async fn complete_platform_oauth_exchange(
                     &cands,
                     &code,
                     &redirect_uri,
+                    false,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -4144,12 +4199,12 @@ pub async fn api_platform_oauth_start(
             Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
         },
         PLATFORM_GEMINI_CLI => {
-            let cands = match resolve_oauth_candidates(&coord) {
+            let cands = match resolve_gemini_cli_oauth_candidates(&coord, None) {
                 Ok(c) => c,
                 Err(e) => return err_json(StatusCode::PRECONDITION_REQUIRED, e.to_string()),
             };
             let cid = cands[0].client_id.clone();
-            match build_google_oauth_authorize_url(&cid, &redirect_uri, &state_token) {
+            match build_gemini_cli_oauth_authorize_url(&cid, &redirect_uri, &state_token) {
                 Ok(u) => (u, cid),
                 Err(e) => return err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
@@ -4848,14 +4903,43 @@ async fn refresh_single_multi_platform_account_locked(
                     }
                 }
                 PLATFORM_GEMINI_CLI => {
-                    if let Ok(cands) = resolve_oauth_candidates(coord) {
-                        match refresh_token_auto_match(coord, relay.as_ref(), &landing, &iso, &cands, rt).await {
-                            Ok((tok, _)) => {
-                                let new_exp = Utc::now().timestamp() + tok.expires_in;
-                                active_tok = Some(tok.access_token.clone());
-                                refreshed_bundle = Some((tok.access_token, tok.refresh_token, tok.id_token, new_exp));
+                    let pref_aud = acct.id_token.as_deref().and_then(decode_jwt_aud_unverified);
+                    match resolve_gemini_cli_oauth_candidates(coord, pref_aud.as_deref()) {
+                        Ok(cands) => {
+                            match refresh_token_auto_match_with_cache(
+                                coord,
+                                relay.as_ref(),
+                                &landing,
+                                &iso,
+                                &cands,
+                                rt,
+                                false,
+                            )
+                            .await
+                            {
+                                Ok((tok, _)) => {
+                                    let new_exp = Utc::now().timestamp() + tok.expires_in;
+                                    active_tok = Some(tok.access_token.clone());
+                                    refreshed_bundle = Some((
+                                        tok.access_token,
+                                        tok.refresh_token,
+                                        tok.id_token,
+                                        new_exp,
+                                    ));
+                                }
+                                Err(e) => bg_refresh_err = Some(e),
                             }
-                            Err(e) => bg_refresh_err = Some(e),
+                        }
+                        Err(e) => {
+                            let safe_msg = HubEventLogger::redact_secrets(&e.to_string());
+                            HubEventLogger::default_logger().warn(
+                                "ACCOUNT",
+                                format!(
+                                    "后台跳过 Gemini CLI 账号 ({}) 续期：{safe_msg}",
+                                    acct.email
+                                ),
+                            );
+                            return false;
                         }
                     }
                 }

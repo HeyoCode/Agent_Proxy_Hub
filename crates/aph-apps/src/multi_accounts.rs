@@ -435,15 +435,21 @@ pub struct LocalPlatformCredential {
 }
 
 /// 通用多平台导入解析条目
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformImportItem {
     pub line_number: usize,
     pub email: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub auth_mode: String,
+    #[serde(default)]
+    pub plan_tier: Option<String>,
     pub refresh_token: Option<String>,
     pub access_token: Option<String>,
     pub id_token: Option<String>,
+    #[serde(default)]
+    pub expiry_timestamp: i64,
     pub api_key: Option<String>,
     pub api_base_url: Option<String>,
     pub account_password: Option<String>,
@@ -1258,6 +1264,7 @@ pub fn write_local_codex_credential(
             .api_key_secret()
             .ok_or_else(|| "该 Codex 账号缺少 API Key".to_string())?;
         json!({
+            "auth_mode": "apikey",
             "OPENAI_API_KEY": key,
             "last_refresh": now_iso
         })
@@ -1284,6 +1291,7 @@ pub fn write_local_codex_credential(
             tokens.insert("account_id".to_string(), Value::String(aid.clone()));
         }
         json!({
+            "auth_mode": "chatgpt",
             "OPENAI_API_KEY": Value::Null,
             "tokens": Value::Object(tokens),
             "last_refresh": now_iso
@@ -1693,6 +1701,36 @@ pub fn read_local_claude_credential(
     }
 
     let Some(raw) = raw_cred_json else {
+        // 兜底检查 ~/.claude.json 中的 primaryApiKey（旧版 Claude Code 全局状态片段）
+        if let Ok(home) = resolve_home_dir(custom_home) {
+            if let Ok(claude_state) = fs::read_to_string(home.join(".claude.json")) {
+                if let Ok(sv) = serde_json::from_str::<Value>(&claude_state) {
+                    if let Some(key) = sv
+                        .get("primaryApiKey")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let suffix: String = key
+                            .chars()
+                            .rev()
+                            .take(4)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        return Ok(Some(LocalPlatformCredential {
+                            platform: PLATFORM_CLAUDE.to_string(),
+                            auth_mode: "api_key".to_string(),
+                            email: format!("Claude API Key (…{suffix})"),
+                            plan_tier: Some("API KEY".to_string()),
+                            api_key: Some(key.to_string()),
+                            ..LocalPlatformCredential::default()
+                        }));
+                    }
+                }
+            }
+        }
         return Ok(None);
     };
     let val: Value = serde_json::from_str(&raw)
@@ -2424,13 +2462,13 @@ pub async fn probe_api_key_endpoint(
 // ==================== 6. 通用多平台导入解析器（auth.json / .credentials.json / API Key / 分隔行） ====================
 
 pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<PlatformImportItem> {
-    let trimmed = raw_text.trim();
+    let trimmed = raw_text.trim().trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
     let norm_p = normalize_platform_id(platform).unwrap_or(PLATFORM_CODEX);
 
-    // 1. 尝试整段 JSON（支持 auth.json / .credentials.json / oauth_creds.json / cockpit-tools 数组）
+    // 1. 尝试整段 JSON（支持 auth.json / .credentials.json / oauth_creds.json / cockpit-tools / credentials 数组）
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             let arr = if let Some(a) = val.as_array() {
@@ -2451,7 +2489,7 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
     // 2. 逐行解析（支持 API Key / Refresh Token / email----password----2fa----rt）
     let mut out = Vec::new();
     for (idx, raw_line) in raw_text.lines().enumerate() {
-        let line = raw_line.trim();
+        let line = raw_line.trim().trim_start_matches('\u{FEFF}').trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
@@ -2467,17 +2505,9 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 auth_mode: "oauth".to_string(),
                 refresh_token: Some(line.to_string()),
                 access_token: Some(line.to_string()),
-                id_token: None,
-                api_key: None,
-                api_base_url: None,
-                account_password: None,
-                recovery_email: None,
-                totp_secret: None,
-                label: None,
-                provider_meta: BTreeMap::new(),
                 extra_secrets,
                 valid: true,
-                error: None,
+                ..PlatformImportItem::default()
             });
             continue;
         }
@@ -2500,19 +2530,11 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                     line_number: line_no,
                     email: Some(format!("zed-{}", parts[0])),
                     auth_mode: "oauth".to_string(),
-                    refresh_token: None,
                     access_token: Some(parts[1].to_string()),
-                    id_token: None,
-                    api_key: None,
-                    api_base_url: None,
-                    account_password: None,
-                    recovery_email: None,
-                    totp_secret: None,
                     label: parts.get(2).map(|s| (*s).to_string()),
                     provider_meta: meta,
-                    extra_secrets: BTreeMap::new(),
                     valid: true,
-                    error: None,
+                    ..PlatformImportItem::default()
                 });
                 continue;
             }
@@ -2532,19 +2554,9 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 line_number: line_no,
                 email: Some(format!("{} API Key (…{suffix})", platform_display_name(norm_p))),
                 auth_mode: "api_key".to_string(),
-                refresh_token: None,
-                access_token: None,
-                id_token: None,
                 api_key: Some(line.to_string()),
-                api_base_url: None,
-                account_password: None,
-                recovery_email: None,
-                totp_secret: None,
-                label: None,
-                provider_meta: BTreeMap::new(),
-                extra_secrets: BTreeMap::new(),
                 valid: true,
-                error: None,
+                ..PlatformImportItem::default()
             });
             continue;
         }
@@ -2555,21 +2567,11 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
         {
             out.push(PlatformImportItem {
                 line_number: line_no,
-                email: None,
                 auth_mode: "device_code".to_string(),
                 refresh_token: Some(line.to_string()),
                 access_token: Some(line.to_string()),
-                id_token: None,
-                api_key: None,
-                api_base_url: None,
-                account_password: None,
-                recovery_email: None,
-                totp_secret: None,
-                label: None,
-                provider_meta: BTreeMap::new(),
-                extra_secrets: BTreeMap::new(),
                 valid: true,
-                error: None,
+                ..PlatformImportItem::default()
             });
             continue;
         }
@@ -2590,19 +2592,10 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 line_number: line_no,
                 email,
                 auth_mode: "oauth".to_string(),
-                refresh_token: None,
                 access_token: Some(line.to_string()),
-                id_token: None,
-                api_key: None,
-                api_base_url: None,
-                account_password: None,
-                recovery_email: None,
-                totp_secret: None,
-                label: None,
                 provider_meta: meta,
-                extra_secrets: BTreeMap::new(),
                 valid: true,
-                error: None,
+                ..PlatformImportItem::default()
             });
             continue;
         }
@@ -2638,19 +2631,11 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                     line_number: line_no,
                     email: Some(name_opt.clone().unwrap_or_else(|| format!("{} API Key ({tail})", platform_display_name(norm_p)))),
                     auth_mode: "api_key".to_string(),
-                    refresh_token: None,
-                    access_token: None,
-                    id_token: None,
                     api_key: Some(k),
                     api_base_url: base_opt,
-                    account_password: None,
-                    recovery_email: None,
-                    totp_secret: None,
                     label: name_opt,
-                    provider_meta: BTreeMap::new(),
-                    extra_secrets: BTreeMap::new(),
                     valid: true,
-                    error: None,
+                    ..PlatformImportItem::default()
                 });
                 continue;
             }
@@ -2707,6 +2692,7 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
             } else if p.starts_with("sk-") || p.starts_with("AIza") {
                 api_key = Some((*p).to_string());
             } else if p.starts_with("rt_")
+                || p.starts_with("rt.")
                 || p.starts_with("1//")
                 || p.starts_with("sk-ant-ort")
                 || (p.len() >= 36 && !p.contains('@') && !p.contains(' '))
@@ -2743,19 +2729,15 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 line_number: line_no,
                 email: email.or_else(|| Some(format!("{} API Key (…{suffix})", platform_display_name(norm_p)))),
                 auth_mode: "api_key".to_string(),
-                refresh_token: None,
-                access_token: None,
-                id_token: None,
                 api_key: Some(k),
                 api_base_url,
                 account_password: password,
                 recovery_email,
                 totp_secret: totp,
-                label: None,
                 provider_meta: meta,
                 extra_secrets,
                 valid: true,
-                error: None,
+                ..PlatformImportItem::default()
             });
         } else if rt.is_some() || at.is_some() {
             let auth_mode = if norm_p == PLATFORM_COPILOT {
@@ -2775,43 +2757,133 @@ pub fn parse_platform_import_batch(platform: &str, raw_text: &str) -> Vec<Platfo
                 auth_mode,
                 refresh_token: rt,
                 access_token: at,
-                id_token: None,
-                api_key: None,
-                api_base_url: None,
                 account_password: password,
                 recovery_email,
                 totp_secret: totp,
-                label: None,
                 provider_meta: meta,
                 extra_secrets,
                 valid: true,
-                error: None,
+                ..PlatformImportItem::default()
             });
         } else {
             out.push(PlatformImportItem {
                 line_number: line_no,
                 email,
                 auth_mode: "oauth".to_string(),
-                refresh_token: None,
-                access_token: None,
-                id_token: None,
-                api_key: None,
-                api_base_url: None,
-                account_password: None,
-                recovery_email: None,
-                totp_secret: None,
-                label: None,
-                provider_meta: BTreeMap::new(),
-                extra_secrets: BTreeMap::new(),
                 valid: false,
                 error: Some("未识别到有效的 Refresh Token 或 API Key".to_string()),
+                ..PlatformImportItem::default()
             });
         }
     }
     out
 }
 
+pub(crate) fn parse_expiry_timestamp_value(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        if n <= 0 {
+            return None;
+        }
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    if let Some(n) = v.as_u64() {
+        let n_i64 = i64::try_from(n).ok()?;
+        if n_i64 <= 0 {
+            return None;
+        }
+        return Some(if n_i64 > 10_000_000_000 {
+            n_i64 / 1000
+        } else {
+            n_i64
+        });
+    }
+    let s = v.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        if n <= 0 {
+            return None;
+        }
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.timestamp())
+        .filter(|ts| *ts > 0)
+}
+
+pub(crate) fn decode_jwt_exp_unverified(jwt: &str) -> Option<i64> {
+    decode_jwt_payload_unverified(jwt)
+        .and_then(|val| val.get("exp").and_then(parse_expiry_timestamp_value))
+}
+
+fn looks_like_email_address(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+}
+
+fn normalize_import_auth_mode(
+    raw_mode: Option<&str>,
+    raw_type: Option<&str>,
+    platform: &str,
+    rt: Option<&str>,
+    at: Option<&str>,
+    api_key: Option<&str>,
+    extra_secrets: &BTreeMap<String, String>,
+) -> String {
+    let has_oauth_token =
+        rt.is_some() || at.is_some() || extra_secrets.contains_key("windsurf_api_key");
+    for candidate in [raw_mode, raw_type].into_iter().flatten() {
+        let low = candidate.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "api_key" | "apikey" | "api-key" => {
+                if api_key.is_some() || !has_oauth_token {
+                    return "api_key".to_string();
+                }
+            }
+            "device_code" | "device-code" => {
+                if has_oauth_token {
+                    return "device_code".to_string();
+                }
+            }
+            "oauth" | "chatgpt" | "setup-token" | "setup_token" => {
+                if has_oauth_token {
+                    return if platform == PLATFORM_COPILOT {
+                        "device_code".to_string()
+                    } else {
+                        "oauth".to_string()
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_oauth_token && api_key.is_some() {
+        "api_key".to_string()
+    } else if platform == PLATFORM_COPILOT {
+        "device_code".to_string()
+    } else {
+        "oauth".to_string()
+    }
+}
+
 fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) -> PlatformImportItem {
+    parse_platform_json_item_inner(platform, line_number, item, true)
+}
+
+pub(crate) fn parse_platform_json_item_inner(
+    platform: &str,
+    line_number: usize,
+    item: &Value,
+    enforce_platform_match: bool,
+) -> PlatformImportItem {
     // 兼容 GitHub Copilot hosts.json / apps.json 结构：{ "github.com": { "user": "...", "oauth_token": "ghu_..." } }
     if platform == PLATFORM_COPILOT {
         if let Some(obj) = item.as_object() {
@@ -2839,34 +2911,25 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
                         auth_mode: "device_code".to_string(),
                         refresh_token: Some(tok.to_string()),
                         access_token: Some(tok.to_string()),
-                        id_token: None,
-                        api_key: None,
-                        api_base_url: None,
-                        account_password: None,
-                        recovery_email: None,
-                        totp_secret: None,
-                        label: None,
                         provider_meta: m,
-                        extra_secrets: BTreeMap::new(),
                         valid: true,
-                        error: None,
+                        ..PlatformImportItem::default()
                     };
                 }
             }
         }
     }
 
-    let nested = item
-        .get("tokens")
-        .or_else(|| item.get("claudeAiOauth"))
-        .or_else(|| item.get("token"))
-        .filter(|v| v.is_object());
-    let get_field = |names: &[&str]| -> Option<String> {
+    let cred_containers: Vec<&Value> = ["credentials", "tokens", "claudeAiOauth", "token"]
+        .into_iter()
+        .filter_map(|k| item.get(k).filter(|v| v.is_object()))
+        .collect();
+    let extra_obj = item.get("extra").filter(|v| v.is_object());
+    let env_obj = item.get("env").filter(|v| v.is_object());
+
+    let get_env_field = |names: &[&str]| -> Option<String> {
         for n in names {
-            if let Some(s) = item.get(*n).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                return Some(s.to_string());
-            }
-            if let Some(s) = nested
+            if let Some(s) = env_obj
                 .and_then(|o| o.get(*n))
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -2878,6 +2941,111 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
         None
     };
 
+    let get_field = |names: &[&str]| -> Option<String> {
+        for n in names {
+            if let Some(s) = item
+                .get(*n)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+            for container in &cred_containers {
+                if let Some(s) = container
+                    .get(*n)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    // extra 仅用于非敏感元信息兜底（如 email、Codex workspace_id），不读取任何凭据字段
+    let get_meta_field = |names: &[&str]| -> Option<String> {
+        if let Some(v) = get_field(names) {
+            return Some(v);
+        }
+        for n in names {
+            if let Some(s) = extra_obj
+                .and_then(|o| o.get(*n))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+
+    let get_expiry = || -> Option<i64> {
+        let keys = [
+            "expires_at",
+            "expiresAt",
+            "expiry_date",
+            "expiryDate",
+            "expiry_timestamp",
+            "expiryTimestamp",
+            "expiry",
+        ];
+        for k in keys {
+            if let Some(ts) = item.get(k).and_then(parse_expiry_timestamp_value) {
+                return Some(ts);
+            }
+            for container in &cred_containers {
+                if let Some(ts) = container.get(k).and_then(parse_expiry_timestamp_value) {
+                    return Some(ts);
+                }
+            }
+        }
+        None
+    };
+
+    // 单平台导入模式下，若条目显式声明了 platform 且与当前页签不一致，直接拦截避免串平台污染
+    if enforce_platform_match {
+        if let Some(raw_plat) = item
+            .get("platform")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match normalize_platform_id(raw_plat) {
+                Some(resolved) if resolved != platform => {
+                    let hint_email = get_meta_field(&["email", "emailAddress", "name"]);
+                    return PlatformImportItem {
+                        line_number,
+                        email: hint_email,
+                        auth_mode: "oauth".to_string(),
+                        valid: false,
+                        error: Some(format!(
+                            "该条目属于 {} 平台，与当前导入平台 {} 不一致",
+                            platform_display_name(resolved),
+                            platform_display_name(platform)
+                        )),
+                        ..PlatformImportItem::default()
+                    };
+                }
+                None => {
+                    let hint_email = get_meta_field(&["email", "emailAddress", "name"]);
+                    return PlatformImportItem {
+                        line_number,
+                        email: hint_email,
+                        auth_mode: "oauth".to_string(),
+                        valid: false,
+                        error: Some(format!("不支持的目标平台标识: {raw_plat}")),
+                        ..PlatformImportItem::default()
+                    };
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
     let rt = get_field(&["refresh_token", "refreshToken", "oauth_token", "github_token"]);
     let mut at = get_field(&[
         "access_token",
@@ -2888,9 +3056,42 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
         "token",
     ]);
     let idt = get_field(&["id_token", "idToken"]);
-    let api_key = get_field(&["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "api_key", "apiKey"]);
-    let api_base_url = get_field(&["api_base_url", "apiBaseUrl", "ANTHROPIC_BASE_URL", "baseUrl"]);
-    let mut email = get_field(&[
+    let mut api_key_from_auth_token = false;
+    let api_key = get_field(&[
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "primaryApiKey",
+        "primary_api_key",
+        "api_key",
+        "apiKey",
+    ])
+    .or_else(|| get_env_field(&["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]))
+    .or_else(|| {
+        let tok = get_field(&["ANTHROPIC_AUTH_TOKEN"])
+            .or_else(|| get_env_field(&["ANTHROPIC_AUTH_TOKEN"]));
+        if tok.is_some() {
+            api_key_from_auth_token = true;
+        }
+        tok
+    });
+    let api_base_url = get_field(&[
+        "api_base_url",
+        "apiBaseUrl",
+        "ANTHROPIC_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+        "OPENAI_BASE_URL",
+        "baseUrl",
+        "base_url",
+    ])
+    .or_else(|| {
+        get_env_field(&[
+            "ANTHROPIC_BASE_URL",
+            "GOOGLE_GEMINI_BASE_URL",
+            "OPENAI_BASE_URL",
+        ])
+    });
+    let mut email = get_meta_field(&[
         "email",
         "emailAddress",
         "cursorAuth/cachedEmail",
@@ -2900,13 +3101,42 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
         "username",
         "nickname",
     ]);
-    let label = get_field(&["label", "name", "note"]);
+    let explicit_label = get_field(&["label", "note", "remark"]);
+    let raw_name = get_field(&["name"]);
+    let mut display_name = get_field(&["display_name", "displayName"]);
+    let mut plan_tier = get_field(&["plan_tier", "planTier", "plan_type", "planType"])
+        .map(|s| s.to_ascii_uppercase());
+    let mut expiry_timestamp = get_expiry().unwrap_or(0);
     let password = get_field(&["password", "account_password"]);
     let recovery = get_field(&["recovery_email", "recoveryEmail"]);
     let totp = get_field(&["two_factor_secret", "totp_secret", "totpSecret", "2fa"])
         .and_then(|s| normalize_totp_secret(&s).ok());
     let mut meta = BTreeMap::new();
-    if let Some(aid) = get_field(&["account_id", "chatgpt_account_id", "chatgptAccountId"]) {
+    if let Some(model) = get_field(&[
+        "model_override",
+        "modelOverride",
+        "ANTHROPIC_MODEL",
+        "GEMINI_MODEL",
+    ])
+    .or_else(|| get_env_field(&["ANTHROPIC_MODEL", "GEMINI_MODEL"]))
+    {
+        meta.insert("model_override".to_string(), model);
+    }
+    if api_key_from_auth_token && platform == PLATFORM_CLAUDE {
+        meta.insert(
+            "claude_auth_env".to_string(),
+            "ANTHROPIC_AUTH_TOKEN".to_string(),
+        );
+    }
+    if let Some(aid) = get_field(&["account_id", "chatgpt_account_id", "chatgptAccountId"])
+        .or_else(|| {
+            if platform == PLATFORM_CODEX {
+                get_meta_field(&["workspace_id", "workspaceId"])
+            } else {
+                None
+            }
+        })
+    {
         meta.insert("chatgpt_account_id".to_string(), aid);
     }
     if let Some(aid) = get_field(&["auth_id", "authId", "cursorAuth/authId"]) {
@@ -2981,16 +3211,38 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
         if email.is_none() {
             email = claims.email;
         }
+        if display_name.is_none() {
+            display_name = claims.name;
+        }
+        if plan_tier.is_none() {
+            plan_tier = claims.plan_type;
+        }
         if !meta.contains_key("chatgpt_account_id") {
             if let Some(aid) = claims.chatgpt_account_id {
                 meta.insert("chatgpt_account_id".to_string(), aid);
             }
         }
-    } else if platform == PLATFORM_GEMINI_CLI && email.is_none() {
-        email = idt
-            .as_deref()
-            .and_then(decode_jwt_email_unverified)
-            .map(|(e, _)| e);
+        if expiry_timestamp <= 0 {
+            // 优先取 access_token 自身的 exp（通常 10 天），避免误用 1 小时有效期的 id_token exp
+            expiry_timestamp = at
+                .as_deref()
+                .and_then(decode_jwt_exp_unverified)
+                .unwrap_or(claims.exp);
+        }
+    } else if matches!(platform, PLATFORM_GEMINI_CLI | PLATFORM_ANTIGRAVITY) {
+        if let Some((e, n)) = idt.as_deref().and_then(decode_jwt_email_unverified) {
+            if email.is_none() {
+                email = Some(e);
+            }
+            if display_name.is_none() {
+                display_name = n;
+            }
+        }
+        if expiry_timestamp <= 0 {
+            if let Some(exp) = idt.as_deref().and_then(decode_jwt_exp_unverified) {
+                expiry_timestamp = exp;
+            }
+        }
     } else if platform == PLATFORM_COPILOT {
         if let Some(ref u) = email {
             let login_only = u.trim_end_matches("@github.com").to_string();
@@ -2998,15 +3250,73 @@ fn parse_platform_json_item(platform: &str, line_number: usize, item: &Value) ->
         }
     }
 
-    let is_api_key = rt.is_none() && at.is_none() && api_key.is_some();
-    let valid = rt.is_some() || at.is_some() || api_key.is_some();
+    // 若仍未取得 email 且顶层 name 形如邮箱，用 name 兜底 email
+    if email.is_none() {
+        if let Some(ref n) = raw_name {
+            if looks_like_email_address(n) {
+                email = Some(n.clone());
+            }
+        }
+    }
+    // name 与最终 email 相同时不重复写进 label（保留有意义的自定义名称或显式 label/note）
+    let label = explicit_label.or_else(|| {
+        raw_name.filter(|n| {
+            email
+                .as_deref()
+                .is_none_or(|e| !e.trim().eq_ignore_ascii_case(n.trim()))
+        })
+    });
+
+    let raw_mode = get_field(&["auth_mode", "authMode"]);
+    let raw_type = get_field(&["type"]);
+    let auth_mode = normalize_import_auth_mode(
+        raw_mode.as_deref(),
+        raw_type.as_deref(),
+        platform,
+        rt.as_deref(),
+        at.as_deref(),
+        api_key.as_deref(),
+        &extra_secrets,
+    );
+    if auth_mode == "api_key" {
+        if plan_tier.is_none() {
+            plan_tier = Some("API KEY".to_string());
+        }
+        if email.is_none() {
+            if let Some(ref k) = api_key {
+                let suffix: String = k
+                    .chars()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                email = Some(format!(
+                    "{} API Key (…{suffix})",
+                    platform_display_name(platform)
+                ));
+            }
+        }
+    }
+    let valid = if auth_mode == "api_key" {
+        api_key.is_some()
+    } else {
+        rt.is_some()
+            || at.is_some()
+            || api_key.is_some()
+            || extra_secrets.contains_key("windsurf_api_key")
+    };
     PlatformImportItem {
         line_number,
         email,
-        auth_mode: if is_api_key { "api_key" } else { "oauth" }.to_string(),
+        display_name,
+        auth_mode,
+        plan_tier,
         refresh_token: rt,
         access_token: at,
         id_token: idt,
+        expiry_timestamp,
         api_key,
         api_base_url,
         account_password: password,
@@ -3082,6 +3392,10 @@ mod tests {
         acct.provider_meta
             .insert("chatgpt_account_id".to_string(), "acct_demo_01".to_string());
         write_local_codex_credential(&acct, Some(dir.path())).expect("write codex auth");
+        let auth_raw = fs::read_to_string(dir.path().join(".codex").join("auth.json")).expect("read auth raw");
+        let auth_json: Value = serde_json::from_str(&auth_raw).expect("auth json");
+        assert_eq!(auth_json.get("auth_mode").and_then(Value::as_str), Some("chatgpt"));
+        assert!(auth_json.get("OPENAI_API_KEY").is_some_and(Value::is_null));
         let loaded = read_local_codex_credential(Some(dir.path()))
             .expect("read codex")
             .expect("present");
@@ -3091,6 +3405,162 @@ mod tests {
             loaded.provider_meta.get("chatgpt_account_id").map(String::as_str),
             Some("acct_demo_01")
         );
+
+        let mut api_acct = ManagedAccount {
+            platform: PLATFORM_CODEX.to_string(),
+            email: "relay@openai.local".to_string(),
+            auth_mode: "api_key".to_string(),
+            ..ManagedAccount::default()
+        };
+        api_acct.set_api_key_secret(Some("sk-codex-test-123456".to_string()));
+        write_local_codex_credential(&api_acct, Some(dir.path())).expect("write codex apikey");
+        let api_raw = fs::read_to_string(dir.path().join(".codex").join("auth.json")).expect("read api raw");
+        let api_json: Value = serde_json::from_str(&api_raw).expect("api json");
+        assert_eq!(api_json.get("auth_mode").and_then(Value::as_str), Some("apikey"));
+        assert_eq!(api_json.get("OPENAI_API_KEY").and_then(Value::as_str), Some("sk-codex-test-123456"));
+        let loaded_api = read_local_codex_credential(Some(dir.path()))
+            .expect("read codex api")
+            .expect("present");
+        assert_eq!(loaded_api.auth_mode, "api_key");
+        assert_eq!(loaded_api.api_key.as_deref(), Some("sk-codex-test-123456"));
+    }
+
+    #[test]
+    fn codex_auth_json_and_credentials_import_parser_handles_tokens_credentials_extra_and_platform_guard() {
+        fn make_jwt(payload: Value) -> String {
+            let h = BASE64_URL.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+            let p = BASE64_URL.encode(payload.to_string().as_bytes());
+            format!("{h}.{p}.sig")
+        }
+
+        let id_exp = 1_773_601_299i64;
+        let at_exp = 1_774_461_699i64;
+        let id_jwt = make_jwt(json!({
+            "email": "free.user@example.com",
+            "name": "Free Tester",
+            "exp": id_exp,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-uuid-free-01",
+                "chatgpt_plan_type": "free"
+            }
+        }));
+        let at_jwt = make_jwt(json!({
+            "client_id": CODEX_OAUTH_CLIENT_ID,
+            "exp": at_exp,
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-uuid-free-01",
+                "chatgpt_plan_type": "free"
+            },
+            "https://api.openai.com/profile": {
+                "email": "free.user@example.com"
+            }
+        }));
+
+        // 1. 标准 ~/.codex/auth.json 格式（auth_mode: "chatgpt" + tokens）
+        let codex_auth_raw = json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": Value::Null,
+            "tokens": {
+                "id_token": id_jwt,
+                "access_token": at_jwt,
+                "refresh_token": "rt_standard_codex_001",
+                "account_id": "acct-uuid-free-01"
+            },
+            "last_refresh": "2026-03-15T18:01:39Z"
+        })
+        .to_string();
+        let std_items = parse_platform_import_batch(PLATFORM_CODEX, &codex_auth_raw);
+        assert_eq!(std_items.len(), 1);
+        assert!(std_items[0].valid);
+        assert_eq!(std_items[0].auth_mode, "oauth");
+        assert_eq!(std_items[0].email.as_deref(), Some("free.user@example.com"));
+        assert_eq!(std_items[0].display_name.as_deref(), Some("Free Tester"));
+        assert_eq!(std_items[0].plan_tier.as_deref(), Some("FREE"));
+        assert_eq!(std_items[0].expiry_timestamp, at_exp);
+        assert_eq!(
+            std_items[0].provider_meta.get("chatgpt_account_id").map(String::as_str),
+            Some("acct-uuid-free-01")
+        );
+
+        // 2. 单条外部 credentials + extra 结构（name == email 自动去重 label，workspace_id 兜底）
+        let k12_at_jwt = make_jwt(json!({
+            "client_id": CODEX_OAUTH_CLIENT_ID,
+            "exp": 1_786_459_299i64,
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "k12"
+            },
+            "https://api.openai.com/profile": {
+                "email": "student+alias@outlook.com",
+                "name": "Student User"
+            }
+        }));
+        let single_cred_raw = json!({
+            "name": "student+alias@outlook.com",
+            "platform": "openai",
+            "type": "oauth",
+            "credentials": {
+                "access_token": k12_at_jwt,
+                "refresh_token": "rt.1.sample_refresh_token_k12",
+                "expires_at": 1_786_459_299i64,
+                "plan_type": "k12"
+            },
+            "extra": {
+                "email": "student+alias@outlook.com",
+                "workspace_id": "ws-k12-uuid-99"
+            }
+        })
+        .to_string();
+        let cred_items = parse_platform_import_batch(PLATFORM_CODEX, &single_cred_raw);
+        assert_eq!(cred_items.len(), 1);
+        assert!(cred_items[0].valid);
+        assert_eq!(cred_items[0].auth_mode, "oauth");
+        assert_eq!(cred_items[0].email.as_deref(), Some("student+alias@outlook.com"));
+        assert_eq!(cred_items[0].label, None);
+        assert_eq!(cred_items[0].plan_tier.as_deref(), Some("K12"));
+        assert_eq!(cred_items[0].expiry_timestamp, 1_786_459_299);
+        assert_eq!(
+            cred_items[0].provider_meta.get("chatgpt_account_id").map(String::as_str),
+            Some("ws-k12-uuid-99")
+        );
+
+        // 3. 自定义 name 不等于 email 时保留为 label；API Key 模式识别 base_url
+        let custom_api_raw = json!({
+            "name": "企业主中转",
+            "platform": "openai",
+            "type": "apikey",
+            "credentials": {
+                "api_key": "sk-proj-custom-998877",
+                "base_url": "https://relay.example.com/v1",
+                "email": "ops@company.example"
+            }
+        })
+        .to_string();
+        let api_items = parse_platform_import_batch(PLATFORM_CODEX, &custom_api_raw);
+        assert_eq!(api_items.len(), 1);
+        assert!(api_items[0].valid);
+        assert_eq!(api_items[0].auth_mode, "api_key");
+        assert_eq!(api_items[0].plan_tier.as_deref(), Some("API KEY"));
+        assert_eq!(api_items[0].label.as_deref(), Some("企业主中转"));
+        assert_eq!(api_items[0].api_base_url.as_deref(), Some("https://relay.example.com/v1"));
+
+        // 4. 单平台导入遇到其他平台条目时拒绝防串平台
+        let wrong_plat_raw = json!({
+            "name": "claude@example.com",
+            "platform": "anthropic",
+            "type": "apikey",
+            "credentials": {
+                "api_key": "sk-ant-api03-wrong-platform"
+            }
+        })
+        .to_string();
+        let wrong_items = parse_platform_import_batch(PLATFORM_CODEX, &wrong_plat_raw);
+        assert_eq!(wrong_items.len(), 1);
+        assert!(!wrong_items[0].valid);
+        assert!(wrong_items[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Claude Code"));
     }
 
     #[test]
@@ -3180,5 +3650,116 @@ mod tests {
 
         let iso_home = prepare_isolated_gemini_cli_home(&acct, hub_dir.path()).expect("isolated");
         assert!(iso_home.join(".gemini").join("oauth_creds.json").is_file());
+    }
+
+    #[test]
+    fn claude_primary_api_key_settings_env_and_gemini_oauth_creds_json_import() {
+        // 1. Claude ~/.claude.json 片段（primaryApiKey + customApiKeyResponses）
+        let claude_primary_raw = json!({
+            "primaryApiKey": "sk-ant-api03-TEST-PRIMARY-KEY-1234567890-B5ukfgAA",
+            "customApiKeyResponses": {
+                "approved": ["1234567890-B5ukfgAA"]
+            }
+        })
+        .to_string();
+        let claude_items = parse_platform_import_batch(PLATFORM_CLAUDE, &claude_primary_raw);
+        assert_eq!(claude_items.len(), 1);
+        assert!(claude_items[0].valid);
+        assert_eq!(claude_items[0].auth_mode, "api_key");
+        assert_eq!(claude_items[0].plan_tier.as_deref(), Some("API KEY"));
+        assert_eq!(
+            claude_items[0].api_key.as_deref(),
+            Some("sk-ant-api03-TEST-PRIMARY-KEY-1234567890-B5ukfgAA")
+        );
+        assert_eq!(
+            claude_items[0].email.as_deref(),
+            Some("Claude Code API Key (…fgAA)")
+        );
+
+        // 2. Claude ~/.claude/settings.json 片段（env.ANTHROPIC_AUTH_TOKEN + BASE_URL + MODEL）
+        let claude_settings_raw = json!({
+            "env": {
+                "ANTHROPIC_AUTH_TOKEN": "sk-relay-bearer-9988",
+                "ANTHROPIC_BASE_URL": "https://relay.claude.example/v1",
+                "ANTHROPIC_MODEL": "claude-sonnet-4-5"
+            }
+        })
+        .to_string();
+        let settings_items = parse_platform_import_batch(PLATFORM_CLAUDE, &claude_settings_raw);
+        assert_eq!(settings_items.len(), 1);
+        assert!(settings_items[0].valid);
+        assert_eq!(settings_items[0].auth_mode, "api_key");
+        assert_eq!(
+            settings_items[0].api_key.as_deref(),
+            Some("sk-relay-bearer-9988")
+        );
+        assert_eq!(
+            settings_items[0].api_base_url.as_deref(),
+            Some("https://relay.claude.example/v1")
+        );
+        assert_eq!(
+            settings_items[0]
+                .provider_meta
+                .get("claude_auth_env")
+                .map(String::as_str),
+            Some("ANTHROPIC_AUTH_TOKEN")
+        );
+        assert_eq!(
+            settings_items[0]
+                .provider_meta
+                .get("model_override")
+                .map(String::as_str),
+            Some("claude-sonnet-4-5")
+        );
+
+        // 3. 本地 ~/.claude.json primaryApiKey 兜底读取（无 settings.json API Key 且无 .credentials.json）
+        let tmp_home = tempfile::tempdir().expect("tmp home");
+        fs::write(
+            tmp_home.path().join(".claude.json"),
+            r#"{"primaryApiKey":"sk-ant-api03-LOCAL-FALLBACK-9876"}"#,
+        )
+        .expect("write .claude.json");
+        let local_claude = read_local_claude_credential(Some(tmp_home.path()), false)
+            .expect("read local claude")
+            .expect("present");
+        assert_eq!(local_claude.auth_mode, "api_key");
+        assert_eq!(
+            local_claude.api_key.as_deref(),
+            Some("sk-ant-api03-LOCAL-FALLBACK-9876")
+        );
+        assert_eq!(local_claude.email, "Claude API Key (…9876)");
+
+        // 4. Gemini CLI 标准 ~/.gemini/oauth_creds.json 导入（解析毫秒 expiry_date 与 id_token email）
+        let h = BASE64_URL.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let p = BASE64_URL.encode(
+            json!({
+                "iss": "https://accounts.google.com",
+                "aud": "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com",
+                "email": "gemini.tester@gmail.com",
+                "exp": 1_774_463_011i64
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let id_jwt = format!("{h}.{p}.sig");
+        let gemini_creds_raw = json!({
+            "access_token": "ya29.test_gemini_at",
+            "scope": "https://www.googleapis.com/auth/userinfo.email openid https://www.googleapis.com/auth/cloud-platform",
+            "token_type": "Bearer",
+            "id_token": id_jwt,
+            "expiry_date": 1_774_463_010_082i64,
+            "refresh_token": "1//03test_gemini_refresh_token"
+        })
+        .to_string();
+        let gm_items = parse_platform_import_batch(PLATFORM_GEMINI_CLI, &gemini_creds_raw);
+        assert_eq!(gm_items.len(), 1);
+        assert!(gm_items[0].valid);
+        assert_eq!(gm_items[0].auth_mode, "oauth");
+        assert_eq!(gm_items[0].email.as_deref(), Some("gemini.tester@gmail.com"));
+        assert_eq!(gm_items[0].expiry_timestamp, 1_774_463_010);
+        assert_eq!(
+            gm_items[0].refresh_token.as_deref(),
+            Some("1//03test_gemini_refresh_token")
+        );
     }
 }

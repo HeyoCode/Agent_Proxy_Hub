@@ -8,22 +8,24 @@
 //! - 审计日志严禁写入任何口令、密码、Token 或 API Key 明文
 
 use crate::accounts_api::{
-    best_effort_fetch_agy_quota, refresh_token_auto_match, resolve_oauth_candidates,
-    resolve_route_for_seat, upsert_account_locked,
+    best_effort_fetch_agy_quota, refresh_token_auto_match, refresh_token_auto_match_with_cache,
+    resolve_gemini_cli_oauth_candidates, resolve_oauth_candidates, resolve_route_for_seat,
+    upsert_account_locked,
 };
 use crate::coordinator::HubCoordinator;
 use crate::multi_accounts_api::best_effort_fetch_platform_quota;
 use crate::requests::{AccountExportRequest, AccountImportRtRequest, RevealExportFileRequest};
 use aph_apps::{
-    build_safe_export_filename, decode_jwt_email_unverified, decrypt_accounts_aphbak,
+    build_safe_export_filename, decode_jwt_aud_unverified, decode_jwt_email_unverified,
+    decrypt_accounts_aphbak,
     export_accounts_bundle, extract_codex_jwt_claims, fetch_google_userinfo,
     is_encrypted_accounts_aphbak, is_generic_cli_api_key_platform, is_safe_export_filename,
     normalize_codebuddy_region, normalize_platform_id, parse_aph_accounts_bundle,
-    platform_display_name, platform_primary_seat_id, refresh_claude_access_token,
-    refresh_codebuddy_access_token, refresh_codex_access_token, refresh_kiro_access_token,
-    AccountExportFormat, AccountExportOptions, AccountExportSecretLevel, CrossPlatformBundleItem,
-    PLATFORM_ANTIGRAVITY, PLATFORM_CLAUDE, PLATFORM_CODEBUDDY, PLATFORM_CODEX,
-    PLATFORM_GEMINI_CLI, PLATFORM_KIRO,
+    parse_external_accounts_bundle, platform_display_name, platform_primary_seat_id,
+    refresh_claude_access_token, refresh_codebuddy_access_token, refresh_codex_access_token,
+    refresh_kiro_access_token, validate_custom_api_base_url, AccountExportFormat,
+    AccountExportOptions, AccountExportSecretLevel, CrossPlatformBundleItem, PLATFORM_ANTIGRAVITY,
+    PLATFORM_CLAUDE, PLATFORM_CODEBUDDY, PLATFORM_CODEX, PLATFORM_GEMINI_CLI, PLATFORM_KIRO,
 };
 use aph_core::{new_short_hex, HubEventLogger, ManagedAccount};
 use axum::extract::State;
@@ -470,15 +472,35 @@ pub async fn api_reveal_exported_account_file(
 
 // ==================== 3. 导入预处理（.aphbak 口令解密 + 跨平台无损包识别） ====================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleSourceKind {
+    /// APH 标准明文无损备份包 (`aph-accounts-bundle-v1`)
+    AphBackup,
+    /// APH 口令加密备份包 (`.aphbak`)
+    AphEncryptedBackup,
+    /// 外部多平台凭据导出包（如 Sub2API 风格 `accounts[].credentials`）
+    ExternalAccountsExport,
+}
+
+impl BundleSourceKind {
+    pub fn is_encrypted(self) -> bool {
+        matches!(self, Self::AphEncryptedBackup)
+    }
+
+    pub fn is_external(self) -> bool {
+        matches!(self, Self::ExternalAccountsExport)
+    }
+}
+
 pub enum ImportPreprocessOutcome {
     /// 识别到 `.aphbak` 加密信封但未输入口令
     NeedsPassphrase,
     /// 口令解密失败或信封损坏
     DecryptError(String),
-    /// 识别为标准 `aph-accounts-bundle-v1` 备份包（支持跨平台无损分发）
+    /// 识别为跨平台结构化导出包（APH 备份包或外部 `accounts[].credentials` 导出包）
     CrossPlatformBundle {
         items: Vec<CrossPlatformBundleItem>,
-        from_encrypted: bool,
+        source_kind: BundleSourceKind,
     },
     /// 普通导入文本（继续走原平台单行/JSON 解析器）
     StandardText(String),
@@ -509,17 +531,28 @@ pub fn preprocess_import_payload(
     if let Some(items) = parse_aph_accounts_bundle(&effective_text, fallback_platform) {
         return ImportPreprocessOutcome::CrossPlatformBundle {
             items,
-            from_encrypted,
+            source_kind: if from_encrypted {
+                BundleSourceKind::AphEncryptedBackup
+            } else {
+                BundleSourceKind::AphBackup
+            },
+        };
+    }
+
+    if let Some(items) = parse_external_accounts_bundle(&effective_text, fallback_platform) {
+        return ImportPreprocessOutcome::CrossPlatformBundle {
+            items,
+            source_kind: BundleSourceKind::ExternalAccountsExport,
         };
     }
 
     ImportPreprocessOutcome::StandardText(effective_text)
 }
 
-/// 生成跨平台备份包 / `.aphbak` 加密包的预览响应
+/// 生成跨平台备份包 / `.aphbak` 加密包 / 外部多平台导出包的预览响应
 pub fn build_bundle_preview_response(
     items: &[CrossPlatformBundleItem],
-    from_encrypted: bool,
+    source_kind: BundleSourceKind,
 ) -> ApiResult {
     let valid_count = items.iter().filter(|i| i.valid).count();
     let credential_count = items
@@ -533,17 +566,24 @@ pub fn build_bundle_preview_response(
         .count();
     let mut platform_set = Vec::new();
     for item in items {
-        if !platform_set.contains(&item.platform) {
-            platform_set.push(item.platform.clone());
+        if item.valid && normalize_platform_id(&item.platform).is_some() {
+            if !platform_set.contains(&item.platform) {
+                platform_set.push(item.platform.clone());
+            }
         }
     }
     let preview: Vec<Value> = items
         .iter()
         .map(|i| {
+            let platform_name = if normalize_platform_id(&i.platform).is_some() {
+                platform_display_name(&i.platform).to_string()
+            } else {
+                i.platform.clone()
+            };
             json!({
                 "lineNumber": i.line_number,
                 "platform": i.platform,
-                "platformName": platform_display_name(&i.platform),
+                "platformName": platform_name,
                 "email": i.email,
                 "label": i.label,
                 "authMode": i.auth_mode,
@@ -563,25 +603,27 @@ pub fn build_bundle_preview_response(
         "validCount": valid_count,
         "credentialCount": credential_count,
         "isBundle": true,
-        "encryptedBackup": from_encrypted,
+        "encryptedBackup": source_kind.is_encrypted(),
         "requiresPassphrase": false,
         "platforms": platform_set,
         "items": preview,
     }))
 }
 
-/// 执行 `aph-accounts-bundle-v1`（含 `.aphbak` 解密后）跨平台无损分发导入
+/// 执行 `aph-accounts-bundle-v1`（含 `.aphbak` 解密后）及外部 `accounts[].credentials` 导出包跨平台分发导入
 pub async fn import_cross_platform_bundle(
     coord: Arc<HubCoordinator>,
     current_platform: &str,
     items: Vec<CrossPlatformBundleItem>,
     req: &AccountImportRtRequest,
-    from_encrypted: bool,
+    source_kind: BundleSourceKind,
 ) -> ApiResult {
     if items.is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "备份包中没有可导入的账号条目。");
     }
 
+    let from_encrypted = source_kind.is_encrypted();
+    let is_external = source_kind.is_external();
     let skip_verify = req.skip_verify.unwrap_or(false);
     let label_prefix = req
         .label_prefix
@@ -594,11 +636,9 @@ pub async fn import_cross_platform_bundle(
     let mut failed = 0usize;
     let mut results = Vec::with_capacity(items.len());
     let mut touched_platforms: Vec<String> = Vec::new();
-    let mut agy_oauth_candidates = if skip_verify {
-        None
-    } else {
-        resolve_oauth_candidates(&coord).ok()
-    };
+    let mut agy_oauth_candidates_res: Option<
+        Result<Vec<aph_apps::OAuthClientConfig>, aph_apps::OAuthError>,
+    > = None;
 
     for (idx, item) in items.into_iter().enumerate() {
         if !item.valid {
@@ -613,14 +653,46 @@ pub async fn import_cross_platform_bundle(
             continue;
         }
 
-        let target_platform = normalize_platform_id(&item.platform).unwrap_or(current_platform);
+        let target_platform = match normalize_platform_id(&item.platform) {
+            Some(p) => p,
+            None => {
+                failed += 1;
+                results.push(json!({
+                    "lineNumber": item.line_number,
+                    "platform": item.platform,
+                    "ok": false,
+                    "email": item.email,
+                    "message": format!("不支持的目标平台标识: {}", item.platform),
+                }));
+                continue;
+            }
+        };
         let seat_id = platform_primary_seat_id(target_platform);
-        let route_opt = resolve_route_for_seat(&coord, seat_id, req.bound_node_id.as_deref()).ok();
+        let route_res = resolve_route_for_seat(&coord, seat_id, req.bound_node_id.as_deref());
 
         let mut meta = item.provider_meta.clone();
-        if let Some(ref base) = item.api_base_url {
-            meta.entry("api_base_url".to_string())
-                .or_insert_with(|| base.clone());
+        let raw_base = item
+            .api_base_url
+            .as_deref()
+            .or_else(|| meta.get("api_base_url").map(String::as_str))
+            .map(str::to_string);
+        if let Some(base) = raw_base {
+            match validate_custom_api_base_url(&base) {
+                Ok(norm) => {
+                    meta.insert("api_base_url".to_string(), norm);
+                }
+                Err(msg) => {
+                    failed += 1;
+                    results.push(json!({
+                        "lineNumber": item.line_number,
+                        "platform": target_platform,
+                        "ok": false,
+                        "email": item.email,
+                        "message": msg,
+                    }));
+                    continue;
+                }
+            }
         }
 
         let mut email = item.email.clone();
@@ -629,211 +701,405 @@ pub async fn import_cross_platform_bundle(
         let mut refresh_token = item.refresh_token.clone();
         let mut id_token = item.id_token.clone();
         let mut expiry_ts = item.expiry_timestamp;
+        let is_api_key = item.auth_mode.eq_ignore_ascii_case("api_key");
         let mut plan_tier = item.plan_tier.clone().or_else(|| {
-            if item.auth_mode.eq_ignore_ascii_case("api_key") {
+            if is_api_key {
                 Some("API KEY".to_string())
             } else {
                 None
             }
         });
         let mut quota_snap = item.quota.clone();
-        let mut status = if item.auth_mode.eq_ignore_ascii_case("api_key")
-            || access_token.is_some()
-            || !skip_verify
-        {
+        let mut status = if is_api_key {
+            "valid".to_string()
+        } else if is_external {
+            "unverified".to_string()
+        } else if access_token.is_some() || !skip_verify {
             "valid".to_string()
         } else {
             "unverified".to_string()
         };
+        let mut refreshed_ok = false;
 
-        // 仅在未跳过验活、非 API Key 且路由可用时尝试在线刷新验活；若离线恢复则保留备份内全部字段
-        if !skip_verify && !item.auth_mode.eq_ignore_ascii_case("api_key") {
-            if let (Some((landing, relay, iso)), Some(rt)) =
-                (route_opt.as_ref(), refresh_token.clone())
-            {
-                if idx > 0 {
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                }
-                match target_platform {
-                    PLATFORM_ANTIGRAVITY | PLATFORM_GEMINI_CLI => {
-                        if let Some(ref mut candidates) = agy_oauth_candidates {
-                            if let Ok((tok, cfg)) = refresh_token_auto_match(
-                                &coord,
+        // OAuth 在线验活：
+        // - APH 自身备份包允许离线灾备无损还原（失败不丢备份字段）
+        // - 外部导出包在未勾选跳过验活时执行严格验活，失败不假阳性标为 valid 入库
+        if !skip_verify && !is_api_key {
+            let platform_supports_rt_refresh = matches!(
+                target_platform,
+                PLATFORM_ANTIGRAVITY
+                    | PLATFORM_GEMINI_CLI
+                    | PLATFORM_CODEX
+                    | PLATFORM_CLAUDE
+                    | PLATFORM_KIRO
+                    | PLATFORM_CODEBUDDY
+            );
+
+            if let Some(rt) = refresh_token.clone() {
+                let route_triple = match route_res.as_ref() {
+                    Ok(r) => Some(r),
+                    Err(route_err) => {
+                        if is_external && platform_supports_rt_refresh {
+                            failed += 1;
+                            results.push(json!({
+                                "lineNumber": item.line_number,
+                                "platform": target_platform,
+                                "ok": false,
+                                "email": item.email,
+                                "message": HubEventLogger::redact_secrets(route_err),
+                            }));
+                            continue;
+                        }
+                        None
+                    }
+                };
+
+                if let Some((landing, relay, iso)) = route_triple {
+                    if idx > 0 {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                    let mut verify_err: Option<String> = None;
+                    match target_platform {
+                        PLATFORM_ANTIGRAVITY => {
+                            let agy_res = agy_oauth_candidates_res
+                                .get_or_insert_with(|| resolve_oauth_candidates(&coord));
+                            match agy_res {
+                                Ok(candidates) => {
+                                    match refresh_token_auto_match(
+                                        &coord,
+                                        relay.as_ref(),
+                                        landing,
+                                        iso,
+                                        candidates,
+                                        &rt,
+                                    )
+                                    .await
+                                    {
+                                        Ok((tok, cfg)) => {
+                                            let jwt_hint = tok
+                                                .id_token
+                                                .as_deref()
+                                                .and_then(decode_jwt_email_unverified);
+                                            let ui = fetch_google_userinfo(
+                                                &coord.connector,
+                                                relay.as_ref(),
+                                                landing,
+                                                iso,
+                                                &cfg,
+                                                &tok.access_token,
+                                            )
+                                            .await
+                                            .ok();
+                                            if email.is_none() {
+                                                email = ui
+                                                    .as_ref()
+                                                    .map(|u| u.email.clone())
+                                                    .or_else(|| {
+                                                        jwt_hint.as_ref().map(|(e, _)| e.clone())
+                                                    });
+                                            }
+                                            if display_name.is_none() {
+                                                display_name = ui
+                                                    .and_then(|u| u.display_name)
+                                                    .or_else(|| jwt_hint.and_then(|(_, n)| n));
+                                            }
+                                            access_token = Some(tok.access_token);
+                                            if tok.refresh_token.is_some() {
+                                                refresh_token = tok.refresh_token;
+                                            }
+                                            if tok.id_token.is_some() {
+                                                id_token = tok.id_token;
+                                            }
+                                            expiry_ts = Utc::now().timestamp() + tok.expires_in;
+                                            status = "valid".to_string();
+                                            refreshed_ok = true;
+                                            if let Some(q) = best_effort_fetch_agy_quota(
+                                                &coord,
+                                                relay.as_ref(),
+                                                landing,
+                                                iso,
+                                                access_token.as_deref(),
+                                            )
+                                            .await
+                                            {
+                                                if q.plan_tier.is_some() {
+                                                    plan_tier = q.plan_tier.clone();
+                                                }
+                                                quota_snap = Some(q);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            verify_err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    verify_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                        PLATFORM_GEMINI_CLI => {
+                            let pref_aud = id_token.as_deref().and_then(decode_jwt_aud_unverified);
+                            match resolve_gemini_cli_oauth_candidates(&coord, pref_aud.as_deref()) {
+                                Ok(candidates) => {
+                                    match refresh_token_auto_match_with_cache(
+                                        &coord,
+                                        relay.as_ref(),
+                                        landing,
+                                        iso,
+                                        &candidates,
+                                        &rt,
+                                        false,
+                                    )
+                                    .await
+                                    {
+                                        Ok((tok, cfg)) => {
+                                            let jwt_hint = tok
+                                                .id_token
+                                                .as_deref()
+                                                .and_then(decode_jwt_email_unverified);
+                                            let ui = fetch_google_userinfo(
+                                                &coord.connector,
+                                                relay.as_ref(),
+                                                landing,
+                                                iso,
+                                                &cfg,
+                                                &tok.access_token,
+                                            )
+                                            .await
+                                            .ok();
+                                            if email.is_none() {
+                                                email = ui
+                                                    .as_ref()
+                                                    .map(|u| u.email.clone())
+                                                    .or_else(|| {
+                                                        jwt_hint.as_ref().map(|(e, _)| e.clone())
+                                                    });
+                                            }
+                                            if display_name.is_none() {
+                                                display_name = ui
+                                                    .and_then(|u| u.display_name)
+                                                    .or_else(|| jwt_hint.and_then(|(_, n)| n));
+                                            }
+                                            access_token = Some(tok.access_token);
+                                            if tok.refresh_token.is_some() {
+                                                refresh_token = tok.refresh_token;
+                                            }
+                                            if tok.id_token.is_some() {
+                                                id_token = tok.id_token;
+                                            }
+                                            expiry_ts = Utc::now().timestamp() + tok.expires_in;
+                                            status = "valid".to_string();
+                                            refreshed_ok = true;
+                                            if let Some(q) = best_effort_fetch_agy_quota(
+                                                &coord,
+                                                relay.as_ref(),
+                                                landing,
+                                                iso,
+                                                access_token.as_deref(),
+                                            )
+                                            .await
+                                            {
+                                                if q.plan_tier.is_some() {
+                                                    plan_tier = q.plan_tier.clone();
+                                                }
+                                                quota_snap = Some(q);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            verify_err = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    verify_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                        PLATFORM_CODEX => {
+                            match refresh_codex_access_token(
+                                &coord.connector,
                                 relay.as_ref(),
                                 landing,
                                 iso,
-                                candidates,
+                                &rt,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(tok) => {
+                                    let claims = extract_codex_jwt_claims(
+                                        tok.id_token.as_deref(),
+                                        Some(&tok.access_token),
+                                    );
+                                    if email.is_none() {
+                                        email = claims.email;
+                                    }
+                                    if display_name.is_none() {
+                                        display_name = claims.name;
+                                    }
+                                    if let Some(aid) = claims.chatgpt_account_id {
+                                        meta.insert("chatgpt_account_id".to_string(), aid);
+                                    }
+                                    if claims.plan_type.is_some() {
+                                        plan_tier = claims.plan_type;
+                                    }
+                                    access_token = Some(tok.access_token);
+                                    if tok.refresh_token.is_some() {
+                                        refresh_token = tok.refresh_token;
+                                    }
+                                    if tok.id_token.is_some() {
+                                        id_token = tok.id_token;
+                                    }
+                                    expiry_ts = Utc::now().timestamp() + tok.expires_in;
+                                    status = "valid".to_string();
+                                    refreshed_ok = true;
+                                }
+                                Err(e) => {
+                                    verify_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                        PLATFORM_CLAUDE => {
+                            match refresh_claude_access_token(
+                                &coord.connector,
+                                relay.as_ref(),
+                                landing,
+                                iso,
+                                &rt,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok((tok, resolved_email, org_uuid)) => {
+                                    if email.is_none() {
+                                        email = resolved_email;
+                                    }
+                                    if let Some(org) = org_uuid {
+                                        meta.insert("org_uuid".to_string(), org);
+                                    }
+                                    access_token = Some(tok.access_token);
+                                    if tok.refresh_token.is_some() {
+                                        refresh_token = tok.refresh_token;
+                                    }
+                                    expiry_ts = Utc::now().timestamp() + tok.expires_in;
+                                    status = "valid".to_string();
+                                    refreshed_ok = true;
+                                }
+                                Err(e) => {
+                                    verify_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                        PLATFORM_KIRO => {
+                            let reg = meta.get("idc_region").map(String::as_str);
+                            let cid = item.extra_secrets.get("kiro_client_id").map(String::as_str);
+                            let csec = item
+                                .extra_secrets
+                                .get("kiro_client_secret")
+                                .map(String::as_str);
+                            match refresh_kiro_access_token(
+                                &coord.connector,
+                                relay.as_ref(),
+                                landing,
+                                iso,
+                                &rt,
+                                reg,
+                                cid,
+                                csec,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok((at, rt_new, exp_in)) => {
+                                    access_token = Some(at);
+                                    if rt_new.is_some() {
+                                        refresh_token = rt_new;
+                                    }
+                                    expiry_ts = Utc::now().timestamp() + exp_in;
+                                    status = "valid".to_string();
+                                    refreshed_ok = true;
+                                }
+                                Err(e) => {
+                                    verify_err = Some(e.to_string());
+                                }
+                            }
+                        }
+                        PLATFORM_CODEBUDDY => {
+                            let reg = normalize_codebuddy_region(
+                                meta.get("region_edition").map(String::as_str),
+                            );
+                            match refresh_codebuddy_access_token(
+                                &coord.connector,
+                                relay.as_ref(),
+                                landing,
+                                iso,
+                                &reg,
                                 &rt,
                             )
                             .await
                             {
-                                let jwt_hint =
-                                    tok.id_token.as_deref().and_then(decode_jwt_email_unverified);
-                                let ui = fetch_google_userinfo(
-                                    &coord.connector,
-                                    relay.as_ref(),
-                                    landing,
-                                    iso,
-                                    &cfg,
-                                    &tok.access_token,
-                                )
-                                .await
-                                .ok();
-                                if email.is_none() {
-                                    email = ui
-                                        .as_ref()
-                                        .map(|u| u.email.clone())
-                                        .or_else(|| jwt_hint.as_ref().map(|(e, _)| e.clone()));
-                                }
-                                if display_name.is_none() {
-                                    display_name = ui
-                                        .and_then(|u| u.display_name)
-                                        .or_else(|| jwt_hint.and_then(|(_, n)| n));
-                                }
-                                access_token = Some(tok.access_token);
-                                if tok.id_token.is_some() {
-                                    id_token = tok.id_token;
-                                }
-                                expiry_ts = Utc::now().timestamp() + tok.expires_in;
-                                status = "valid".to_string();
-                                if let Some(q) = best_effort_fetch_agy_quota(
-                                    &coord,
-                                    relay.as_ref(),
-                                    landing,
-                                    iso,
-                                    access_token.as_deref(),
-                                )
-                                .await
-                                {
-                                    if q.plan_tier.is_some() {
-                                        plan_tier = q.plan_tier.clone();
+                                Ok(tok) => {
+                                    access_token = Some(tok.access_token);
+                                    if tok.refresh_token.is_some() {
+                                        refresh_token = tok.refresh_token;
                                     }
-                                    quota_snap = Some(q);
+                                    if let Some(d) = tok.domain {
+                                        meta.insert("domain".to_string(), d);
+                                    }
+                                    expiry_ts = tok.expiry_timestamp;
+                                    status = "valid".to_string();
+                                    refreshed_ok = true;
+                                }
+                                Err(e) => {
+                                    verify_err = Some(e.to_string());
                                 }
                             }
                         }
+                        _ => {}
                     }
-                    PLATFORM_CODEX => {
-                        if let Ok(tok) = refresh_codex_access_token(
-                            &coord.connector,
-                            relay.as_ref(),
-                            landing,
-                            iso,
-                            &rt,
-                            None,
-                        )
-                        .await
-                        {
-                            let claims = extract_codex_jwt_claims(
-                                tok.id_token.as_deref(),
-                                Some(&tok.access_token),
-                            );
-                            if email.is_none() {
-                                email = claims.email;
-                            }
-                            if display_name.is_none() {
-                                display_name = claims.name;
-                            }
-                            if let Some(aid) = claims.chatgpt_account_id {
-                                meta.insert("chatgpt_account_id".to_string(), aid);
-                            }
-                            if plan_tier.is_none() {
-                                plan_tier = claims.plan_type;
-                            }
-                            access_token = Some(tok.access_token);
-                            if tok.refresh_token.is_some() {
-                                refresh_token = tok.refresh_token;
-                            }
-                            if tok.id_token.is_some() {
-                                id_token = tok.id_token;
-                            }
-                            expiry_ts = Utc::now().timestamp() + tok.expires_in;
-                            status = "valid".to_string();
-                        }
-                    }
-                    PLATFORM_CLAUDE => {
-                        if let Ok((tok, resolved_email, org_uuid)) = refresh_claude_access_token(
-                            &coord.connector,
-                            relay.as_ref(),
-                            landing,
-                            iso,
-                            &rt,
-                            None,
-                        )
-                        .await
-                        {
-                            if email.is_none() {
-                                email = resolved_email;
-                            }
-                            if let Some(org) = org_uuid {
-                                meta.insert("org_uuid".to_string(), org);
-                            }
-                            access_token = Some(tok.access_token);
-                            if tok.refresh_token.is_some() {
-                                refresh_token = tok.refresh_token;
-                            }
-                            expiry_ts = Utc::now().timestamp() + tok.expires_in;
-                            status = "valid".to_string();
-                        }
-                    }
-                    PLATFORM_KIRO => {
-                        let reg = meta.get("idc_region").map(String::as_str);
-                        let cid = item.extra_secrets.get("kiro_client_id").map(String::as_str);
-                        let csec = item
-                            .extra_secrets
-                            .get("kiro_client_secret")
-                            .map(String::as_str);
-                        if let Ok((at, rt_new, exp_in)) = refresh_kiro_access_token(
-                            &coord.connector,
-                            relay.as_ref(),
-                            landing,
-                            iso,
-                            &rt,
-                            reg,
-                            cid,
-                            csec,
-                            None,
-                        )
-                        .await
-                        {
-                            access_token = Some(at);
-                            if rt_new.is_some() {
-                                refresh_token = rt_new;
-                            }
-                            expiry_ts = Utc::now().timestamp() + exp_in;
-                            status = "valid".to_string();
-                        }
-                    }
-                    PLATFORM_CODEBUDDY => {
-                        let reg = normalize_codebuddy_region(
-                            meta.get("region_edition").map(String::as_str),
-                        );
-                        if let Ok(tok) = refresh_codebuddy_access_token(
-                            &coord.connector,
-                            relay.as_ref(),
-                            landing,
-                            iso,
-                            &reg,
-                            &rt,
-                        )
-                        .await
-                        {
-                            access_token = Some(tok.access_token);
-                            if tok.refresh_token.is_some() {
-                                refresh_token = tok.refresh_token;
-                            }
-                            if let Some(d) = tok.domain {
-                                meta.insert("domain".to_string(), d);
-                            }
-                            expiry_ts = tok.expiry_timestamp;
-                            status = "valid".to_string();
-                        }
-                    }
-                    _ => {}
-                }
 
-                if target_platform != PLATFORM_ANTIGRAVITY && target_platform != PLATFORM_GEMINI_CLI
-                {
+                    if is_external {
+                        if let Some(err_msg) = verify_err {
+                            failed += 1;
+                            results.push(json!({
+                                "lineNumber": item.line_number,
+                                "platform": target_platform,
+                                "ok": false,
+                                "email": item.email,
+                                "message": HubEventLogger::redact_secrets(&err_msg),
+                            }));
+                            continue;
+                        }
+                    }
+
+                    if target_platform != PLATFORM_ANTIGRAVITY
+                        && target_platform != PLATFORM_GEMINI_CLI
+                    {
+                        if let Some(q) = best_effort_fetch_platform_quota(
+                            &coord,
+                            target_platform,
+                            relay.as_ref(),
+                            landing,
+                            iso,
+                            access_token.as_deref(),
+                            &meta,
+                        )
+                        .await
+                        {
+                            if q.plan_tier.is_some() {
+                                plan_tier = q.plan_tier.clone();
+                            }
+                            quota_snap = Some(q);
+                            if is_external {
+                                status = "valid".to_string();
+                                refreshed_ok = true;
+                            }
+                        }
+                    }
+                }
+            } else if is_external && access_token.is_some() {
+                if let Ok((landing, relay, iso)) = route_res.as_ref() {
                     if let Some(q) = best_effort_fetch_platform_quota(
                         &coord,
                         target_platform,
@@ -849,6 +1115,8 @@ pub async fn import_cross_platform_bundle(
                             plan_tier = q.plan_tier.clone();
                         }
                         quota_snap = Some(q);
+                        status = "valid".to_string();
+                        refreshed_ok = true;
                     }
                 }
             }
@@ -869,7 +1137,7 @@ pub async fn import_cross_platform_bundle(
             display_name,
             label: merged_label,
             source: item.source.unwrap_or_else(|| {
-                if item.auth_mode.eq_ignore_ascii_case("api_key") {
+                if is_api_key {
                     "api_key".to_string()
                 } else {
                     "rt".to_string()
@@ -893,7 +1161,7 @@ pub async fn import_cross_platform_bundle(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             status,
-            last_refreshed_at: if !skip_verify {
+            last_refreshed_at: if refreshed_ok {
                 Some(Local::now().fixed_offset())
             } else {
                 None
@@ -930,21 +1198,22 @@ pub async fn import_cross_platform_bundle(
             touched_platforms.push(target_platform.to_string());
         }
         imported += 1;
+        let action_verb = if is_external { "已导入至" } else { "已还原至" };
         results.push(json!({
             "lineNumber": item.line_number,
             "platform": target_platform,
             "ok": true,
             "id": saved.id,
             "email": saved.email,
-            "message": format!("已还原至 {} 账号池", platform_display_name(target_platform)),
+            "message": format!("{action_verb} {} 账号池", platform_display_name(target_platform)),
         }));
     }
 
     coord.bump_revision();
-    let kind_label = if from_encrypted {
-        ".aphbak 加密备份包"
-    } else {
-        "APH 账号备份包"
+    let kind_label = match source_kind {
+        BundleSourceKind::AphEncryptedBackup => ".aphbak 加密备份包",
+        BundleSourceKind::AphBackup => "APH 账号备份包",
+        BundleSourceKind::ExternalAccountsExport => "外部多平台账号导出包",
     };
     HubEventLogger::default_logger().info(
         "ACCOUNT",

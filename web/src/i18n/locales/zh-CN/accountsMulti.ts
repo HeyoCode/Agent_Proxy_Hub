@@ -23,12 +23,12 @@ export const accountsMultiZhCN = {
     },
     codex: {
       oauthBtnLabel: '⊕ OAuth PKCE (:1455)',
-      importHint: '支持 ~/.codex/auth.json、cockpit-tools JSON、纯 OpenAI API Key (sk-...) 或 email----password----2fa----rt',
+      importHint: '支持 ~/.codex/auth.json、accounts[].credentials 导出 JSON、cockpit-tools JSON、纯 OpenAI API Key (sk-...) 或 email----password----2fa----rt',
       quotaHeadPrefix: '官方 wham/usage 实时配额',
     },
     claude: {
       oauthBtnLabel: '⊕ OAuth PKCE 授权',
-      importHint: '支持 ~/.claude/.credentials.json、sk-ant-... API Key、BaseURL|sk-ant-... 或带密码/2FA 的分隔行',
+      importHint: '支持 ~/.claude/.credentials.json、~/.claude/settings.json、~/.claude.json (primaryApiKey)、sk-ant-... API Key、BaseURL|sk-ant-... 或带密码/2FA 的分隔行',
       quotaHeadPrefix: '官方 /api/oauth/usage 实时配额',
     },
     geminiCli: {
