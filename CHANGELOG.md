@@ -2,6 +2,20 @@
 
 All notable changes to **Agent Proxy Hub** are documented in this file.
 
+## [v2.9.3] - 2026-12-24
+
+### ✨ 多平台外部导出包兼容、Claude 导入增强与 Gemini CLI 独立 OAuth 刷新加固
+- **兼容外部多平台凭据导出包与 Codex 标准 `auth.json`**：
+  - 新增外部 `accounts[].credentials` 多平台导出包自动识别与跨平台分发导入，保留原始平台校验、严格在线验活与 `api_base_url` 安全门禁，并消除非 RT 刷新平台（Cursor / Copilot / Windsurf / Zed / Trae）校验失败时的假阳性 `valid` 标记。
+  - 优化 Codex `~/.codex/auth.json` 读写（补齐 `auth_mode` 与 JWT 过期时间/订阅等级解析），同步完善前端单平台/跨平台导入提示与三语说明。
+- **扩展 Claude Code 导入与本地识别兼容**：
+  - 新增兼容 `~/.claude.json`（`primaryApiKey`）与 `~/.claude/settings.json`（`env` 内 `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL`）直接导入及本地兜底扫描，切换写盘时仍遵循新版 `~/.claude/settings.json` 规范。
+- **Gemini CLI 独立 OAuth 客户端探测与防串号刷新闭环**：
+  - 遵循零第三方 `client_secret` 硬编码原则，支持按环境变量、`~/.agent-proxy-hub/gemini_cli_oauth_client.json` / `~/.gemini/oauth_client.json` 及本机 `@google/gemini-cli`（含 Windows 含空格 shim、pnpm 符号链接及进程级缓存）自动发现专属客户端，并补齐标准 `expiry_date` 解析与 `refresh_token` 轮换回写。
+  - 全面隔离 Gemini CLI 与 Antigravity 的 OAuth 凭据与授权 Scope（`cloud-platform / userinfo / openid`），新增 `id_token.aud` 精确匹配门禁：缺少匹配客户端时直接明确提示而不拿 Antigravity 客户端盲刷，彻底杜绝健康账号误标 `revoked` 及跨客户端重复试探。
+
+---
+
 ## [v2.9.2] - 2026-12-19
 
 ### ✨ 独立线路池排序与验真增强、Antigravity Unified 切号修复、出口离线主动预警及全链路安全加固
