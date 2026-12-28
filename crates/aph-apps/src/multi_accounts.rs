@@ -495,6 +495,7 @@ pub struct CodexJwtClaims {
     pub name: Option<String>,
     pub chatgpt_account_id: Option<String>,
     pub plan_type: Option<String>,
+    pub subscription_active_until: Option<String>,
     pub exp: i64,
 }
 
@@ -541,6 +542,12 @@ pub fn extract_codex_jwt_claims(id_token: Option<&str>, access_token: Option<&st
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_ascii_uppercase());
+            }
+            if claims.subscription_active_until.is_none() {
+                claims.subscription_active_until = auth_obj
+                    .get("chatgpt_subscription_active_until")
+                    .and_then(Value::as_str)
+                    .and_then(|s| aph_core::normalize_membership_expires_at(s).ok());
             }
         }
         if claims.exp <= 0 {
@@ -907,9 +914,25 @@ pub fn parse_codex_wham_quota_snapshot(body: &str, now_ts: i64) -> Option<Accoun
         return None;
     }
 
+    let subscription_expires_at = val
+        .get("subscription_active_until")
+        .or_else(|| val.get("chatgpt_subscription_active_until"))
+        .or_else(|| val.get("current_period_end"))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| aph_core::normalize_membership_expires_at(s).ok())
+                .or_else(|| {
+                    v.as_i64().and_then(|n| {
+                        let ts = if n > 10_000_000_000 { n / 1000 } else { n };
+                        aph_core::format_unix_ts_as_date(ts)
+                    })
+                })
+        });
+
     Some(AccountQuotaSnapshot {
         plan_tier,
         plan_label,
+        subscription_expires_at,
         buckets,
         source: "codex_wham".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),
@@ -1047,6 +1070,9 @@ pub fn read_local_codex_credential(
     let mut meta = BTreeMap::new();
     if let Some(aid) = account_id.or(claims.chatgpt_account_id) {
         meta.insert("chatgpt_account_id".to_string(), aid);
+    }
+    if let Some(until) = claims.subscription_active_until {
+        meta.insert("subscription_active_until".to_string(), until);
     }
     let auth_mode = if access_token.is_none() && refresh_token.is_none() && api_key.is_some() {
         "api_key".to_string()
@@ -1539,6 +1565,7 @@ pub fn parse_claude_usage_quota_snapshot(body: &str, now_ts: i64) -> Option<Acco
     Some(AccountQuotaSnapshot {
         plan_tier,
         plan_label,
+        subscription_expires_at: None,
         buckets,
         source: "claude_oauth".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),
@@ -3220,6 +3247,11 @@ pub(crate) fn parse_platform_json_item_inner(
         if !meta.contains_key("chatgpt_account_id") {
             if let Some(aid) = claims.chatgpt_account_id {
                 meta.insert("chatgpt_account_id".to_string(), aid);
+            }
+        }
+        if !meta.contains_key("subscription_active_until") {
+            if let Some(until) = claims.subscription_active_until {
+                meta.insert("subscription_active_until".to_string(), until);
             }
         }
         if expiry_timestamp <= 0 {

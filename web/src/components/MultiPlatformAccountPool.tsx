@@ -10,13 +10,15 @@ import {
   api,
   formatQuotaBucketResetLabel,
   normalizeAgyQuotaBuckets,
-  seatIdToAccountPlatform
+  seatIdToAccountPlatform,
+  shiftMembershipDateByMonths
 } from '../api';
 import { useI18n } from '../i18n';
 import { AccountExportModal } from './AccountExportModal';
 import { AgyVerifyFocusTarget, AntigravityAccountPool } from './AntigravityAccountPool';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { SeatBrandIcon } from './Icons';
+import { MembershipExpiryRow } from './MembershipExpiryRow';
 import { TierBadge } from './TierBadge';
 import { maskApiKeyValue, maskEmail, maskGeneric, maskIp, maskSensitiveText, maskUrlHost } from '../privacy';
 import {
@@ -727,6 +729,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
   const [editTarget, setEditTarget] = useState<AccountPublicDto | null>(null);
   const [editLabel, setEditLabel] = useState('');
   const [editPlanTier, setEditPlanTier] = useState('');
+  const [editMembershipExpires, setEditMembershipExpires] = useState('');
   const [editApiKey, setEditApiKey] = useState('');
   const [editApiBaseUrl, setEditApiBaseUrl] = useState('');
   const [editModelOverride, setEditModelOverride] = useState('');
@@ -1329,6 +1332,7 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     setEditTarget(acct);
     setEditLabel(acct.label ?? '');
     setEditPlanTier(acct.planTier ?? '');
+    setEditMembershipExpires(acct.membershipExpiresAt ?? '');
     setEditApiKey('');
     setEditApiBaseUrl(acct.providerMeta?.api_base_url ?? '');
     setEditModelOverride(acct.providerMeta?.model_override ?? '');
@@ -1339,13 +1343,38 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
     );
   }
 
+  async function handleUpdateMembershipExpiry(acct: AccountPublicDto, nextDate: string | null) {
+    setBusyId(acct.id);
+    try {
+      await api.updatePlatformAccount(
+        activePlatform,
+        acct.id,
+        nextDate
+          ? { membershipExpiresAt: nextDate }
+          : { clearMembershipExpiresAt: true }
+      );
+      await onReload();
+      onToast(nextDate ? t('accountsMulti.toast.membershipUpdated') : t('accountsMulti.toast.membershipCleared'));
+    } catch (err) {
+      onToast(err instanceof Error ? maskSensitiveText(translateBackend(err.message), privacyMode) : t('accountsMulti.toast.membershipSaveFailed'));
+      throw err;
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleSaveEdit() {
     if (!editTarget || editSaving) return;
     setEditSaving(true);
     try {
+      const prevExp = (editTarget.membershipExpiresAt ?? '').trim();
+      const trimmedExp = editMembershipExpires.trim();
+      const expChanged = trimmedExp !== prevExp;
       const payload: Parameters<typeof api.updatePlatformAccount>[2] = {
         label: editLabel.trim(),
-        planTier: editPlanTier.trim() || undefined
+        planTier: editPlanTier.trim() || undefined,
+        membershipExpiresAt: expChanged && trimmedExp ? trimmedExp : undefined,
+        clearMembershipExpiresAt: expChanged && !trimmedExp ? true : undefined
       };
       if (editTarget.authMode === 'api_key' || spec.supportsApiKey) {
         if (editApiKey.trim()) payload.apiKey = editApiKey.trim();
@@ -2342,6 +2371,27 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                       </div>
                     </div>
 
+                    {/* 会员到期时间（支持行内快捷设置与临期提醒） */}
+                    <MembershipExpiryRow
+                      value={acct.membershipExpiresAt}
+                      nowMs={clockNowMs}
+                      locale={locale}
+                      disabled={isBusy}
+                      labels={{
+                        label: t('accountsMulti.card.membershipLabel'),
+                        unset: t('accountsMulti.card.membershipUnset'),
+                        setBtn: t('accountsMulti.card.membershipSetBtn'),
+                        editBtn: t('accountsMulti.card.membershipEditBtn'),
+                        quick1m: t('accountsMulti.card.membershipQuick1m'),
+                        quick1y: t('accountsMulti.card.membershipQuick1y'),
+                        clearBtn: t('accountsMulti.card.membershipClearBtn'),
+                        saveBtn: t('accountsMulti.card.membershipSaveBtn'),
+                        cancelAria: t('common.actions.cancel'),
+                        dateAria: t('accountsMulti.card.membershipDateAria')
+                      }}
+                      onSave={nextDate => handleUpdateMembershipExpiry(acct, nextDate)}
+                    />
+
                     {(() => {
                       const risk = evaluateAccountRouteRisk(acct, seat, data.nodes);
                       if (!risk.isOfflineOrDisabled || !risk.effectiveNode) return null;
@@ -3103,6 +3153,42 @@ export const MultiPlatformAccountPool: React.FC<Props> = ({
                     placeholder={t('accountsMulti.editModal.planTierPlaceholder')}
                     value={editPlanTier}
                     onChange={e => setEditPlanTier(e.target.value)}
+                  />
+                </div>
+                <div className="agy-field">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <label className="agy-field-label">{t('accountsMulti.editModal.membershipLabel')}</label>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <button
+                        type="button"
+                        className="vault-tiny-btn"
+                        onClick={() => setEditMembershipExpires(shiftMembershipDateByMonths(editMembershipExpires, 1))}
+                      >
+                        {t('accountsMulti.card.membershipQuick1m')}
+                      </button>
+                      <button
+                        type="button"
+                        className="vault-tiny-btn"
+                        onClick={() => setEditMembershipExpires(shiftMembershipDateByMonths(editMembershipExpires, 12))}
+                      >
+                        {t('accountsMulti.card.membershipQuick1y')}
+                      </button>
+                      {editMembershipExpires && (
+                        <button
+                          type="button"
+                          className="vault-tiny-btn is-danger"
+                          onClick={() => setEditMembershipExpires('')}
+                        >
+                          {t('accountsMulti.editModal.membershipClear')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    type="date"
+                    className="nordic-input mono"
+                    value={editMembershipExpires}
+                    onChange={e => setEditMembershipExpires(e.target.value)}
                   />
                 </div>
                 {(editTarget.authMode === 'api_key' || spec.supportsApiKey) && (

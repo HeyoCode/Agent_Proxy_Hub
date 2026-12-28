@@ -352,6 +352,7 @@ pub fn parse_windsurf_quota_snapshot(
     let snap = AccountQuotaSnapshot {
         plan_tier: Some(plan_tier),
         plan_label: Some(raw_plan_name),
+        subscription_expires_at: None,
         buckets,
         source: "oauth_api".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),
@@ -852,6 +853,7 @@ pub fn parse_zed_user_and_quota(
     let snap = AccountQuotaSnapshot {
         plan_tier: Some(plan_tier),
         plan_label: Some(plan_label),
+        subscription_expires_at: None,
         buckets,
         source: "oauth_api".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),
@@ -1383,6 +1385,7 @@ pub fn parse_trae_quota_snapshot(
     AccountQuotaSnapshot {
         plan_tier: Some(plan_tier),
         plan_label: Some(plan_label),
+        subscription_expires_at: None,
         buckets,
         source: "oauth_api".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),
@@ -2047,6 +2050,7 @@ pub fn parse_codebuddy_quota_snapshot(
     AccountQuotaSnapshot {
         plan_tier: Some(plan_tier),
         plan_label: Some(plan_label),
+        subscription_expires_at: None,
         buckets,
         source: "oauth_api".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),

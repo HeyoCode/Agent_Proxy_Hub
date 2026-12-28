@@ -8,10 +8,12 @@ import {
   api,
   formatCompactTokens,
   formatQuotaBucketResetLabel,
-  normalizeAgyQuotaBuckets
+  normalizeAgyQuotaBuckets,
+  shiftMembershipDateByMonths
 } from '../api';
 import { AccountExportModal } from './AccountExportModal';
 import { CustomSelect, SelectOption } from './CustomSelect';
+import { MembershipExpiryRow } from './MembershipExpiryRow';
 import { TierBadge } from './TierBadge';
 import { maskEmail, maskIp, maskSensitiveText } from '../privacy';
 import { useI18n } from '../i18n';
@@ -230,6 +232,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
   const [editAccount, setEditAccount] = useState<AccountPublicDto | null>(null);
   const [editLabel, setEditLabel] = useState('');
   const [editPlanTier, setEditPlanTier] = useState('');
+  const [editMembershipExpires, setEditMembershipExpires] = useState('');
   const [editPassword, setEditPassword] = useState('');
   const [editClearPassword, setEditClearPassword] = useState(false);
   const [editRecovery, setEditRecovery] = useState('');
@@ -324,7 +327,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
         return false;
       }
       if (!kw) return true;
-      return `${a.email} ${a.label ?? ''} ${a.displayName ?? ''}`.toLowerCase().includes(kw);
+      return `${a.email} ${a.label ?? ''} ${a.displayName ?? ''} ${a.membershipExpiresAt ?? ''}`.toLowerCase().includes(kw);
     });
   }, [accounts, searchText, statusFilter]);
 
@@ -971,6 +974,7 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     setEditAccount(acct);
     setEditLabel(acct.label ?? '');
     setEditPlanTier(acct.planTier ?? '');
+    setEditMembershipExpires(acct.membershipExpiresAt ?? '');
     setEditPassword('');
     setEditClearPassword(false);
     setEditRecovery('');
@@ -979,15 +983,39 @@ export const AntigravityAccountPool: React.FC<Props> = ({
     setEditClearTotp(false);
   }
 
+  async function handleUpdateMembershipExpiry(acct: AccountPublicDto, nextDate: string | null) {
+    setBusyId(acct.id);
+    try {
+      await api.updateAgyAccount(
+        acct.id,
+        nextDate
+          ? { membershipExpiresAt: nextDate }
+          : { clearMembershipExpiresAt: true }
+      );
+      await onReload();
+      onToast(nextDate ? t('accountsAgy.toast.membershipUpdated') : t('accountsAgy.toast.membershipCleared'));
+    } catch (err) {
+      onToast(err instanceof Error ? formatBackendMsg(err.message) : t('accountsAgy.toast.membershipSaveFailed'));
+      throw err;
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function handleSaveEdit(e: React.FormEvent) {
     e.preventDefault();
     if (!editAccount || savingEdit) return;
     setSavingEdit(true);
     try {
+      const prevExp = (editAccount.membershipExpiresAt ?? '').trim();
+      const trimmedExp = editMembershipExpires.trim();
+      const expChanged = trimmedExp !== prevExp;
       await api.updateAgyAccount(editAccount.id, {
         label: editLabel,
         planTier: editPlanTier || undefined,
         clearPlanTier: !editPlanTier ? true : undefined,
+        membershipExpiresAt: expChanged && trimmedExp ? trimmedExp : undefined,
+        clearMembershipExpiresAt: expChanged && !trimmedExp ? true : undefined,
         accountPassword: editPassword ? editPassword : undefined,
         clearPassword: editClearPassword || undefined,
         recoveryEmail: editRecovery ? editRecovery : undefined,
@@ -1561,6 +1589,27 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                     />
                   </div>
                 </div>
+
+                {/* 会员到期时间（支持卡片行内快捷设置与临期提醒） */}
+                <MembershipExpiryRow
+                  value={acct.membershipExpiresAt}
+                  nowMs={clockNowMs}
+                  locale={locale}
+                  disabled={isBusy}
+                  labels={{
+                    label: t('accountsAgy.card.membershipLabel'),
+                    unset: t('accountsAgy.card.membershipUnset'),
+                    setBtn: t('accountsAgy.card.membershipSetBtn'),
+                    editBtn: t('accountsAgy.card.membershipEditBtn'),
+                    quick1m: t('accountsAgy.card.membershipQuick1m'),
+                    quick1y: t('accountsAgy.card.membershipQuick1y'),
+                    clearBtn: t('accountsAgy.card.membershipClearBtn'),
+                    saveBtn: t('accountsAgy.card.membershipSaveBtn'),
+                    cancelAria: t('common.actions.cancel'),
+                    dateAria: t('accountsAgy.card.membershipDateAria')
+                  }}
+                  onSave={nextDate => handleUpdateMembershipExpiry(acct, nextDate)}
+                />
 
                 {(() => {
                   const risk = evaluateAccountRouteRisk(acct, agySeat, data.nodes);
@@ -2291,6 +2340,46 @@ export const AntigravityAccountPool: React.FC<Props> = ({
                   <option value="PRO">PRO</option>
                   <option value="FREE">FREE</option>
                 </select>
+              </div>
+            </div>
+
+            <div className="agy-field">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <label className="agy-field-label">{t('accountsAgy.edit.membershipLabel')}</label>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <button
+                    type="button"
+                    className="vault-tiny-btn"
+                    onClick={() => setEditMembershipExpires(shiftMembershipDateByMonths(editMembershipExpires, 1))}
+                  >
+                    {t('accountsAgy.card.membershipQuick1m')}
+                  </button>
+                  <button
+                    type="button"
+                    className="vault-tiny-btn"
+                    onClick={() => setEditMembershipExpires(shiftMembershipDateByMonths(editMembershipExpires, 12))}
+                  >
+                    {t('accountsAgy.card.membershipQuick1y')}
+                  </button>
+                  {editMembershipExpires && (
+                    <button
+                      type="button"
+                      className="vault-tiny-btn is-danger"
+                      onClick={() => setEditMembershipExpires('')}
+                    >
+                      {t('accountsAgy.edit.membershipClear')}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <input
+                type="date"
+                className="nordic-input mono"
+                value={editMembershipExpires}
+                onChange={e => setEditMembershipExpires(e.target.value)}
+              />
+              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {t('accountsAgy.edit.membershipHint')}
               </div>
             </div>
 

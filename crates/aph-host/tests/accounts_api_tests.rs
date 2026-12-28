@@ -1501,6 +1501,7 @@ async fn account_export_formats_security_and_encrypted_roundtrip_e2e() {
         source: "oauth".to_string(),
         auth_mode: "oauth".to_string(),
         plan_tier: Some("ULTRA".to_string()),
+        membership_expires_at: Some("2027-05-20".to_string()),
         refresh_token: Some("1//0g_EXPORT_E2E_AGY_REFRESH_TOKEN".to_string()),
         access_token: Some("ya29.SHORT_LIVED_AGY_AT".to_string()),
         id_token: Some("eyJ.agy.idtoken.e2e".to_string()),
@@ -1512,6 +1513,7 @@ async fn account_export_formats_security_and_encrypted_roundtrip_e2e() {
         quota: Some(AccountQuotaSnapshot {
             plan_tier: Some("ULTRA".to_string()),
             plan_label: Some("Google AI Ultra".to_string()),
+            subscription_expires_at: None,
             buckets: vec![
                 AccountQuotaBucket {
                     key: "gemini:5h".to_string(),
@@ -1802,6 +1804,7 @@ async fn account_export_formats_security_and_encrypted_roundtrip_e2e() {
         assert_eq!(r_agy.recovery_email.as_deref(), Some("recover.alice@outlook.com"));
         assert_eq!(r_agy.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
         assert_eq!(r_agy.plan_tier.as_deref(), Some("ULTRA"));
+        assert_eq!(r_agy.membership_expires_at.as_deref(), Some("2027-05-20"));
 
         let r_cur = doc.accounts.iter().find(|a| a.platform == "cursor").expect("restored cursor");
         assert_eq!(
@@ -4067,5 +4070,140 @@ async fn gemini_cli_aud_mismatch_prevents_false_revoke_and_external_non_rt_no_fa
     }
 
     mock_handle.abort();
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn account_membership_expires_at_patch_validate_persist_and_clear() {
+    use aph_core::{AccountQuotaSnapshot, HubStateStore, ManagedAccount};
+
+    let tmp_hub = tempfile::tempdir().expect("hub dir");
+    let tmp_home = tempfile::tempdir().expect("home dir");
+    let store = HubStateStore::new(Some(tmp_hub.path())).expect("init store");
+    let mut init_doc = store.load_or_create_default().expect("default doc");
+    for s in &mut init_doc.seats {
+        s.enabled = false;
+    }
+
+    let agy = ManagedAccount {
+        id: "acct_mem_agy".to_string(),
+        platform: "antigravity".to_string(),
+        email: "member.agy@gmail.com".to_string(),
+        plan_tier: Some("PRO".to_string()),
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let codex = ManagedAccount {
+        id: "acct_mem_codex".to_string(),
+        platform: "codex".to_string(),
+        email: "member.codex@openai.test".to_string(),
+        plan_tier: Some("PLUS".to_string()),
+        quota: Some(AccountQuotaSnapshot {
+            plan_tier: Some("PLUS".to_string()),
+            subscription_expires_at: Some("2027-02-10".to_string()),
+            ..AccountQuotaSnapshot::default()
+        }),
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    init_doc.accounts = vec![agy, codex];
+    store.save(&init_doc).expect("save seeded doc");
+
+    let srv = start_hub_server(HubHostOptions {
+        custom_hub_dir: Some(tmp_hub.path().to_path_buf()),
+        custom_user_home: Some(tmp_home.path().to_path_buf()),
+        custom_wwwroot: None,
+        verify_port: None,
+        override_bind_port: Some(0),
+        ..HubHostOptions::default()
+    })
+    .await
+    .expect("start hub");
+    let base = srv.base_url();
+    let client = authed_client(srv.api_token());
+
+    // 1. 非法/畸形日期必须返回 400
+    for bad in ["2026-02-30", "2027-01-24Tinvalid", "+2027-01-24", "2027-01-24 trailing"] {
+        let bad_resp = client
+            .patch(format!("{base}/api/accounts/antigravity/acct_mem_agy"))
+            .json(&json!({ "membershipExpiresAt": bad }))
+            .send()
+            .await
+            .expect("patch invalid date");
+        assert_eq!(bad_resp.status().as_u16(), 400, "应拒绝畸形日期: {bad}");
+    }
+
+    // 2. 合法日期成功保存并在编辑其他字段时保持不被误清
+    let set_resp: Value = client
+        .patch(format!("{base}/api/accounts/antigravity/acct_mem_agy"))
+        .json(&json!({ "membershipExpiresAt": "2027/1/9" }))
+        .send()
+        .await
+        .expect("patch valid date")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(set_resp["membershipExpiresAt"], "2027-01-09");
+
+    let keep_resp: Value = client
+        .patch(format!("{base}/api/accounts/antigravity/acct_mem_agy"))
+        .json(&json!({ "label": "年卡主力" }))
+        .send()
+        .await
+        .expect("patch label only")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(keep_resp["label"], "年卡主力");
+    assert_eq!(keep_resp["membershipExpiresAt"], "2027-01-09");
+
+    // 3. 显式清空后返回空值（含多平台同步清空上游自动回退值）
+    let clear_agy: Value = client
+        .patch(format!("{base}/api/accounts/antigravity/acct_mem_agy"))
+        .json(&json!({ "clearMembershipExpiresAt": true }))
+        .send()
+        .await
+        .expect("clear agy expiry")
+        .json()
+        .await
+        .expect("json");
+    assert!(clear_agy.get("membershipExpiresAt").is_none() || clear_agy["membershipExpiresAt"].is_null());
+
+    let clear_codex: Value = client
+        .patch(format!("{base}/api/accounts/codex/acct_mem_codex"))
+        .json(&json!({ "clearMembershipExpiresAt": true }))
+        .send()
+        .await
+        .expect("clear codex expiry")
+        .json()
+        .await
+        .expect("json");
+    assert!(clear_codex.get("membershipExpiresAt").is_none() || clear_codex["membershipExpiresAt"].is_null());
+
+    // 4. 模拟后台刷新再次写回上游自动字段：已显式清空的账号不得复活；手动重新设置后恢复生效
+    {
+        let mut d = srv.coordinator.doc.lock().unwrap();
+        let codex_mut = d.accounts.iter_mut().find(|a| a.id == "acct_mem_codex").unwrap();
+        codex_mut
+            .provider_meta
+            .insert("subscription_active_until".to_string(), "2027-03-01".to_string());
+        codex_mut.quota = Some(AccountQuotaSnapshot {
+            plan_tier: Some("PLUS".to_string()),
+            subscription_expires_at: Some("2027-03-01".to_string()),
+            ..AccountQuotaSnapshot::default()
+        });
+        assert!(codex_mut.to_public_dto(None, None).membership_expires_at.is_none());
+    }
+    let reset_codex: Value = client
+        .patch(format!("{base}/api/accounts/codex/acct_mem_codex"))
+        .json(&json!({ "membershipExpiresAt": "2027-12-31" }))
+        .send()
+        .await
+        .expect("reset codex expiry")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(reset_codex["membershipExpiresAt"], "2027-12-31");
+
     srv.shutdown();
 }

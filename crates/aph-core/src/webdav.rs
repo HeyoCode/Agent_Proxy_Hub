@@ -176,31 +176,54 @@ impl WebDavSyncService {
         let mut merged = Vec::with_capacity(remote.len());
         for rem in remote {
             let mut out = rem.clone();
-            if !rem.auth_mode.eq_ignore_ascii_case("api_key") {
-                let matched_local = local.iter().find(|loc| {
-                    if loc.id == rem.id {
-                        return true;
-                    }
-                    if !loc.platform.eq_ignore_ascii_case(&rem.platform)
-                        || loc.auth_mode.eq_ignore_ascii_case("api_key")
-                    {
-                        return false;
-                    }
-                    let same_region = loc
+            let matched_local = local.iter().find(|loc| {
+                if loc.id == rem.id {
+                    return true;
+                }
+                if rem.auth_mode.eq_ignore_ascii_case("api_key")
+                    || loc.auth_mode.eq_ignore_ascii_case("api_key")
+                {
+                    return false;
+                }
+                if !loc.platform.eq_ignore_ascii_case(&rem.platform) {
+                    return false;
+                }
+                let same_region = loc
+                    .provider_meta
+                    .get("region_edition")
+                    .map(|s| s.to_ascii_lowercase())
+                    == rem
                         .provider_meta
                         .get("region_edition")
-                        .map(|s| s.to_ascii_lowercase())
-                        == rem
-                            .provider_meta
-                            .get("region_edition")
-                            .map(|s| s.to_ascii_lowercase());
-                    same_region
-                        && !is_placeholder(&loc.email)
-                        && !is_placeholder(&rem.email)
-                        && loc.email.eq_ignore_ascii_case(&rem.email)
-                });
+                        .map(|s| s.to_ascii_lowercase());
+                same_region
+                    && !is_placeholder(&loc.email)
+                    && !is_placeholder(&rem.email)
+                    && loc.email.eq_ignore_ascii_case(&rem.email)
+            });
 
-                if let Some(loc) = matched_local {
+            if let Some(loc) = matched_local {
+                // 无论 Token 新旧及认证模式，若云端未记录会员到期时间且未显式清空，保留本机已设置的到期时间
+                let rem_suppressed = out
+                    .provider_meta
+                    .get("membership_expires_suppressed")
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false);
+                if !rem_suppressed
+                    && out
+                        .membership_expires_at
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                    && loc
+                        .membership_expires_at
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    out.membership_expires_at = loc.membership_expires_at.clone();
+                    out.provider_meta.remove("membership_expires_suppressed");
+                }
+
+                if !rem.auth_mode.eq_ignore_ascii_case("api_key") {
                     let loc_has_tok = loc
                         .refresh_token
                         .as_deref()

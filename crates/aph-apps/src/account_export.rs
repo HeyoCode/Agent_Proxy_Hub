@@ -225,6 +225,8 @@ pub struct ExportedAccountRecord {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_expires_at: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_active: bool,
@@ -301,6 +303,7 @@ pub struct CrossPlatformBundleItem {
     pub auth_mode: String,
     pub source: Option<String>,
     pub plan_tier: Option<String>,
+    pub membership_expires_at: Option<String>,
     pub refresh_token: Option<String>,
     pub access_token: Option<String>,
     pub id_token: Option<String>,
@@ -443,6 +446,7 @@ fn build_exported_record(
             .plan_tier
             .clone()
             .or_else(|| acct.quota.as_ref().and_then(|q| q.plan_tier.clone())),
+        membership_expires_at: acct.effective_membership_expires_at(),
         status: acct.status.clone(),
         is_active: active_ids.contains(&acct.id),
         bound_node_name,
@@ -690,6 +694,7 @@ fn render_csv_content(
             "备注",
             "认证方式",
             "订阅等级",
+            "会员到期",
             "状态",
             "5h余量%",
             "7d余量%",
@@ -706,6 +711,7 @@ fn render_csv_content(
             "备注",
             "认证方式",
             "订阅等级",
+            "会员到期",
             "状态",
             "5h余量%",
             "7d余量%",
@@ -719,6 +725,7 @@ fn render_csv_content(
             "备注",
             "认证方式",
             "订阅等级",
+            "会员到期",
             "状态",
             "5h余量%",
             "7d余量%",
@@ -752,6 +759,7 @@ fn render_csv_content(
             rec.label.clone().unwrap_or_default(),
             rec.auth_mode.clone(),
             rec.plan_tier.clone().unwrap_or_default(),
+            rec.membership_expires_at.clone().unwrap_or_default(),
             status_label,
             q5,
             q7,
@@ -1041,6 +1049,13 @@ pub fn parse_aph_accounts_bundle(
         let label = get_s(&["label", "name", "remark"]);
         let source = get_s(&["source"]);
         let plan_tier = get_s(&["plan_tier", "planTier"]);
+        let membership_expires_at = get_s(&[
+            "membership_expires_at",
+            "membershipExpiresAt",
+            "subscription_expires_at",
+            "subscriptionExpiresAt",
+        ])
+        .and_then(|s| aph_core::normalize_membership_expires_at(&s).ok());
         let refresh_token = get_s(&["refresh_token", "refreshToken"]);
         let access_token = get_s(&["access_token", "accessToken"]);
         let id_token = get_s(&["id_token", "idToken"]);
@@ -1132,6 +1147,7 @@ pub fn parse_aph_accounts_bundle(
             auth_mode,
             source,
             plan_tier,
+            membership_expires_at,
             refresh_token,
             access_token,
             id_token,
@@ -1191,6 +1207,7 @@ pub fn parse_external_accounts_bundle(
                 auth_mode: "oauth".to_string(),
                 source: None,
                 plan_tier: None,
+                membership_expires_at: None,
                 refresh_token: None,
                 access_token: None,
                 id_token: None,
@@ -1237,6 +1254,7 @@ pub fn parse_external_accounts_bundle(
                         auth_mode: "oauth".to_string(),
                         source: None,
                         plan_tier: None,
+                        membership_expires_at: None,
                         refresh_token: None,
                         access_token: None,
                         id_token: None,
@@ -1264,6 +1282,13 @@ pub fn parse_external_accounts_bundle(
             item,
             false,
         );
+        let ext_membership_expires = obj
+            .get("membership_expires_at")
+            .or_else(|| obj.get("membershipExpiresAt"))
+            .or_else(|| obj.get("subscription_expires_at"))
+            .or_else(|| obj.get("extra").and_then(|e| e.get("membership_expires_at")))
+            .and_then(Value::as_str)
+            .and_then(|s| aph_core::normalize_membership_expires_at(s).ok());
         out.push(CrossPlatformBundleItem {
             line_number: parsed.line_number,
             platform: resolved_plat.to_string(),
@@ -1273,6 +1298,7 @@ pub fn parse_external_accounts_bundle(
             auth_mode: parsed.auth_mode,
             source: None,
             plan_tier: parsed.plan_tier,
+            membership_expires_at: ext_membership_expires,
             refresh_token: parsed.refresh_token,
             access_token: parsed.access_token,
             id_token: parsed.id_token,
@@ -1464,6 +1490,7 @@ mod tests {
             source: "oauth".to_string(),
             auth_mode: "oauth".to_string(),
             plan_tier: Some("ULTRA".to_string()),
+            membership_expires_at: Some("2027-01-24".to_string()),
             refresh_token: Some("1//0g_SAMPLE_AGY_REFRESH_TOKEN_123456".to_string()),
             access_token: Some("ya29.SHORT_LIVED_ACCESS_TOKEN".to_string()),
             id_token: Some("eyJ.agy.idtoken".to_string()),
@@ -1476,6 +1503,7 @@ mod tests {
             quota: Some(AccountQuotaSnapshot {
                 plan_tier: Some("ULTRA".to_string()),
                 plan_label: Some("Google AI Ultra".to_string()),
+                subscription_expires_at: None,
                 buckets: vec![
                     AccountQuotaBucket {
                         key: "gemini:5h".to_string(),
@@ -1598,6 +1626,7 @@ mod tests {
         let parsed = parse_aph_accounts_bundle(&rendered.content, "antigravity").expect("parse bundle");
         assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[0].platform, "antigravity");
+        assert_eq!(parsed[0].membership_expires_at.as_deref(), Some("2027-01-24"));
         assert_eq!(parsed[0].account_password.as_deref(), Some("SuperSecret#2026"));
         assert_eq!(parsed[0].recovery_email.as_deref(), Some("backup@outlook.com"));
         assert_eq!(parsed[0].totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
@@ -1663,6 +1692,7 @@ mod tests {
         assert!(csv_redacted.content.contains("'=C***@evil.com"));
         assert!(csv_redacted.content.contains("88%"));
         assert!(csv_redacted.content.contains("64%"));
+        assert!(csv_redacted.content.contains("2027-01-24"));
     }
 
     #[test]

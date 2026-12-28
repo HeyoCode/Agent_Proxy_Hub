@@ -376,6 +376,7 @@ pub fn parse_cursor_dashboard_quota(
     Some(AccountQuotaSnapshot {
         plan_tier,
         plan_label,
+        subscription_expires_at: None,
         buckets,
         source: "cursor_dashboard".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),
@@ -427,6 +428,7 @@ pub fn parse_cursor_legacy_usage_quota(body: &str) -> Option<AccountQuotaSnapsho
     Some(AccountQuotaSnapshot {
         plan_tier: None,
         plan_label: Some("Cursor Usage".to_string()),
+        subscription_expires_at: None,
         buckets,
         source: "cursor_usage".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),
@@ -1037,6 +1039,7 @@ pub fn parse_copilot_internal_user_quota(body: &str, now_ts: i64) -> Option<Acco
     Some(AccountQuotaSnapshot {
         plan_tier,
         plan_label,
+        subscription_expires_at: None,
         buckets,
         source: "copilot_internal".to_string(),
         fetched_at: Some(Local::now().fixed_offset()),
@@ -1895,6 +1898,7 @@ pub fn parse_kiro_usage_limits_json(body: &str, now_ts: i64) -> KiroQuotaParseRe
             plan_label: sub_title
                 .map(|s| format!("Kiro {s}"))
                 .or_else(|| reset_hint.map(|h| format!("Kiro · {h}"))),
+            subscription_expires_at: None,
             buckets,
             source: "kiro_usage".to_string(),
             fetched_at: Some(Local::now().fixed_offset()),

@@ -485,6 +485,9 @@ pub async fn api_capture_local_platform_account(
                                 if let Some(a) = claims.chatgpt_account_id {
                                     cred.provider_meta.insert("chatgpt_account_id".to_string(), a);
                                 }
+                                if let Some(until) = claims.subscription_active_until {
+                                    cred.provider_meta.insert("subscription_active_until".to_string(), until);
+                                }
                                 if claims.plan_type.is_some() {
                                     cred.plan_tier = claims.plan_type;
                                 }
@@ -1042,6 +1045,9 @@ pub async fn api_import_platform_accounts(
                                 if let Some(aid) = claims.chatgpt_account_id {
                                     meta.insert("chatgpt_account_id".to_string(), aid);
                                 }
+                                if let Some(until) = claims.subscription_active_until {
+                                    meta.insert("subscription_active_until".to_string(), until);
+                                }
                                 if plan_tier.is_none() {
                                     plan_tier = claims.plan_type;
                                 }
@@ -1365,6 +1371,34 @@ pub async fn api_update_platform_account(
     } else if let Some(tier) = req.plan_tier {
         let trimmed = tier.trim();
         acct.plan_tier = if trimmed.is_empty() { None } else { Some(trimmed.to_uppercase()) };
+    }
+    if req.clear_membership_expires_at.unwrap_or(false) {
+        acct.membership_expires_at = None;
+        acct.provider_meta.remove("subscription_active_until");
+        acct.provider_meta
+            .insert("membership_expires_suppressed".to_string(), "1".to_string());
+        if let Some(ref mut q) = acct.quota {
+            q.subscription_expires_at = None;
+        }
+    } else if let Some(raw_exp) = req.membership_expires_at {
+        let trimmed = raw_exp.trim();
+        if trimmed.is_empty() {
+            acct.membership_expires_at = None;
+            acct.provider_meta.remove("subscription_active_until");
+            acct.provider_meta
+                .insert("membership_expires_suppressed".to_string(), "1".to_string());
+            if let Some(ref mut q) = acct.quota {
+                q.subscription_expires_at = None;
+            }
+        } else {
+            match aph_core::normalize_membership_expires_at(trimmed) {
+                Ok(norm) => {
+                    acct.membership_expires_at = Some(norm);
+                    acct.provider_meta.remove("membership_expires_suppressed");
+                }
+                Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+            }
+        }
     }
     if req.clear_bound_node.unwrap_or(false) {
         acct.bound_node_id = None;
@@ -1781,6 +1815,9 @@ async fn perform_platform_token_refresh(
                     let mut updates = BTreeMap::new();
                     if let Some(aid) = claims.chatgpt_account_id {
                         updates.insert("chatgpt_account_id".to_string(), aid);
+                    }
+                    if let Some(until) = claims.subscription_active_until {
+                        updates.insert("subscription_active_until".to_string(), until);
                     }
                     Ok(Some(TokenRefreshOutcome {
                         access_token: tok.access_token,
@@ -3116,6 +3153,9 @@ async fn complete_platform_oauth_exchange(
                 let claims = extract_codex_jwt_claims(tok.id_token.as_deref(), Some(&tok.access_token));
                 if let Some(aid) = claims.chatgpt_account_id {
                     meta.insert("chatgpt_account_id".to_string(), aid);
+                }
+                if let Some(until) = claims.subscription_active_until {
+                    meta.insert("subscription_active_until".to_string(), until);
                 }
                 let src = if redirect_uri == CODEX_DEVICE_REDIRECT_URI {
                     "device_code"

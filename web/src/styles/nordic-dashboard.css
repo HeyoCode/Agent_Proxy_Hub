@@ -3972,6 +3972,93 @@ html[data-theme="dark"] .takeover-cta-bar.is-on .takeover-cta-pill {
   white-space: nowrap;
 }
 
+.agy-membership-row {
+  background: var(--bg-subtle);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  min-height: 32px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.agy-membership-row.is-soon {
+  background: var(--accent-amber-soft);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+.agy-membership-row.is-expired {
+  background: var(--accent-coral-soft);
+  border-color: rgba(242, 121, 115, 0.38);
+}
+.agy-membership-row.is-editing {
+  flex-wrap: wrap;
+  border-color: rgba(108, 120, 255, 0.38);
+}
+.agy-membership-val {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.agy-membership-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  color: var(--text-primary);
+  font: inherit;
+}
+.agy-membership-trigger:hover .agy-membership-date {
+  color: var(--accent-indigo);
+}
+.agy-membership-date {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  transition: color 0.14s ease;
+}
+.agy-membership-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.agy-membership-editor {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 1 1 210px;
+  flex-wrap: wrap;
+}
+.agy-membership-date-input {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--divider);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 11px;
+  outline: none;
+  min-width: 126px;
+}
+.agy-membership-date-input:focus {
+  border-color: var(--accent-indigo);
+}
+.agy-membership-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
 .agy-ip-warn {
   font-size: 11px;
   color: var(--accent-amber-text);
@@ -4103,6 +4190,28 @@ html[data-theme="dark"] .takeover-cta-bar.is-on .takeover-cta-pill {
 .vault-tiny-btn.emerald {
   color: var(--accent-emerald-text);
   border-color: rgba(52, 211, 153, 0.36);
+}
+.vault-tiny-btn.is-primary {
+  background: var(--accent-indigo);
+  border-color: var(--accent-indigo);
+  color: #ffffff;
+}
+.vault-tiny-btn.is-primary:hover:not(:disabled) {
+  background: var(--accent-indigo-hover);
+  color: #ffffff;
+}
+.vault-tiny-btn.is-danger {
+  color: var(--accent-coral-text);
+  border-color: rgba(242, 121, 115, 0.38);
+}
+.vault-tiny-btn.is-danger:hover:not(:disabled) {
+  background: var(--accent-coral-soft);
+  border-color: rgba(242, 121, 115, 0.52);
+  color: var(--accent-coral-text);
+}
+.vault-tiny-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .vault-foot {
   display: flex;

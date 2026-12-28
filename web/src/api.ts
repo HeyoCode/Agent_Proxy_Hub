@@ -179,6 +179,7 @@ export interface AccountQuotaBucket {
 export interface AccountQuotaSnapshot {
   planTier?: string | null;
   planLabel?: string | null;
+  subscriptionExpiresAt?: string | null;
   buckets: AccountQuotaBucket[];
   source: string;
   fetchedAt?: string | null;
@@ -339,6 +340,132 @@ export function formatQuotaBucketResetLabel(
   return { text: rawHint };
 }
 
+export interface MembershipExpiryDisplay {
+  dateText: string;
+  badgeText: string;
+  tone: 'emerald' | 'indigo' | 'amber' | 'coral';
+  state: 'ok' | 'soon' | 'today' | 'expired';
+  daysDiff: number;
+}
+
+/**
+ * 解析标准 YYYY-MM-DD 会员到期日期并按本地日历计算剩余天数与状态配色：
+ * - > 30 天：emerald（充足）
+ * - 8..30 天：indigo（正常）
+ * - 1..7 天：amber（即将到期）
+ * - 0 天 / < 0 天：coral（今日到期 / 已过期）
+ */
+export function formatMembershipExpiry(
+  dateStr?: string | null,
+  nowMs: number = Date.now(),
+  locale: 'zh-CN' | 'en' | 'ru' = activeApiLocale
+): MembershipExpiryDisplay | null {
+  const raw = (dateStr ?? '').trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const target = new Date(year, month - 1, day);
+  if (
+    target.getFullYear() !== year ||
+    target.getMonth() !== month - 1 ||
+    target.getDate() !== day
+  ) {
+    return null;
+  }
+  const now = new Date(nowMs);
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const daysDiff = Math.round((target.getTime() - today.getTime()) / 86400000);
+  const isRu = locale === 'ru';
+  const isEn = locale === 'en';
+
+  if (daysDiff < 0) {
+    const overdue = Math.abs(daysDiff);
+    return {
+      dateText: raw,
+      badgeText: isRu
+        ? `Истёк ${overdue} дн.`
+        : isEn
+          ? `Expired ${overdue}d ago`
+          : `已过期 ${overdue} 天`,
+      tone: 'coral',
+      state: 'expired',
+      daysDiff
+    };
+  }
+  if (daysDiff === 0) {
+    return {
+      dateText: raw,
+      badgeText: isRu ? 'Истекает сегодня' : isEn ? 'Expires today' : '今日到期',
+      tone: 'coral',
+      state: 'today',
+      daysDiff: 0
+    };
+  }
+  const remainText = isRu
+    ? `Ост. ${daysDiff} дн.`
+    : isEn
+      ? `${daysDiff}d left`
+      : `剩 ${daysDiff} 天`;
+  if (daysDiff <= 7) {
+    return {
+      dateText: raw,
+      badgeText: remainText,
+      tone: 'amber',
+      state: 'soon',
+      daysDiff
+    };
+  }
+  return {
+    dateText: raw,
+    badgeText: remainText,
+    tone: daysDiff > 30 ? 'emerald' : 'indigo',
+    state: 'ok',
+    daysDiff
+  };
+}
+
+/**
+ * 快捷在当前输入日期（若早于今天或未填写则从今天起算）基础上顺延指定月数，防止月末溢出跳月。
+ */
+export function shiftMembershipDateByMonths(
+  baseDateStr?: string | null,
+  months: number = 1
+): string {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let base = today;
+  const raw = (baseDateStr ?? '').trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const parsed = new Date(y, mo - 1, d);
+    if (
+      parsed.getFullYear() === y &&
+      parsed.getMonth() === mo - 1 &&
+      parsed.getDate() === d &&
+      parsed.getTime() >= today.getTime()
+    ) {
+      base = parsed;
+    }
+  }
+  const targetYear = base.getFullYear();
+  const targetMonthIndex = base.getMonth() + months;
+  const maxDayInTargetMonth = new Date(targetYear, targetMonthIndex + 1, 0).getDate();
+  const next = new Date(
+    targetYear,
+    targetMonthIndex,
+    Math.min(base.getDate(), maxDayInTargetMonth)
+  );
+  const yy = String(next.getFullYear()).padStart(4, '0');
+  const mm = String(next.getMonth() + 1).padStart(2, '0');
+  const dd = String(next.getDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
 export interface AccountPublicDto {
   id: string;
   platform: string;
@@ -349,6 +476,7 @@ export interface AccountPublicDto {
   authMode?: 'oauth' | 'api_key' | 'token' | 'device_code' | 'local' | string;
   providerMeta?: Record<string, string>;
   planTier?: string | null;
+  membershipExpiresAt?: string | null;
   quota?: AccountQuotaSnapshot | null;
   boundNodeId?: string | null;
   status: 'active' | 'valid' | 'verify_required' | 'region_blocked' | 'revoked' | 'banned' | 'unverified' | string;
@@ -1263,6 +1391,8 @@ export const api = {
     label?: string;
     planTier?: string;
     clearPlanTier?: boolean;
+    membershipExpiresAt?: string;
+    clearMembershipExpiresAt?: boolean;
     boundNodeId?: string;
     clearBoundNode?: boolean;
     accountPassword?: string;
@@ -1455,6 +1585,8 @@ export const api = {
       label?: string;
       planTier?: string;
       clearPlanTier?: boolean;
+      membershipExpiresAt?: string;
+      clearMembershipExpiresAt?: boolean;
       boundNodeId?: string;
       clearBoundNode?: boolean;
       accountPassword?: string;

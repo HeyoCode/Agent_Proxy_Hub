@@ -1,6 +1,6 @@
 //! Agent Proxy Hub 核心领域模型（与前端 TypeScript 与旧版 state.json 100% 兼容）。
 
-use chrono::{DateTime, FixedOffset, Local, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Local, Utc};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1730,6 +1730,9 @@ pub struct AccountQuotaSnapshot {
     pub plan_tier: Option<String>,
     #[serde(default)]
     pub plan_label: Option<String>,
+    /// 上游接口返回的可选订阅/会员到期日期（规范化 YYYY-MM-DD）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_expires_at: Option<String>,
     #[serde(default)]
     pub buckets: Vec<AccountQuotaBucket>,
     #[serde(default)]
@@ -1738,6 +1741,72 @@ pub struct AccountQuotaSnapshot {
     pub fetched_at: Option<DateTime<FixedOffset>>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// 校验并归一化会员到期日期字符串为标准 `YYYY-MM-DD` 格式：
+/// - 支持纯日期 `YYYY-MM-DD`、`YYYY/M/D`、`YYYY.M.D`（严格要求全 ASCII 数字，拒绝带符号或多余后缀）
+/// - 支持标准 `YYYY-MM-DD HH:MM:SS` 以及 RFC3339 时间戳（RFC3339 统一转为 UTC 日期，与时间戳口径一致）
+/// - 严格按真实日历校验（拒绝如 2026-02-30 等非法日期）
+pub fn normalize_membership_expires_at(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("会员到期日期不能为空".to_string());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        let d = dt.with_timezone(&Utc).date_naive();
+        if !(2000..=2199).contains(&d.year()) {
+            return Err("会员到期年份需在 2000 至 2199 之间".to_string());
+        }
+        return Ok(d.format("%Y-%m-%d").to_string());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        let d = ndt.date();
+        if !(2000..=2199).contains(&d.year()) {
+            return Err("会员到期年份需在 2000 至 2199 之间".to_string());
+        }
+        return Ok(d.format("%Y-%m-%d").to_string());
+    }
+    let normalized_sep = trimmed.replace(['/', '.'], "-");
+    let parts: Vec<&str> = normalized_sep.split('-').collect();
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || !(1..=2).contains(&parts[1].len())
+        || !(1..=2).contains(&parts[2].len())
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("会员到期日期格式无效，请使用 YYYY-MM-DD（例如 2027-01-24）".to_string());
+    }
+    let year: i32 = parts[0]
+        .parse()
+        .map_err(|_| "会员到期日期年份无效，请使用 YYYY-MM-DD".to_string())?;
+    let month: u32 = parts[1]
+        .parse()
+        .map_err(|_| "会员到期日期月份无效，请使用 YYYY-MM-DD".to_string())?;
+    let day: u32 = parts[2]
+        .parse()
+        .map_err(|_| "会员到期日期天数无效，请使用 YYYY-MM-DD".to_string())?;
+    if !(2000..=2199).contains(&year) {
+        return Err("会员到期年份需在 2000 至 2199 之间".to_string());
+    }
+    let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
+        return Err(format!("会员到期日期无效（{trimmed} 不是合法的日历日期）"));
+    };
+    Ok(date.format("%Y-%m-%d").to_string())
+}
+
+/// 将 Unix 秒级时间戳安全转换为 UTC `YYYY-MM-DD` 日期字符串（供上游接口订阅截止时间归一化）
+pub fn format_unix_ts_as_date(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    let dt = DateTime::<Utc>::from_timestamp(ts, 0)?;
+    let d = dt.date_naive();
+    if !(2000..=2199).contains(&d.year()) {
+        return None;
+    }
+    Some(d.format("%Y-%m-%d").to_string())
 }
 
 /// 纳管 AI 多账号持久化模型（敏感字段均经 CredentialVault 加密落盘，列表绝不明文暴露）
@@ -1769,6 +1838,9 @@ pub struct ManagedAccount {
     /// 订阅类型角标（如 "ULTRA" | "PRO" | "PLUS" | "MAX" | "TEAM" | "FREE"），自动识别或手动覆盖
     #[serde(default)]
     pub plan_tier: Option<String>,
+    /// 会员 / 订阅到期日期（标准格式 YYYY-MM-DD；手动设置优先，未设置时兼容回退上游接口同步值）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_expires_at: Option<String>,
     /// 实时分模型配额与用量快照（持久化缓存，刷新账号时自动更新）
     #[serde(default)]
     pub quota: Option<AccountQuotaSnapshot>,
@@ -1822,6 +1894,7 @@ impl Default for ManagedAccount {
             provider_meta: std::collections::BTreeMap::new(),
             extra_secrets: None,
             plan_tier: None,
+            membership_expires_at: None,
             quota: None,
             refresh_token: None,
             access_token: None,
@@ -1906,6 +1979,42 @@ impl ManagedAccount {
         };
     }
 
+    /// 统一计算生效的会员到期日期：
+    /// 1) 优先返回用户手动设置或备份还原的 `membership_expires_at`
+    /// 2) 若用户显式清空过（`membership_expires_suppressed == "1"`），屏蔽上游自动同步值防止刷新复活
+    /// 3) 否则回退读取 `quota.subscription_expires_at` 或 `provider_meta["subscription_active_until"]`
+    pub fn effective_membership_expires_at(&self) -> Option<String> {
+        if let Some(manual) = self
+            .membership_expires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(manual.to_string());
+        }
+        if self
+            .provider_meta
+            .get("membership_expires_suppressed")
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        self.quota
+            .as_ref()
+            .and_then(|q| q.subscription_expires_at.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.provider_meta
+                    .get("subscription_active_until")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
     /// 导出脱敏公共 DTO（绝不包含任何 Token、API Key、密码、辅助邮箱或 2FA 密钥明文）
     pub fn to_public_dto(
         &self,
@@ -1961,6 +2070,7 @@ impl ManagedAccount {
                 .plan_tier
                 .clone()
                 .or_else(|| self.quota.as_ref().and_then(|q| q.plan_tier.clone())),
+            membership_expires_at: self.effective_membership_expires_at(),
             quota: self.quota.clone(),
             bound_node_id: self.bound_node_id.clone(),
             status: self.status.clone(),
@@ -2016,6 +2126,8 @@ pub struct AccountPublicDto {
     #[serde(default)]
     pub provider_meta: std::collections::BTreeMap<String, String>,
     pub plan_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_expires_at: Option<String>,
     pub quota: Option<AccountQuotaSnapshot>,
     pub bound_node_id: Option<String>,
     pub status: String,

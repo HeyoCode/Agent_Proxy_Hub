@@ -941,6 +941,9 @@ pub async fn import_cross_platform_bundle(
                                     if let Some(aid) = claims.chatgpt_account_id {
                                         meta.insert("chatgpt_account_id".to_string(), aid);
                                     }
+                                    if let Some(until) = claims.subscription_active_until {
+                                        meta.insert("subscription_active_until".to_string(), until);
+                                    }
                                     if claims.plan_type.is_some() {
                                         plan_tier = claims.plan_type;
                                     }
@@ -1146,6 +1149,7 @@ pub async fn import_cross_platform_bundle(
             auth_mode: item.auth_mode,
             provider_meta: meta,
             plan_tier,
+            membership_expires_at: item.membership_expires_at,
             quota: quota_snap,
             refresh_token,
             access_token,

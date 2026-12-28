@@ -3027,6 +3027,44 @@ pub fn parse_cloudcode_load_assist(body: &str) -> (Option<String>, Option<String
     }
 }
 
+/// 兼容提取 Cloud Code `loadCodeAssist` 响应中可能出现的会员/订阅到期日期（如未来官方扩展字段）
+fn extract_cloudcode_subscription_expiry(body: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(body).ok()?;
+    let pick_date_from_obj = |obj: &serde_json::Map<String, Value>| -> Option<String> {
+        for key in [
+            "expirationTime",
+            "expiresAt",
+            "validUntil",
+            "subscriptionEndTime",
+            "subscriptionExpiresAt",
+            "endTime",
+        ] {
+            if let Some(v) = obj.get(key) {
+                if let Some(s) = v.as_str() {
+                    if let Ok(d) = aph_core::normalize_membership_expires_at(s) {
+                        return Some(d);
+                    }
+                } else if let Some(n) = v.as_i64() {
+                    let ts = if n > 10_000_000_000 { n / 1000 } else { n };
+                    if let Some(d) = aph_core::format_unix_ts_as_date(ts) {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+        None
+    };
+    val.get("paidTier")
+        .and_then(Value::as_object)
+        .and_then(pick_date_from_obj)
+        .or_else(|| {
+            val.get("currentTier")
+                .and_then(Value::as_object)
+                .and_then(pick_date_from_obj)
+        })
+        .or_else(|| val.as_object().and_then(pick_date_from_obj))
+}
+
 fn format_reset_countdown(reset_iso: &str, now_ts: i64) -> Option<String> {
     let dt = DateTime::parse_from_rfc3339(reset_iso).ok()?;
     let diff = dt.timestamp() - now_ts;
@@ -3905,6 +3943,7 @@ pub async fn probe_antigravity_cloudcode_state_with_endpoints(
 
     let mut plan_tier: Option<String> = None;
     let mut plan_label: Option<String> = None;
+    let mut subscription_expires_at: Option<String> = None;
     let mut project_id: Option<String> = None;
     let mut active_endpoint: Option<&str> = None;
     let mut auto_onboarded = false;
@@ -3930,6 +3969,9 @@ pub async fn probe_antigravity_cloudcode_state_with_endpoints(
         {
             Ok((status, body)) if (200..300).contains(&status) => {
                 let (mut t, mut l, mut p) = parse_cloudcode_load_assist(&body);
+                if subscription_expires_at.is_none() {
+                    subscription_expires_at = extract_cloudcode_subscription_expiry(&body);
+                }
 
                 // 若新号首次进入尚未开通（无 currentTier / project_id），尝试免打扰静默调用 onboardUser
                 if t.is_none() && p.is_none() {
@@ -4185,6 +4227,7 @@ pub async fn probe_antigravity_cloudcode_state_with_endpoints(
         snapshot: AccountQuotaSnapshot {
             plan_tier,
             plan_label,
+            subscription_expires_at,
             buckets,
             source: source_tag.to_string(),
             fetched_at: Some(chrono::Local::now().fixed_offset()),

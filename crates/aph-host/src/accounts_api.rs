@@ -899,6 +899,14 @@ pub(crate) fn upsert_account_locked(
         {
             a.plan_tier = incoming.plan_tier;
         }
+        if incoming
+            .membership_expires_at
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            a.membership_expires_at = incoming.membership_expires_at;
+            a.provider_meta.remove("membership_expires_suppressed");
+        }
         let incoming_verified_quota = incoming.quota.is_some();
         if incoming.quota.is_some() {
             a.quota = incoming.quota;
@@ -1105,6 +1113,13 @@ fn merge_duplicate_account_into_winner(winner: &mut ManagedAccount, loser: Manag
     }
     if winner.plan_tier.as_deref().is_none_or(|s| s.trim().is_empty()) {
         winner.plan_tier = loser.plan_tier;
+    }
+    if winner
+        .membership_expires_at
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        winner.membership_expires_at = loser.membership_expires_at;
     }
     if winner.id_token.as_deref().is_none_or(|s| s.trim().is_empty()) {
         winner.id_token = loser.id_token;
@@ -1556,6 +1571,7 @@ pub async fn api_import_agy_rt(
             label: merged_label,
             source: "rt".to_string(),
             plan_tier: None,
+            membership_expires_at: None,
             quota: None,
             provider_meta: std::collections::BTreeMap::new(),
             refresh_token: Some(rt),
@@ -1975,6 +1991,35 @@ pub async fn api_update_agy_account(
         } else {
             Some(trimmed.to_uppercase())
         };
+    }
+
+    if req.clear_membership_expires_at.unwrap_or(false) {
+        acct.membership_expires_at = None;
+        acct.provider_meta.remove("subscription_active_until");
+        acct.provider_meta
+            .insert("membership_expires_suppressed".to_string(), "1".to_string());
+        if let Some(ref mut q) = acct.quota {
+            q.subscription_expires_at = None;
+        }
+    } else if let Some(raw_exp) = req.membership_expires_at {
+        let trimmed = raw_exp.trim();
+        if trimmed.is_empty() {
+            acct.membership_expires_at = None;
+            acct.provider_meta.remove("subscription_active_until");
+            acct.provider_meta
+                .insert("membership_expires_suppressed".to_string(), "1".to_string());
+            if let Some(ref mut q) = acct.quota {
+                q.subscription_expires_at = None;
+            }
+        } else {
+            match aph_core::normalize_membership_expires_at(trimmed) {
+                Ok(norm) => {
+                    acct.membership_expires_at = Some(norm);
+                    acct.provider_meta.remove("membership_expires_suppressed");
+                }
+                Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+            }
+        }
     }
 
     if req.clear_bound_node.unwrap_or(false) {
@@ -4334,6 +4379,7 @@ mod tests {
             quota: Some(AccountQuotaSnapshot {
                 plan_tier: Some("PRO".to_string()),
                 plan_label: Some("Google AI Pro".to_string()),
+                subscription_expires_at: None,
                 buckets: vec![],
                 fetched_at: None,
                 source: "cloudcode_summary".to_string(),

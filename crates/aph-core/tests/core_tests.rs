@@ -642,3 +642,142 @@ fn webdav_security_hardening_passphrase_https_and_rce_sanitization() {
     assert!(inst.working_directory.is_none());
     assert!(inst.extra_args.is_none());
 }
+
+#[test]
+fn membership_expires_at_normalization_and_dto_fallback() {
+    use aph_core::{
+        normalize_membership_expires_at, AccountQuotaSnapshot, ManagedAccount, WebDavSyncService,
+    };
+
+    assert_eq!(
+        normalize_membership_expires_at("2027-01-24").unwrap(),
+        "2027-01-24"
+    );
+    assert_eq!(
+        normalize_membership_expires_at("2027/1/5").unwrap(),
+        "2027-01-05"
+    );
+    assert_eq!(
+        normalize_membership_expires_at("2027-03-15 08:30:00").unwrap(),
+        "2027-03-15"
+    );
+    assert_eq!(
+        normalize_membership_expires_at("2027-03-15T12:30:00Z").unwrap(),
+        "2027-03-15"
+    );
+    // 带偏移的 RFC3339 统一归一化为 UTC 日期，与 Unix 时间戳转换口径一致
+    assert_eq!(
+        normalize_membership_expires_at("2027-01-24T23:30:00-08:00").unwrap(),
+        "2027-01-25"
+    );
+    // 严格拒绝非法日历、垃圾后缀与带符号数字
+    for bad in [
+        "2026-02-30",
+        "invalid-date",
+        "",
+        "2027-01-24 garbage",
+        "2027-01-24Tinvalid",
+        "2027-01-24T99:99:99",
+        "+2027-01-24",
+        "+2027-+1-+9",
+    ] {
+        assert!(
+            normalize_membership_expires_at(bad).is_err(),
+            "应拒绝非法日期输入: {bad}"
+        );
+    }
+
+    // DTO 优先级：手动 membership_expires_at > 显式清空屏蔽 > quota.subscription_expires_at > provider_meta.subscription_active_until
+    let mut acct = ManagedAccount {
+        id: "acct_mem_1".to_string(),
+        platform: "antigravity".to_string(),
+        email: "pro@gmail.com".to_string(),
+        quota: Some(AccountQuotaSnapshot {
+            subscription_expires_at: Some("2027-02-01".to_string()),
+            ..AccountQuotaSnapshot::default()
+        }),
+        ..ManagedAccount::default()
+    };
+    acct.provider_meta
+        .insert("subscription_active_until".to_string(), "2027-01-15".to_string());
+    assert_eq!(
+        acct.to_public_dto(None, None).membership_expires_at.as_deref(),
+        Some("2027-02-01")
+    );
+    // 显式清空屏蔽标记生效时，即使存在上游自动字段也不再复活
+    acct.provider_meta
+        .insert("membership_expires_suppressed".to_string(), "1".to_string());
+    assert!(acct.to_public_dto(None, None).membership_expires_at.is_none());
+    // 重新手动设置后立即优先返回手动值
+    acct.membership_expires_at = Some("2027-06-30".to_string());
+    assert_eq!(
+        acct.to_public_dto(None, None).membership_expires_at.as_deref(),
+        Some("2027-06-30")
+    );
+
+    // WebDAV 同步合并：即使远端 Token 更新或账号为 api_key 模式，也不得丢失本机已设置的会员到期时间
+    let now = chrono::Utc::now().timestamp();
+    let local_oauth = ManagedAccount {
+        id: "acct_wd_1".to_string(),
+        platform: "antigravity".to_string(),
+        email: "wd@gmail.com".to_string(),
+        auth_mode: "oauth".to_string(),
+        refresh_token: Some("rt_old".to_string()),
+        expiry_timestamp: now + 100,
+        membership_expires_at: Some("2027-08-18".to_string()),
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let remote_oauth_newer = ManagedAccount {
+        id: "acct_wd_1".to_string(),
+        platform: "antigravity".to_string(),
+        email: "wd@gmail.com".to_string(),
+        auth_mode: "oauth".to_string(),
+        refresh_token: Some("rt_newer".to_string()),
+        expiry_timestamp: now + 3600,
+        membership_expires_at: None,
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let local_apikey = ManagedAccount {
+        id: "acct_wd_key".to_string(),
+        platform: "claude".to_string(),
+        email: "relay".to_string(),
+        auth_mode: "api_key".to_string(),
+        membership_expires_at: Some("2027-09-01".to_string()),
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let remote_apikey = ManagedAccount {
+        id: "acct_wd_key".to_string(),
+        platform: "claude".to_string(),
+        email: "relay".to_string(),
+        auth_mode: "api_key".to_string(),
+        membership_expires_at: None,
+        status: "valid".to_string(),
+        ..ManagedAccount::default()
+    };
+    let mut remote_cleared = remote_oauth_newer.clone();
+    remote_cleared.id = "acct_wd_cleared".to_string();
+    remote_cleared.email = "cleared@gmail.com".to_string();
+    remote_cleared
+        .provider_meta
+        .insert("membership_expires_suppressed".to_string(), "1".to_string());
+    let mut local_before_clear = local_oauth.clone();
+    local_before_clear.id = "acct_wd_cleared".to_string();
+    local_before_clear.email = "cleared@gmail.com".to_string();
+
+    let merged = WebDavSyncService::merge_accounts_prefer_fresher_tokens(
+        &[local_oauth, local_apikey, local_before_clear],
+        &[remote_oauth_newer, remote_apikey, remote_cleared],
+    );
+    let m_oauth = merged.iter().find(|a| a.id == "acct_wd_1").unwrap();
+    assert_eq!(m_oauth.refresh_token.as_deref(), Some("rt_newer"));
+    assert_eq!(m_oauth.membership_expires_at.as_deref(), Some("2027-08-18"));
+
+    let m_key = merged.iter().find(|a| a.id == "acct_wd_key").unwrap();
+    assert_eq!(m_key.membership_expires_at.as_deref(), Some("2027-09-01"));
+
+    let m_cleared = merged.iter().find(|a| a.id == "acct_wd_cleared").unwrap();
+    assert!(m_cleared.membership_expires_at.is_none());
+}

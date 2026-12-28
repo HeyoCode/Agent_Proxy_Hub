@@ -461,6 +461,10 @@ pub struct AccountUpdateRequest {
     #[serde(default)]
     pub clear_plan_tier: Option<bool>,
     #[serde(default)]
+    pub membership_expires_at: Option<String>,
+    #[serde(default)]
+    pub clear_membership_expires_at: Option<bool>,
+    #[serde(default)]
     pub bound_node_id: Option<String>,
     #[serde(default)]
     pub clear_bound_node: Option<bool>,
