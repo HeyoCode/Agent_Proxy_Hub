@@ -4028,6 +4028,13 @@ fn localized_release_table(locale: &str) -> &'static [(&'static str, &'static [&
     if locale == "ru" {
         &[
             (
+                "2.9.4",
+                &[
+                    "На карточках аккаунтов Antigravity и мультиплатформенного пула добавлена строка срока подписки с цветовой индикацией остатка дней, предупреждением за 7 дней и быстрым редактированием (+1 мес / +1 год / очистка).",
+                    "Реализованы строгая проверка календарной даты (YYYY-MM-DD), защита от повторного восстановления после ручной очистки, сквозное извлечение даты подписки из Codex JWT, а также сохранение при синхронизации WebDAV и экспорте/импорте JSON, CSV и .aphbak.",
+                ],
+            ),
+            (
                 "2.9.1",
                 &[
                     "Исправлена ошибка «Приложение повреждено» на macOS Apple Silicon: веб-ресурсы перенесены в стандартный путь Contents/Resources/wwwroot, добавлена пошаговая подпись ad-hoc codesign и строгая проверка целостности при сборке.",
@@ -4084,6 +4091,13 @@ fn localized_release_table(locale: &str) -> &'static [(&'static str, &'static [&
         ]
     } else {
         &[
+            (
+                "2.9.4",
+                &[
+                    "Added membership expiry date display and inline quick editing (+1M / +1Y / clear) to Antigravity and multi-platform account cards with 7-day expiring and overdue alerts.",
+                    "Added strict YYYY-MM-DD calendar validation, clear-suppression against refresh bounce-back, full-path Codex JWT subscription expiry extraction, and lossless preservation across WebDAV sync and JSON / CSV / .aphbak export-import.",
+                ],
+            ),
             (
                 "2.9.1",
                 &[
